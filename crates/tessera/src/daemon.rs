@@ -43,6 +43,13 @@ const HOOK_INTERVAL_MS: u32 = 5 * 60_000;
 /// connecting or disconnecting one (docking can report several changes).
 const SCENE_TIMER: usize = 103;
 const SCENE_DELAY_MS: u32 = 2_000;
+/// Timer: read the monitors again while some still lack their device path
+/// (right after docking, Windows sometimes reports it only a moment later
+/// and sends no further notification).
+const MONITOR_RETRY_TIMER: usize = 104;
+const MONITOR_RETRY_MS: u32 = 1_000;
+/// Give up after this many attempts; the GDI names then remain in use.
+const MONITOR_RETRIES: u32 = 15;
 /// First lines of `scenes.toml`.
 const SCENES_HEADER: &str = "\
 # Tessera - saved scenes
@@ -85,6 +92,8 @@ struct Daemon {
     /// The keyboard hook captures all keys for the window hints.
     capturing: bool,
     tray: tray::Tray,
+    /// Attempts so far to get the device paths of all monitors.
+    monitor_retries: u32,
 }
 
 pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
@@ -199,6 +208,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         saved_state: String::new(),
         capturing: false,
         tray,
+        monitor_retries: 0,
     };
     daemon.apply_bindings();
     let state = daemon.load_state();
@@ -216,6 +226,9 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     );
 
     daemon.timers.set(SAVE_TIMER, SAVE_INTERVAL_MS);
+    if daemon.wm.monitor_ids_provisional() {
+        daemon.timers.set(MONITOR_RETRY_TIMER, MONITOR_RETRY_MS);
+    }
     daemon.timers.set(HOOK_TIMER, HOOK_INTERVAL_MS);
     msgloop::run(|| daemon.process_events());
 
@@ -293,6 +306,7 @@ impl Daemon {
                 Event::Timer(SAVE_TIMER) => self.save_state(),
                 Event::Timer(HOOK_TIMER) => self.hotkeys.reinstall(),
                 Event::Timer(SCENE_TIMER) => self.apply_auto_scene(),
+                Event::Timer(MONITOR_RETRY_TIMER) => self.retry_monitors(),
                 Event::Resumed => {
                     tracing::info!("Resumed from standby");
                     self.hotkeys.reinstall();
@@ -312,8 +326,36 @@ impl Daemon {
     }
 
     fn on_monitors_changed(&mut self) {
+        self.monitor_retries = 0;
+        self.refresh_monitors();
+    }
+
+    fn retry_monitors(&mut self) {
+        self.timers.kill(MONITOR_RETRY_TIMER);
+        self.monitor_retries += 1;
+        if self.wm.monitors_unchanged() {
+            // Nothing to rearrange; just keep waiting for the paths.
+            if self.monitor_retries < MONITOR_RETRIES {
+                self.timers.set(MONITOR_RETRY_TIMER, MONITOR_RETRY_MS);
+            } else {
+                tracing::warn!("Monitor device paths still unknown, using GDI names");
+            }
+            return;
+        }
+        self.refresh_monitors();
+    }
+
+    fn refresh_monitors(&mut self) {
         if self.wm.refresh_monitors() {
             self.timers.set(SCENE_TIMER, SCENE_DELAY_MS);
+        }
+        if !self.wm.monitor_ids_provisional() {
+            self.timers.kill(MONITOR_RETRY_TIMER);
+        } else if self.monitor_retries < MONITOR_RETRIES {
+            self.timers.set(MONITOR_RETRY_TIMER, MONITOR_RETRY_MS);
+        } else {
+            self.timers.kill(MONITOR_RETRY_TIMER);
+            tracing::warn!("Monitor device paths still unknown, using GDI names");
         }
     }
 
@@ -328,11 +370,11 @@ impl Daemon {
                 return;
             }
         };
-        let Some(scene) = scenes.auto_for(&self.wm.monitor_ids()) else {
+        let Some(scene) = scenes.auto_for(&self.wm.monitor_keys()) else {
             return;
         };
         tracing::info!(scene = scene.name, "Monitor setup has an automatic scene");
-        if let Err(message) = self.wm.apply_scene(scene) {
+        if let Err(message) = self.wm.apply_scene(&scene) {
             tracing::warn!("{message}");
         }
     }
@@ -428,9 +470,7 @@ impl Daemon {
 
     fn scene_summaries(&self) -> Result<Vec<SceneSummary>, String> {
         let scenes = self.load_scenes().map_err(|e| format!("{e:#}"))?;
-        let mut current = self.wm.monitor_ids();
-        current.sort_unstable();
-        current.dedup();
+        let current = self.wm.monitor_keys();
         Ok(scenes
             .scenes
             .iter()
@@ -448,7 +488,7 @@ impl Daemon {
                     })
                     .collect(),
                 windows: s.window_count(),
-                current_monitors: s.monitor_ids() == current,
+                current_monitors: s.fits(&current),
             })
             .collect())
     }

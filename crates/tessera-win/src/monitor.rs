@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use tessera_core::geometry::Rect;
+use tessera_core::monitor_id::{MonitorKey, model_of};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
@@ -29,12 +30,40 @@ pub struct Monitor {
     pub id: String,
     /// Display name, e.g. `DELL U2720Q`.
     pub name: String,
+    /// Model code from the EDID, e.g. `DELD12C`; recognizes the monitor
+    /// when its device path changes (other port or dock) or is not known
+    /// yet (see [`tessera_core::monitor_id`]).
+    pub model: Option<String>,
     /// GDI device name, e.g. `\\.\DISPLAY1`.
     pub device: String,
     pub rect: Rect,
     pub work_area: Rect,
     pub dpi: u32,
     pub primary: bool,
+}
+
+impl Monitor {
+    pub fn key(&self) -> MonitorKey<'_> {
+        MonitorKey {
+            id: &self.id,
+            model: self.model.as_deref(),
+        }
+    }
+
+    /// Is [`Monitor::id`] the device path? Right after docking, Windows
+    /// may not report it yet; the GDI name then stands in.
+    pub fn has_device_path(&self) -> bool {
+        self.id != self.device
+    }
+}
+
+/// Stable identification of a monitor from the display config API.
+#[derive(Debug, Clone, Default)]
+struct TargetInfo {
+    /// Device path, empty if unknown.
+    path: String,
+    name: String,
+    model: Option<String>,
 }
 
 /// All active monitors, the primary one first, then from left to right.
@@ -72,7 +101,7 @@ pub fn handle_for_window(window: Window) -> HMONITOR {
     unsafe { MonitorFromWindow(window.0, MONITOR_DEFAULTTONEAREST) }
 }
 
-fn describe(handle: HMONITOR, names: &HashMap<String, (String, String)>) -> Option<Monitor> {
+fn describe(handle: HMONITOR, names: &HashMap<String, TargetInfo>) -> Option<Monitor> {
     let mut info = MONITORINFOEXW {
         monitorInfo: MONITORINFO {
             cbSize: size_of::<MONITORINFOEXW>() as u32,
@@ -92,14 +121,23 @@ fn describe(handle: HMONITOR, names: &HashMap<String, (String, String)>) -> Opti
     let _ = unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) };
 
     let to_rect = |r: RECT| Rect::from_ltrb(r.left, r.top, r.right, r.bottom);
-    let (id, name) = names
-        .get(&device)
-        .cloned()
-        .unwrap_or_else(|| (device.clone(), device.clone()));
+    let target = names.get(&device).cloned().unwrap_or_default();
+    let id = if target.path.is_empty() {
+        device.clone()
+    } else {
+        target.path
+    };
+    let name = if target.name.is_empty() {
+        device.clone()
+    } else {
+        target.name
+    };
+    let model = target.model.or_else(|| model_of(&id).map(str::to_owned));
     Some(Monitor {
         handle,
         id,
         name,
+        model,
         rect: to_rect(info.monitorInfo.rcMonitor),
         work_area: to_rect(info.monitorInfo.rcWork),
         dpi,
@@ -108,8 +146,9 @@ fn describe(handle: HMONITOR, names: &HashMap<String, (String, String)>) -> Opti
     })
 }
 
-/// GDI device name -> (device path, display name) via the display config API.
-fn display_config_names() -> HashMap<String, (String, String)> {
+/// GDI device name -> device path, display name and model via the display
+/// config API.
+fn display_config_names() -> HashMap<String, TargetInfo> {
     let mut names = HashMap::new();
     let (mut path_count, mut mode_count) = (0u32, 0u32);
     // SAFETY: buffer sizes are queried beforehand and passed exactly.
@@ -152,24 +191,46 @@ fn display_config_names() -> HashMap<String, (String, String)> {
             {
                 continue;
             }
-            let device = wide_to_string(&source.viewGdiDeviceName);
-            let path_id = wide_to_string(&target.monitorDevicePath);
-            let mut friendly = wide_to_string(&target.monitorFriendlyDeviceName);
-            if friendly.is_empty() {
-                friendly = device.clone();
-            }
-            let id = if path_id.is_empty() {
-                device.clone()
-            } else {
-                path_id
-            };
-            names.insert(device, (id, friendly));
+            let edid_valid = target.flags.Anonymous.value & EDID_IDS_VALID != 0;
+            names.insert(
+                wide_to_string(&source.viewGdiDeviceName),
+                TargetInfo {
+                    path: wide_to_string(&target.monitorDevicePath),
+                    name: wide_to_string(&target.monitorFriendlyDeviceName),
+                    model: edid_valid
+                        .then(|| model_code(target.edidManufactureId, target.edidProductCodeId)),
+                },
+            );
         }
     }
     names
 }
 
+/// `edidIdsValid` in `DISPLAYCONFIG_TARGET_DEVICE_NAME_FLAGS`.
+const EDID_IDS_VALID: u32 = 0x4;
+
+/// Model code as in the device path, e.g. `DELD12C`: three letters of the
+/// PNP manufacturer ID (5 bits each, stored big-endian) and the product
+/// code in hex.
+fn model_code(manufacturer: u16, product: u16) -> String {
+    let m = manufacturer.swap_bytes();
+    let letter = |shift: u16| char::from(b'A' - 1 + ((m >> shift) & 0x1f) as u8);
+    format!("{}{}{}{product:04X}", letter(10), letter(5), letter(0))
+}
+
 fn wide_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_code_from_edid_ids() {
+        // Values as reported for a DELL S3422DWG and a BOE laptop panel.
+        assert_eq!(model_code(0xAC10, 0xD12C), "DELD12C");
+        assert_eq!(model_code(0xE509, 0x0B44), "BOE0B44");
+    }
 }

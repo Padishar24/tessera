@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::monitor_id::{MonitorKey, match_monitors};
 use crate::rules::WindowProps;
 use crate::tree::ZoneMode;
 
@@ -127,14 +128,18 @@ impl Scenes {
         self.scenes.len() != before
     }
 
-    /// The first `auto` scene for exactly these monitors.
-    pub fn auto_for(&self, monitor_ids: &[&str]) -> Option<&Scene> {
-        let mut wanted: Vec<&str> = monitor_ids.to_vec();
+    /// The first `auto` scene for exactly these monitors, with its monitor
+    /// ids replaced by the live ones (see [`Scene::resolved`]). A scene with
+    /// identical ids takes precedence over one matched by model.
+    pub fn auto_for(&self, live: &[MonitorKey<'_>]) -> Option<Scene> {
+        let mut wanted: Vec<&str> = live.iter().map(|m| m.id).collect();
         wanted.sort_unstable();
         wanted.dedup();
-        self.scenes
-            .iter()
-            .find(|s| s.auto && s.monitor_ids() == wanted)
+        let auto = || self.scenes.iter().filter(|s| s.auto);
+        auto()
+            .find(|s| s.monitor_ids() == wanted)
+            .or_else(|| auto().find(|s| s.fits(live)))
+            .map(|s| s.resolved(live))
     }
 }
 
@@ -145,6 +150,34 @@ impl Scene {
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+
+    /// Are these exactly the scene's monitors, recognized by id or, after
+    /// a change of port or dock, by model?
+    pub fn fits(&self, live: &[MonitorKey<'_>]) -> bool {
+        let matched = self.match_live(live);
+        matched.len() == live.len() && matched.iter().all(Option::is_some)
+    }
+
+    /// Copy whose monitor ids are those of the live monitors they stand
+    /// for; monitors that are not connected keep their id.
+    pub fn resolved(&self, live: &[MonitorKey<'_>]) -> Scene {
+        let mut scene = self.clone();
+        for (monitor, j) in scene.monitors.iter_mut().zip(self.match_live(live)) {
+            if let Some(j) = j {
+                live[j].id.clone_into(&mut monitor.id);
+            }
+        }
+        scene
+    }
+
+    fn match_live(&self, live: &[MonitorKey<'_>]) -> Vec<Option<usize>> {
+        let stored: Vec<MonitorKey<'_>> = self
+            .monitors
+            .iter()
+            .map(|m| MonitorKey::from_id(&m.id))
+            .collect();
+        match_monitors(&stored, live)
     }
 
     pub fn window_count(&self) -> usize {
@@ -252,9 +285,55 @@ mod tests {
                 scene("laptop", true, &["A"]),
             ],
         };
-        assert_eq!(scenes.auto_for(&["A", "B"]).unwrap().name, "desk");
-        assert_eq!(scenes.auto_for(&["A"]).unwrap().name, "laptop");
-        assert!(scenes.auto_for(&["A", "B", "C"]).is_none());
+        let keys = |ids: &[&'static str]| -> Vec<MonitorKey<'static>> {
+            ids.iter().map(|id| MonitorKey::from_id(id)).collect()
+        };
+        assert_eq!(scenes.auto_for(&keys(&["A", "B"])).unwrap().name, "desk");
+        assert_eq!(scenes.auto_for(&keys(&["A"])).unwrap().name, "laptop");
+        assert!(scenes.auto_for(&keys(&["A", "B", "C"])).is_none());
+    }
+
+    #[test]
+    fn auto_scene_survives_a_different_dock_port() {
+        const S3422_YESTERDAY: &str =
+            r"\\?\DISPLAY#DELD12C#4&3157e5c&2&UID24648#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        const U2412_YESTERDAY: &str =
+            r"\\?\DISPLAY#DELA07B#4&3157e5c&2&UID29000#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        const LAPTOP: &str =
+            r"\\?\DISPLAY#BOE0B44#4&3157e5c&2&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        const S3422_TODAY: &str =
+            r"\\?\DISPLAY#DELD12C#4&3157e5c&2&UID8263#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let scenes = Scenes {
+            scenes: vec![
+                scene("laptop", true, &[LAPTOP]),
+                scene("desk", true, &[S3422_YESTERDAY, U2412_YESTERDAY, LAPTOP]),
+            ],
+        };
+        // Right after docking: the Dells have no device path yet.
+        let live = [
+            MonitorKey {
+                id: r"\\.\DISPLAY2",
+                model: Some("DELD12C"),
+            },
+            MonitorKey {
+                id: r"\\.\DISPLAY3",
+                model: Some("DELA07B"),
+            },
+            MonitorKey::from_id(LAPTOP),
+        ];
+        let desk = scenes.auto_for(&live).expect("desk scene");
+        assert_eq!(desk.name, "desk");
+        let ids: Vec<&str> = desk.monitors.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, [r"\\.\DISPLAY2", r"\\.\DISPLAY3", LAPTOP]);
+        // A different port: matched by model; the missing U2412M is not.
+        let live = [
+            MonitorKey::from_id(S3422_TODAY),
+            MonitorKey::from_id(LAPTOP),
+        ];
+        assert!(scenes.auto_for(&live).is_none());
+        let resolved = scenes.scenes[1].resolved(&live);
+        assert_eq!(resolved.monitors[0].id, S3422_TODAY);
+        assert_eq!(resolved.monitors[1].id, U2412_YESTERDAY);
     }
 
     #[test]

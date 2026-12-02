@@ -11,6 +11,7 @@ use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
 use tessera_core::keys::Modifiers;
+use tessera_core::monitor_id::{MonitorKey, match_monitors, model_of};
 use tessera_core::nav;
 use tessera_core::rules::{RuleEffect, WindowProps};
 use tessera_core::scene::{Scene as SavedScene, SceneMonitor, SceneWindow};
@@ -583,10 +584,14 @@ impl Wm {
             };
             connections_changed =
                 !self.monitors.is_empty() && ids(&monitors) != ids(&self.monitors);
+            if connections_changed {
+                self.follow_monitor_ids(&monitors);
+            }
             for m in &monitors {
                 tracing::info!(
                     id = m.id,
                     name = m.name,
+                    model = m.model.as_deref().unwrap_or("-"),
                     rect = ?m.rect,
                     work_area = ?m.work_area,
                     dpi = m.dpi,
@@ -602,6 +607,61 @@ impl Wm {
         self.desktop_cache = vdesk::current_desktop().unwrap_or_default();
         self.relayout_workspaces();
         connections_changed
+    }
+
+    /// Monitors that are still connected but have a new identifier (device
+    /// path not known yet right after docking, or known again; another
+    /// port) keep their workspaces: they are renamed instead of being
+    /// treated as removed, which would pile their windows onto the primary
+    /// monitor.
+    fn follow_monitor_ids(&mut self, monitors: &[Monitor]) {
+        let old: Vec<MonitorKey<'_>> = self.monitors.iter().map(Monitor::key).collect();
+        let new: Vec<MonitorKey<'_>> = monitors.iter().map(Monitor::key).collect();
+        let mut matched = match_monitors(&old, &new);
+        // Without a usable model (EDID not readable yet), a monitor whose
+        // device path appears or disappears is still recognized by its GDI
+        // name.
+        for (i, o) in self.monitors.iter().enumerate() {
+            if matched[i].is_some() {
+                continue;
+            }
+            let free = |j: usize| !matched.contains(&Some(j));
+            matched[i] = monitors.iter().enumerate().position(|(j, n)| {
+                free(j) && n.device == o.device && (!o.has_device_path() || !n.has_device_path())
+            });
+        }
+        let renames: Vec<(String, String)> = matched
+            .into_iter()
+            .zip(&old)
+            .filter_map(|(j, o)| Some((o.id.to_owned(), new[j?].id.to_owned())))
+            .filter(|(from, to)| from != to)
+            .collect();
+        for (from, to) in renames {
+            tracing::info!(from, to, "Monitor has a new identifier");
+            let keys: Vec<WsKey> = self
+                .workspaces
+                .keys()
+                .filter(|k| k.0 == from)
+                .cloned()
+                .collect();
+            for key in keys {
+                let target = (to.clone(), key.1.clone());
+                if !self.workspaces.contains_key(&target) {
+                    let ws = self.workspaces.remove(&key).expect("exists");
+                    self.workspaces.insert(target, ws);
+                }
+            }
+            for slot in &mut self.scratch {
+                if slot.monitor.as_deref() == Some(from.as_str()) {
+                    slot.monitor = Some(to.clone());
+                }
+            }
+            for pending in &mut self.pending {
+                if pending.monitor == from {
+                    pending.monitor.clone_from(&to);
+                }
+            }
+        }
     }
 
     /// After reloading the configuration: apply rules, gaps and layouts.
@@ -808,9 +868,10 @@ impl Wm {
             (None, None) => (self.key_for_window(window), None),
         };
         // Without a rule: the zone from the last run, if the window was there.
+        let saved_monitor = self.saved_monitor(&key.0, &key.1);
         let zone = rule_zone.or(pending.map(|(_, zone)| zone)).or_else(|| {
             let tracked = &self.windows[&window];
-            self.saved.take_zone(&key.0, &key.1, props(tracked))
+            self.saved.take_zone(&saved_monitor, &key.1, props(tracked))
         });
         let maximized = window.is_maximized();
         self.workspace_mut(&key).insert(window.id(), zone, next_to);
@@ -1799,9 +1860,21 @@ impl Wm {
 
     // ----- Scenes -------------------------------------------------------------------
 
-    /// Identifiers of the connected monitors.
-    pub fn monitor_ids(&self) -> Vec<&str> {
-        self.monitors.iter().map(|m| m.id.as_str()).collect()
+    /// The connected monitors, for matching against scenes.
+    pub fn monitor_keys(&self) -> Vec<MonitorKey<'_>> {
+        self.monitors.iter().map(Monitor::key).collect()
+    }
+
+    /// Do the monitors still look as they did at the last
+    /// [`Wm::refresh_monitors`]?
+    pub fn monitors_unchanged(&self) -> bool {
+        monitor::enumerate() == self.monitors
+    }
+
+    /// Are some monitors still missing their device path (see
+    /// [`Monitor::has_device_path`])?
+    pub fn monitor_ids_provisional(&self) -> bool {
+        self.monitors.iter().any(|m| !m.has_device_path())
     }
 
     /// Display names of the connected monitors, e.g. for naming a scene.
@@ -1871,6 +1944,8 @@ impl Wm {
     /// started and land in their zone when their window appears. Returns a
     /// short summary.
     pub fn apply_scene(&mut self, scene: &SavedScene) -> Result<String, String> {
+        // Monitors that changed port or dock since the scene was saved.
+        let scene = &scene.resolved(&self.monitor_keys());
         let desktop = self.current_desktop();
         let present: Vec<usize> = (0..scene.monitors.len())
             .filter(|&i| self.monitors.iter().any(|m| m.id == scene.monitors[i].id))
@@ -2273,7 +2348,9 @@ impl Wm {
     fn workspace_mut(&mut self, key: &WsKey) -> &mut Workspace {
         if !self.workspaces.contains_key(key) {
             // Layout, pause and zone modes from the last run, otherwise the default layout.
-            let saved = self.saved.workspace(&key.0, &key.1);
+            let saved = self
+                .saved
+                .workspace(&self.saved_monitor(&key.0, &key.1), &key.1);
             let layout = saved.map_or_else(
                 || self.config.config.general.default_layout.clone(),
                 |s| s.layout.clone(),
@@ -2289,6 +2366,37 @@ impl Wm {
             self.workspaces.insert(key.clone(), workspace);
         }
         self.workspaces.get_mut(key).expect("just created")
+    }
+
+    /// Identifier under which the last run saved this monitor's state on
+    /// `desktop`: its own, or that of the same model on another port or
+    /// dock if it has none (or only a GDI name) and the model is
+    /// unambiguous.
+    fn saved_monitor(&self, monitor_id: &str, desktop: &str) -> String {
+        let saved = &self.saved.workspaces;
+        let exact = saved
+            .iter()
+            .any(|w| w.monitor == monitor_id && w.desktop == desktop);
+        if exact && model_of(monitor_id).is_some() {
+            return monitor_id.to_owned();
+        }
+        let fallback = || {
+            let monitor = self.monitors.iter().find(|m| m.id == monitor_id)?;
+            let model = monitor.model.as_deref()?;
+            let same = |other: Option<&str>| other.is_some_and(|o| o.eq_ignore_ascii_case(model));
+            let unique = self
+                .monitors
+                .iter()
+                .filter(|m| same(m.model.as_deref()))
+                .count()
+                == 1;
+            unique.then_some(())?;
+            saved
+                .iter()
+                .find(|w| w.desktop == desktop && same(model_of(&w.monitor)))
+                .map(|w| w.monitor.clone())
+        };
+        fallback().unwrap_or_else(|| monitor_id.to_owned())
     }
 
     fn workspace_of(&self, window: Window) -> Option<WsKey> {
