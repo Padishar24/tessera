@@ -1,0 +1,778 @@
+//! Task bar at the top of a monitor: the virtual desktops, the windows on
+//! the monitor above the zones they are in, date and time. Registered with
+//! the shell as an app bar, so Windows keeps its strip out of the work area
+//! (also for maximized windows). Clicks reach the daemon as
+//! [`Event::TaskBarClicked`].
+//!
+//! The bar is not topmost: nothing overlaps the reserved strip unless the
+//! user drags a window there, and a full-screen application simply covers
+//! it.
+
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use tessera_core::config::Color;
+use tessera_core::geometry::{Rect, scale_px};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+};
+use windows::Win32::UI::Shell::{
+    ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA,
+    SHAppBarMessage,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, MA_NOACTIVATE, RegisterWindowMessageW,
+    WM_APP, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+};
+use windows::core::w;
+
+use crate::events::{self, Event, MouseButton};
+use crate::icon;
+use crate::layered::{LayeredWindow, Options};
+use crate::window::Window;
+
+/// Message the shell sends its app bar notifications with.
+const WM_APPBAR: u32 = WM_APP + 2;
+
+/// A bar is moved at most [`MAX_MOVES`] times within this time. Moving it
+/// changes the work area, which makes the daemon dock it again; should the
+/// shell answer that with yet another position every time, the bar would
+/// otherwise wander without end.
+const MOVE_WINDOW: Duration = Duration::from_secs(5);
+const MAX_MOVES: u32 = 6;
+
+/// How a window appears in the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    /// Has the keyboard focus.
+    Focused,
+    Visible,
+    /// Covered by another window of its stack or by a monocle window.
+    Hidden,
+    Minimized,
+}
+
+/// A window in the bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub window: Window,
+    pub title: String,
+    pub state: TaskState,
+    /// Belongs to a stack: stretched over the room of its zone, like the
+    /// tabs above a stack.
+    pub stacked: bool,
+}
+
+/// Part of the bar above a zone (or above zones that lie on top of each
+/// other) with the windows shown there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// Left and right edge in screen coordinates.
+    pub left: i32,
+    pub right: i32,
+    pub tasks: Vec<Task>,
+}
+
+/// Contents of a task bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    /// Area of the bar in screen coordinates.
+    pub rect: Rect,
+    pub dpi: u32,
+    /// Number of desktop buttons (see [`desktop_buttons`]); 0 shows no
+    /// desktop selector.
+    pub desktops: usize,
+    /// 0-based.
+    pub current_desktop: Option<usize>,
+    /// From left to right, not overlapping.
+    pub segments: Vec<Segment>,
+    /// Date and time as shown; empty for none.
+    pub clock: String,
+    pub background: Color,
+    pub highlight: Color,
+}
+
+/// What a click on the bar hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarHit {
+    /// Button of the n-th desktop (0-based).
+    Desktop(usize),
+    Task(Window),
+}
+
+/// Number of desktop buttons: one for every desktop up to the last one
+/// that holds windows and one more to move on to, which may not exist yet.
+/// The current desktop always has a button, but an empty one does not earn
+/// a further button.
+///
+/// `existing` is the number of desktops, `current` and `last_used` are
+/// 0-based.
+pub fn desktop_buttons(existing: usize, current: Option<usize>, last_used: Option<usize>) -> usize {
+    if existing == 0 {
+        return 0;
+    }
+    let used = last_used.map_or(1, |i| i + 2);
+    let current = current.map_or(0, |i| i + 1);
+    used.max(current).min(existing + 1)
+}
+
+/// Joins horizontal spans (left, right) that overlap, e.g. those of zones
+/// lying on top of each other, and sorts them from left to right.
+pub fn merge_spans(spans: impl IntoIterator<Item = (i32, i32)>) -> Vec<(i32, i32)> {
+    let mut spans: Vec<(i32, i32)> = spans.into_iter().filter(|(l, r)| r > l).collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(spans.len());
+    for (left, right) in spans {
+        match merged.last_mut() {
+            Some(last) if left < last.1 => last.1 = last.1.max(right),
+            _ => merged.push((left, right)),
+        }
+    }
+    merged
+}
+
+/// Index of the segment `x` lies in, otherwise of the nearest one.
+pub fn nearest_segment(segments: &[Segment], x: i32) -> Option<usize> {
+    let distance = |s: &Segment| (s.left - x).max(x - (s.right - 1)).max(0);
+    (0..segments.len()).min_by_key(|&i| distance(&segments[i]))
+}
+
+/// Where the parts of a bar are, in screen coordinates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Regions {
+    desktops: Vec<Rect>,
+    /// One per task in the order of [`Bar::tasks`]; empty rects if there is
+    /// no room.
+    tasks: Vec<Rect>,
+    clock: Option<Rect>,
+}
+
+impl Bar {
+    /// All tasks from left to right.
+    fn tasks(&self) -> impl Iterator<Item = &Task> {
+        self.segments.iter().flat_map(|s| &s.tasks)
+    }
+
+    /// Lays the bar out: desktops at the left, the clock at the right (given
+    /// the width of its text) and in between the tasks, each segment at its
+    /// place as far as it lies between the two.
+    ///
+    /// Within a segment the windows of a stack are stretched over all the
+    /// room, like the tabs above a stack; other windows keep a moderate
+    /// width and line up from the left.
+    fn regions(&self, clock_width: i32) -> Regions {
+        let px = |v: u32| scale_px(v, self.dpi);
+        let r = self.rect;
+        let inset = px(3);
+        let gap = px(4);
+        let padding = px(10);
+        let (top, height) = (r.y + inset, r.height - 2 * inset);
+
+        let mut left = r.x + gap;
+        let desktop_width = height.max(px(24));
+        let mut desktops = Vec::with_capacity(self.desktops);
+        for _ in 0..self.desktops {
+            desktops.push(Rect::new(left, top, desktop_width, height));
+            left += desktop_width + px(2);
+        }
+        if self.desktops > 0 {
+            left += gap;
+        }
+
+        // At the right edge; left out if it does not fit.
+        let mut right = r.right() - gap;
+        let clock = Rect::new(
+            right - clock_width - 2 * padding,
+            top,
+            clock_width + 2 * padding,
+            height,
+        );
+        let clock = (clock_width > 0 && clock.x >= left).then_some(clock);
+        if let Some(clock) = clock {
+            right = clock.x - gap;
+        }
+
+        // Room of each segment between desktops and clock. The windows of a
+        // segment that has (almost) none there move in with a neighbor.
+        let minimum = px(48);
+        let mut slots: Vec<(i32, i32, Vec<&Task>)> = Vec::new();
+        let mut homeless: Vec<&Task> = Vec::new();
+        for segment in self.segments.iter().filter(|s| !s.tasks.is_empty()) {
+            let (from, to) = (segment.left.max(left), segment.right.min(right));
+            if to - from >= minimum {
+                let mut tasks = std::mem::take(&mut homeless);
+                tasks.extend(&segment.tasks);
+                slots.push((from, to, tasks));
+            } else if let Some((_, _, tasks)) = slots.last_mut() {
+                tasks.extend(&segment.tasks);
+            } else {
+                homeless.extend(&segment.tasks);
+            }
+        }
+        if !homeless.is_empty() {
+            slots.push((left, right.max(left), homeless));
+        }
+
+        let spacing = px(2);
+        let mut tasks = Vec::new();
+        for (from, to, members) in slots {
+            let count = members.len() as i32;
+            let stacked = members.iter().filter(|t| t.stacked).count() as i32;
+            let room = (to - from - spacing * (count - 1)).max(0);
+            let plain = (room / count).min(px(220));
+            // What the other windows leave goes to the stack.
+            let stretched = (room - (count - stacked) * plain) / stacked.max(1);
+            let mut x = from;
+            for task in members {
+                let width = if task.stacked { stretched } else { plain };
+                tasks.push(Rect::new(x, top, width, height));
+                x += width + spacing;
+            }
+        }
+
+        Regions {
+            desktops,
+            tasks,
+            clock,
+        }
+    }
+}
+
+impl Regions {
+    /// Hit test at `x` in screen coordinates. The whole height of the bar
+    /// counts, so the pointer can simply be pushed against the screen edge.
+    fn hit(&self, bar: &Bar, x: i32) -> Option<BarHit> {
+        let within = |r: &Rect| (r.x..r.right()).contains(&x);
+        if let Some(i) = self.desktops.iter().position(within) {
+            return Some(BarHit::Desktop(i));
+        }
+        let i = self.tasks.iter().position(within)?;
+        bar.tasks().nth(i).map(|t| BarHit::Task(t.window))
+    }
+}
+
+pub struct TaskBar {
+    window: LayeredWindow,
+    shown: Option<(Bar, Regions)>,
+    /// Icons per window and size in px, fetched once (`None`: the window has
+    /// none). The bitmaps belong to the render target of `window`.
+    icons: HashMap<(Window, i32), Option<ID2D1Bitmap>>,
+    /// Known to the shell as an app bar.
+    registered: bool,
+    /// Strip last requested from the shell.
+    requested: Option<Rect>,
+    /// Strip the bar occupies.
+    strip: Option<Rect>,
+    /// Start of the current [`MOVE_WINDOW`] and the moves within it.
+    moves: (Instant, u32),
+}
+
+impl TaskBar {
+    /// `id` comes back in [`Event::TaskBarClicked`].
+    pub fn new(id: usize) -> anyhow::Result<Self> {
+        Ok(Self {
+            window: LayeredWindow::new(Options {
+                class: w!("Tessera.TaskBar"),
+                title: w!("Tessera Task Bar"),
+                click_through: false,
+                topmost: false,
+                wndproc: Some(wndproc),
+                user_data: id as isize,
+            })?,
+            shown: None,
+            icons: HashMap::new(),
+            registered: false,
+            requested: None,
+            strip: None,
+            moves: (Instant::now(), 0),
+        })
+    }
+
+    /// Reserves a strip of `height` pixels at the top of `monitor` (its full
+    /// rect) and returns where it is; the shell puts it below other app bars
+    /// at that edge. Without a shell the plain top strip is used, which then
+    /// is not kept free by Windows.
+    ///
+    /// The shell is only asked to move the bar when the request differs from
+    /// the last one: every move changes the work area, which leads back
+    /// here.
+    pub fn dock(&mut self, monitor: Rect, height: i32) -> Rect {
+        let plain = Rect::new(monitor.x, monitor.y, monitor.width, height);
+        let mut data = self.appbar_data();
+        if !self.registered {
+            // SAFETY: valid structure for our own window.
+            self.registered = unsafe { SHAppBarMessage(ABM_NEW, &mut data) } != 0;
+            self.requested = None;
+            if !self.registered {
+                tracing::warn!("Task bar could not be registered as an app bar");
+            }
+        }
+        if !self.registered {
+            self.strip = Some(plain);
+            return plain;
+        }
+        data.rc = to_win(plain);
+        // SAFETY: valid structure; the shell adjusts `rc`.
+        unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };
+        data.rc.bottom = data.rc.top + height;
+        let request = from_win(data.rc);
+        if self.requested != Some(request) && self.may_move() {
+            // SAFETY: as above.
+            unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
+            self.requested = Some(request);
+            let granted = from_win(data.rc);
+            // Anything but a strip on this monitor is not usable.
+            let usable = !granted.is_empty() && monitor.intersection(&granted) == granted;
+            self.strip = Some(if usable { granted } else { plain });
+        }
+        self.strip.unwrap_or(plain)
+    }
+
+    /// Counts a move of the bar; `false` once there were too many in a
+    /// short time (see [`MOVE_WINDOW`]).
+    fn may_move(&mut self) -> bool {
+        let (start, count) = &mut self.moves;
+        if start.elapsed() > MOVE_WINDOW {
+            (*start, *count) = (Instant::now(), 0);
+        }
+        *count += 1;
+        if *count == MAX_MOVES + 1 {
+            tracing::warn!("Task bar keeps being moved by the shell, leaving it where it is");
+        }
+        *count <= MAX_MOVES
+    }
+
+    /// Gives the strip back and hides the bar.
+    pub fn undock(&mut self) {
+        if self.registered {
+            // SAFETY: valid structure for our own window.
+            unsafe { SHAppBarMessage(ABM_REMOVE, &mut self.appbar_data()) };
+            self.registered = false;
+        }
+        self.requested = None;
+        self.strip = None;
+        self.shown = None;
+        self.window.hide();
+    }
+
+    /// The shell announced a new taskbar and may no longer know the bar; the
+    /// next [`TaskBar::dock`] registers it again. Explorer also announces
+    /// that without having forgotten its app bars (e.g. when the scaling of
+    /// the primary display changes), and registering a known bar fails:
+    /// hence it is removed first, which does nothing if it is unknown.
+    pub fn forget_registration(&mut self) {
+        // SAFETY: valid structure for our own window.
+        unsafe { SHAppBarMessage(ABM_REMOVE, &mut self.appbar_data()) };
+        self.registered = false;
+        self.requested = None;
+    }
+
+    /// The strip the bar occupies while docked.
+    pub fn strip(&self) -> Option<Rect> {
+        self.strip
+    }
+
+    /// Draws the bar (only on changes).
+    pub fn show(&mut self, bar: Bar) -> anyhow::Result<()> {
+        if self.shown.as_ref().is_none_or(|(shown, _)| *shown != bar) {
+            let regions = self.draw(&bar)?;
+            self.shown = Some((bar, regions));
+        }
+        Ok(())
+    }
+
+    /// What is at the x position relative to the bar.
+    pub fn hit_at(&self, x: i32) -> Option<BarHit> {
+        let (bar, regions) = self.shown.as_ref()?;
+        regions.hit(bar, bar.rect.x + x)
+    }
+
+    fn appbar_data(&self) -> APPBARDATA {
+        APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: self.window.hwnd(),
+            uCallbackMessage: WM_APPBAR,
+            uEdge: ABE_TOP,
+            ..Default::default()
+        }
+    }
+
+    fn draw(&mut self, bar: &Bar) -> anyhow::Result<Regions> {
+        let scale = bar.dpi as f32 / 96.0;
+        let size = 12.5 * scale;
+        let normal = self
+            .window
+            .text_format(size, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+        let bold = self
+            .window
+            .text_format(size, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+        let centered = self
+            .window
+            .text_format(size, DWRITE_FONT_WEIGHT_NORMAL, true)?;
+        let centered_bold = self
+            .window
+            .text_format(size, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)?;
+        let width = |text: &str| -> anyhow::Result<i32> {
+            if text.is_empty() {
+                return Ok(0);
+            }
+            Ok(self.window.text_width(text, &normal)?.ceil() as i32)
+        };
+        let regions = bar.regions(width(&bar.clock)?);
+
+        let padding = scale_px(8, bar.dpi);
+        let radius = 5.0 * scale;
+        let white = Color::rgb(255, 255, 255);
+        let icon_size = scale_px(16, bar.dpi);
+        let icon_gap = scale_px(6, bar.dpi);
+
+        // Fetched before drawing, so a slow application doesn't hold up the
+        // render target.
+        self.icons
+            .retain(|(w, size), _| *size == icon_size && bar.tasks().any(|t| t.window == *w));
+        let fetched: Vec<_> = bar
+            .tasks()
+            .map(|t| t.window)
+            .filter(|w| !self.icons.contains_key(&(*w, icon_size)))
+            .map(|w| (w, icon::load(w, icon_size as u32, bar.dpi)))
+            .collect();
+
+        let icons = &mut self.icons;
+        let result = self.window.present(bar.rect, |p| {
+            for (window, icon) in fetched {
+                let bitmap = icon
+                    .map(|i| p.bitmap(i.width, i.height, &i.pixels))
+                    .transpose()?;
+                icons.insert((window, icon_size), bitmap);
+            }
+            // Opaque background: fully transparent pixels would be click-through.
+            p.fill(bar.rect, bar.background, 0.94, 0.0)?;
+
+            for (i, rect) in regions.desktops.iter().enumerate() {
+                let current = bar.current_desktop == Some(i);
+                let (format, alpha) = if current {
+                    p.fill(*rect, bar.highlight, 0.95, radius)?;
+                    (&centered_bold, 1.0)
+                } else {
+                    p.fill(*rect, white, 0.08, radius)?;
+                    (&centered, 0.7)
+                };
+                p.text(&(i + 1).to_string(), *rect, format, white, alpha)?;
+            }
+
+            // A window looks the same in a stack as elsewhere; only its
+            // state counts.
+            for (task, rect) in bar.tasks().zip(regions.tasks.iter().copied()) {
+                if rect.width <= 0 {
+                    continue;
+                }
+                let (format, alpha) = match task.state {
+                    TaskState::Focused => {
+                        p.fill(rect, bar.highlight, 0.95, radius)?;
+                        (&bold, 1.0)
+                    }
+                    TaskState::Visible => {
+                        p.fill(rect, white, 0.1, radius)?;
+                        (&normal, 0.9)
+                    }
+                    TaskState::Hidden => {
+                        p.fill(rect, white, 0.1, radius)?;
+                        (&normal, 0.65)
+                    }
+                    TaskState::Minimized => (&normal, 0.45),
+                };
+                let icon = icons
+                    .get(&(task.window, icon_size))
+                    .and_then(Option::as_ref);
+                let mut text_left = rect.x + padding;
+                let text_right = rect.right() - padding;
+                if let Some(bitmap) = icon {
+                    // Too narrow for a title: just the icon, centered.
+                    let x = if rect.width < icon_size + 2 * padding + 3 * icon_gap {
+                        rect.x + (rect.width - icon_size) / 2
+                    } else {
+                        text_left
+                    };
+                    let y = rect.y + (rect.height - icon_size) / 2;
+                    if x >= rect.x {
+                        p.image(bitmap, Rect::new(x, y, icon_size, icon_size), alpha);
+                    }
+                    text_left = x + icon_size + icon_gap;
+                }
+                if text_right > text_left {
+                    let text = Rect::new(text_left, rect.y, text_right - text_left, rect.height);
+                    p.text(&task.title, text, format, white, alpha)?;
+                }
+            }
+
+            if let Some(rect) = regions.clock {
+                p.text(&bar.clock, rect, &centered, white, 0.95)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            // The render target gets recreated; the icons were made for the old one.
+            self.icons.clear();
+        }
+        result.map(|()| regions)
+    }
+}
+
+impl Drop for TaskBar {
+    fn drop(&mut self) {
+        self.undock();
+    }
+}
+
+fn to_win(r: Rect) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    }
+}
+
+fn from_win(r: RECT) -> Rect {
+    Rect::from_ltrb(r.left, r.top, r.right, r.bottom)
+}
+
+/// Message Explorer broadcasts after a (re)start; app bars have to register
+/// again then.
+fn taskbar_created() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    // SAFETY: valid, null-terminated string.
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        // Clicks should not move the focus to the bar.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP | WM_MBUTTONUP => {
+            // SAFETY: own window; USERDATA was set on creation.
+            let bar = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
+            let x = i32::from(lparam.0 as u16 as i16);
+            let button = if msg == WM_MBUTTONUP {
+                MouseButton::Middle
+            } else {
+                MouseButton::Left
+            };
+            events::push(Event::TaskBarClicked { bar, x, button });
+            LRESULT(0)
+        }
+        WM_APPBAR => {
+            if wparam.0 as u32 == ABN_POSCHANGED {
+                events::push(Event::TaskBarsDisplaced { restarted: false });
+            }
+            LRESULT(0)
+        }
+        _ => {
+            if msg == taskbar_created() {
+                events::push(Event::TaskBarsDisplaced { restarted: true });
+            }
+            // SAFETY: forwarding to the default procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(id: u64) -> Window {
+        Window::from_id(id)
+    }
+
+    fn task(id: u64, stacked: bool) -> Task {
+        Task {
+            window: window(id),
+            title: String::new(),
+            state: TaskState::Visible,
+            stacked,
+        }
+    }
+
+    /// A monitor at x = 1000, 1200 px wide, with 96 dpi.
+    fn bar(desktops: usize, segments: Vec<Segment>) -> Bar {
+        Bar {
+            rect: Rect::new(1000, 0, 1200, 30),
+            dpi: 96,
+            desktops,
+            current_desktop: Some(0),
+            segments,
+            clock: "12:00".into(),
+            background: Color::rgb(0, 0, 0),
+            highlight: Color::rgb(0, 0, 0),
+        }
+    }
+
+    fn segment(left: i32, right: i32, tasks: Vec<Task>) -> Segment {
+        Segment { left, right, tasks }
+    }
+
+    #[test]
+    fn desktops_up_to_the_last_one_in_use_and_one_more() {
+        // Nothing anywhere: the current desktop and one to move on to.
+        assert_eq!(desktop_buttons(3, Some(0), None), 1);
+        assert_eq!(desktop_buttons(3, Some(0), Some(0)), 2);
+        // Buttons count by position: unused desktops in between stay.
+        assert_eq!(desktop_buttons(6, Some(0), Some(3)), 5);
+        // All desktops in use: the further one does not exist yet.
+        assert_eq!(desktop_buttons(3, Some(1), Some(2)), 4);
+        // An empty current desktop is shown but does not earn another one.
+        assert_eq!(desktop_buttons(4, Some(2), Some(0)), 3);
+        assert_eq!(desktop_buttons(3, Some(2), None), 3);
+        // Never more than one that would have to be created.
+        assert_eq!(desktop_buttons(2, Some(1), Some(5)), 3);
+        // Desktops cannot be read.
+        assert_eq!(desktop_buttons(0, None, None), 0);
+        assert_eq!(desktop_buttons(3, None, None), 1);
+    }
+
+    #[test]
+    fn overlapping_spans_are_joined() {
+        // Two zones on top of each other left, one right of them.
+        let merged = merge_spans([(1608, 2192), (1008, 1600), (1008, 1300), (5, 5)]);
+        assert_eq!(merged, [(1008, 1600), (1608, 2192)]);
+        // Touching is not overlapping.
+        assert_eq!(merge_spans([(0, 10), (10, 20)]), [(0, 10), (10, 20)]);
+        assert_eq!(merge_spans([(0, 10), (9, 20), (19, 30)]), [(0, 30)]);
+    }
+
+    #[test]
+    fn nearest_segment_for_windows_outside_all_zones() {
+        let segments = [segment(100, 200, vec![]), segment(300, 400, vec![])];
+        assert_eq!(nearest_segment(&segments, 150), Some(0));
+        assert_eq!(nearest_segment(&segments, 300), Some(1));
+        assert_eq!(nearest_segment(&segments, 240), Some(0));
+        assert_eq!(nearest_segment(&segments, 260), Some(1));
+        assert_eq!(nearest_segment(&segments, 9000), Some(1));
+        assert_eq!(nearest_segment(&[], 0), None);
+    }
+
+    #[test]
+    fn tasks_sit_above_their_zone() {
+        let b = bar(
+            3,
+            vec![
+                segment(1008, 1600, vec![task(1, false), task(2, false)]),
+                segment(1608, 2192, vec![task(3, false)]),
+            ],
+        );
+        let r = b.regions(60);
+        assert_eq!(r.desktops.len(), 3);
+        assert_eq!(r.desktops[0], Rect::new(1004, 3, 24, 24));
+        assert_eq!(r.desktops[2].x, 1056);
+        let clock = r.clock.unwrap();
+        assert_eq!((clock.x, clock.right()), (2116, 2196));
+        // The first zone starts below the desktop buttons: its room begins
+        // after them. Plain windows keep their width and line up.
+        assert_eq!(r.tasks[0], Rect::new(1086, 3, 220, 24));
+        assert_eq!(r.tasks[1].x, 1308);
+        // The second zone starts at its own left edge.
+        assert_eq!(r.tasks[2], Rect::new(1608, 3, 220, 24));
+    }
+
+    #[test]
+    fn a_stack_is_stretched_over_its_zone() {
+        let stack = vec![task(1, true), task(2, true), task(3, true)];
+        let b = bar(
+            0,
+            vec![segment(1008, 1600, vec![]), segment(1608, 2192, stack)],
+        );
+        let r = b.regions(60);
+        // The zone reaches under the clock; the stack ends before it.
+        let end = r.clock.unwrap().x - 4;
+        assert_eq!(r.tasks.len(), 3);
+        assert_eq!(r.tasks[0].x, 1608);
+        assert_eq!(r.tasks[0].width, (end - 1608 - 4) / 3);
+        assert!(r.tasks.iter().all(|t| t.width == r.tasks[0].width));
+        assert!((end - 2..=end).contains(&r.tasks[2].right()));
+    }
+
+    #[test]
+    fn a_stack_gets_what_other_windows_leave() {
+        // A stack and a minimized window above the same zone.
+        let tasks = vec![task(1, true), task(2, true), task(3, false)];
+        let b = bar(0, vec![segment(1008, 2008, tasks)]);
+        let r = b.regions(0);
+        assert_eq!(r.tasks[2].width, 220);
+        assert_eq!(r.tasks[0].width, (1000 - 4 - 220) / 2);
+        assert_eq!(r.tasks[2].right(), 2008);
+    }
+
+    #[test]
+    fn many_tasks_share_their_zone() {
+        let tasks = (1..=10).map(|i| task(i, false)).collect();
+        let b = bar(0, vec![segment(1008, 1600, tasks)]);
+        let r = b.regions(60);
+        let width = r.tasks[0].width;
+        assert!(width < 220 && width > 0);
+        assert!(r.tasks.iter().all(|t| t.width == width));
+        assert!(r.tasks[9].right() <= 1600);
+        assert!(r.tasks.windows(2).all(|w| w[0].right() < w[1].x));
+    }
+
+    #[test]
+    fn zones_without_room_move_in_with_a_neighbor() {
+        // The first zone is hidden by the desktop buttons, the last one by
+        // the clock.
+        let b = bar(
+            3,
+            vec![
+                segment(1000, 1100, vec![task(1, false)]),
+                segment(1100, 2100, vec![task(2, false)]),
+                segment(2100, 2200, vec![task(3, false)]),
+            ],
+        );
+        let r = b.regions(60);
+        assert_eq!(r.tasks.len(), 3);
+        assert_eq!(r.tasks[0].x, 1100);
+        assert!(r.tasks.windows(2).all(|w| w[0].right() < w[1].x));
+        assert!(r.tasks[2].right() <= r.clock.unwrap().x);
+
+        // No zone has room: everything shares the bar.
+        let b = bar(
+            0,
+            vec![segment(1000, 1020, vec![task(1, false), task(2, false)])],
+        );
+        let r = b.regions(0);
+        assert_eq!(r.tasks[0].x, 1004);
+        assert_eq!(r.tasks[1].width, 220);
+    }
+
+    #[test]
+    fn a_clock_that_does_not_fit_is_left_out() {
+        let mut b = bar(4, vec![segment(1000, 1150, vec![task(1, false)])]);
+        b.rect.width = 150;
+        let r = b.regions(60);
+        assert!(r.clock.is_none());
+        assert!(r.tasks[0].width >= 0 && r.tasks[0].right() <= b.rect.right());
+    }
+
+    #[test]
+    fn hit_test_ignores_the_height() {
+        let b = bar(
+            2,
+            vec![
+                segment(1008, 1600, vec![task(1, false)]),
+                segment(1608, 2192, vec![task(2, false)]),
+            ],
+        );
+        let r = b.regions(60);
+        assert_eq!(r.hit(&b, 1004), Some(BarHit::Desktop(0)));
+        assert_eq!(r.hit(&b, 1040), Some(BarHit::Desktop(1)));
+        assert_eq!(r.hit(&b, r.tasks[0].x), Some(BarHit::Task(window(1))));
+        assert_eq!(r.hit(&b, 1608), Some(BarHit::Task(window(2))));
+        // Gaps, the clock and the free room hit nothing.
+        assert_eq!(r.hit(&b, 1000), None);
+        assert_eq!(r.hit(&b, r.clock.unwrap().x + 5), None);
+        assert_eq!(r.hit(&b, r.tasks[0].right() + 50), None);
+    }
+}

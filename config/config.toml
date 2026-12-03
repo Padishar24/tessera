@@ -34,6 +34,21 @@ stack_bar_height = 28
 # Close button on each tab above a stack (middle-click on a tab closes it too).
 stack_close_button = true
 
+# Task bar: a bar at the top of every monitor with the virtual desktops in
+# use and one more (click one to switch to it), the windows on that monitor
+# above the zone they are in (click focuses, middle-click closes), date and
+# time. Windows keeps its area free, also for maximized windows. While it is
+# on, stacks get no tab bar of their own: their windows are stretched over
+# the width of their zone in the task bar.
+[taskbar]
+enabled = false
+# Height in logical pixels.
+height = 30
+# Windows format pictures (HH:mm:ss, h:mm tt, dddd d MMMM yyyy, ...);
+# "" hides the time or the date.
+time_format = "HH:mm"
+date_format = "ddd d MMM"
+
 [drag]
 # Key held while dragging a window to make zones appear:
 # "shift", "ctrl", "alt" or "always".

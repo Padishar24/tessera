@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -40,6 +40,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::Vector2;
+
+/// Size of the layout box texts are measured in: larger than any screen,
+/// but finite, as alignment is computed from it.
+const MEASURE_EXTENT: f32 = 32_768.0;
 
 pub struct Options {
     pub class: PCWSTR,
@@ -293,6 +297,21 @@ impl LayeredWindow {
             }
             Ok(format)
         }
+    }
+
+    /// Width of `text` on a single line in `format`, in pixels.
+    pub fn text_width(&self, text: &str, format: &IDWriteTextFormat) -> anyhow::Result<f32> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: valid text and format; `metrics` is a local output buffer.
+        unsafe {
+            let layout =
+                self.dwrite
+                    .CreateTextLayout(&wide, format, MEASURE_EXTENT, MEASURE_EXTENT)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            layout.GetMetrics(&mut metrics)?;
+        }
+        Ok(metrics.widthIncludingTrailingWhitespace)
     }
 
     fn render(

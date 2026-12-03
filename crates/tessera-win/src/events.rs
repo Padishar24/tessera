@@ -56,6 +56,26 @@ pub enum Event {
         x: i32,
         middle: bool,
     },
+    /// Click on a [`TaskBar`](crate::taskbar::TaskBar); `x` relative to the
+    /// bar.
+    TaskBarClicked {
+        bar: usize,
+        x: i32,
+        button: MouseButton,
+    },
+    /// The area reserved for the task bars has to be negotiated with the
+    /// shell again: another app bar or the Windows taskbar changed, or
+    /// (`restarted`) Explorer announced a new taskbar and may have forgotten
+    /// them.
+    TaskBarsDisplaced {
+        restarted: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
 }
 
 const HOOKED: &[(u32, WindowEvent)] = &[

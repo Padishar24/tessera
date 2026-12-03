@@ -25,6 +25,7 @@ pub struct Config {
     pub general: General,
     pub gaps: Gaps,
     pub appearance: Appearance,
+    pub taskbar: TaskBar,
     pub drag: Drag,
     /// Key combination → action, e.g. `"win+alt+h" = "focus left"`.
     pub keybindings: BTreeMap<String, String>,
@@ -119,6 +120,37 @@ impl Default for Appearance {
             zone_opacity: 0.45,
             stack_bar_height: 28,
             stack_close_button: true,
+        }
+    }
+}
+
+/// Bar at the top of every monitor: desktops, the windows on the monitor
+/// above their zones, date and time. Takes the place of the tab bars above
+/// stacks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaskBar {
+    pub enabled: bool,
+    /// Height in logical pixels.
+    pub height: u32,
+    /// Windows format picture for the time, e.g. `HH:mm`; empty hides it.
+    pub time_format: String,
+    /// Windows format picture for the date, e.g. `ddd d MMM`; empty hides it.
+    pub date_format: String,
+}
+
+impl TaskBar {
+    /// Allowed range of [`TaskBar::height`].
+    pub const HEIGHTS: std::ops::RangeInclusive<u32> = 16..=96;
+}
+
+impl Default for TaskBar {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            height: 30,
+            time_format: "HH:mm".into(),
+            date_format: "ddd d MMM".into(),
         }
     }
 }
@@ -240,6 +272,13 @@ impl LoadedConfig {
 
         if !(0.0..=1.0).contains(&config.appearance.zone_opacity) {
             errors.push("appearance.zone_opacity must be between 0.0 and 1.0".to_owned());
+        }
+        if !TaskBar::HEIGHTS.contains(&config.taskbar.height) {
+            errors.push(format!(
+                "taskbar.height must be between {} and {}",
+                TaskBar::HEIGHTS.start(),
+                TaskBar::HEIGHTS.end()
+            ));
         }
         if layouts.get(&config.general.default_layout).is_none() {
             errors.push(format!(
@@ -407,6 +446,30 @@ mod tests {
         );
         assert_eq!(Color::rgb(255, 128, 0).to_string(), "#ff8000");
         assert!(LoadedConfig::parse("[appearance]\nactive_border_color = \"red\"\n").is_err());
+    }
+
+    #[test]
+    fn taskbar_is_off_by_default_and_validated() {
+        assert!(!LoadedConfig::builtin().config.taskbar.enabled);
+        assert_eq!(LoadedConfig::builtin().config.taskbar, TaskBar::default());
+        let loaded = LoadedConfig::parse(
+            "[taskbar]
+enabled = true
+date_format = \"\"
+",
+        );
+        let taskbar = loaded.unwrap().config.taskbar;
+        assert!(taskbar.enabled);
+        assert_eq!(taskbar.time_format, "HH:mm");
+        assert!(taskbar.date_format.is_empty());
+        assert!(matches!(
+            LoadedConfig::parse(
+                "[taskbar]
+height = 4
+"
+            ),
+            Err(ConfigError::Invalid(_))
+        ));
     }
 
     #[test]

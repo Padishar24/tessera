@@ -1,6 +1,7 @@
 //! Win32 platform layer for Tessera.
 
 pub mod autostart;
+pub mod clock;
 pub mod events;
 pub mod explorer;
 pub mod hints;
@@ -17,5 +18,6 @@ pub mod position;
 pub mod recorder;
 pub mod shell;
 pub mod tabbar;
+pub mod taskbar;
 pub mod vdesk;
 pub mod window;

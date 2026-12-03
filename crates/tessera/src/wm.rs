@@ -20,13 +20,15 @@ use tessera_core::state::{SavedState, SavedWindow, SavedWorkspace};
 use tessera_core::tree::{Node, Orientation, Placement, WindowId, ZoneMode};
 use tessera_core::workspace::Zone;
 use tessera_core::workspace::{DropSide, DropTarget, Workspace};
-use tessera_win::events::WindowEvent;
+use tessera_win::clock;
+use tessera_win::events::{MouseButton, WindowEvent};
 use tessera_win::hints::{Hint, HintOverlay, HintStyle};
 use tessera_win::monitor::{self, Monitor};
 use tessera_win::msgloop::Timers;
 use tessera_win::overlay::{Scene, Style, ZoneOverlay};
 use tessera_win::position;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
+use tessera_win::taskbar::{self, Bar, BarHit, Segment, Task, TaskBar, TaskState};
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{Cloak, Window};
 
@@ -49,6 +51,8 @@ const MAX_DRIFT_CORRECTIONS: u8 = 3;
 /// Timer: window hints disappear if nothing is typed for this long.
 const HINT_TIMER: usize = 4;
 const HINT_MS: u32 = 8_000;
+/// Timer: the time shown in the task bars changes.
+const CLOCK_TIMER: usize = 5;
 /// A window that appears this long after its scratchpad's program was
 /// started is shown right away.
 const SCRATCHPAD_LAUNCH_WAIT: Duration = Duration::from_secs(30);
@@ -188,6 +192,14 @@ struct BarSlot {
     windows: Vec<WindowId>,
 }
 
+/// The task bar of a monitor.
+struct TaskSlot {
+    /// Comes back in the click events of the bar.
+    id: usize,
+    monitor: String,
+    bar: TaskBar,
+}
+
 /// Ongoing mouse move or resize operation.
 struct Drag {
     window: Window,
@@ -236,6 +248,15 @@ pub struct Wm {
     adopting: bool,
     /// Windows a scene started and that have not appeared yet.
     pending: Vec<PendingWindow>,
+    /// One task bar per monitor while they are switched on.
+    taskbars: Vec<TaskSlot>,
+    next_taskbar: usize,
+    /// Something the task bars show may have changed; they are redrawn by
+    /// [`Wm::flush_taskbars`].
+    taskbars_dirty: bool,
+    /// GUIDs of the virtual desktops in order, for the desktop selector;
+    /// kept up to date like `desktop_cache`.
+    desktop_ids: Vec<String>,
 }
 
 impl Wm {
@@ -272,6 +293,10 @@ impl Wm {
             scratch: Vec::new(),
             adopting: false,
             pending: Vec::new(),
+            taskbars: Vec::new(),
+            next_taskbar: 0,
+            taskbars_dirty: false,
+            desktop_ids: Vec::new(),
         };
         wm.sync_scratchpads();
         wm.refresh_monitors();
@@ -301,6 +326,19 @@ impl Wm {
     // ----- Events -------------------------------------------------------------
 
     pub fn on_window_event(&mut self, kind: WindowEvent, window: Window) {
+        let known = self.windows.contains_key(&window);
+        self.handle_window_event(kind, window);
+        // Moves are frequent and only matter to the task bars when a
+        // floating window changes the monitor, see `on_location_changed`.
+        if kind == WindowEvent::Foreground
+            || (kind != WindowEvent::LocationChanged
+                && (known || self.windows.contains_key(&window)))
+        {
+            self.taskbars_dirty = true;
+        }
+    }
+
+    fn handle_window_event(&mut self, kind: WindowEvent, window: Window) {
         match kind {
             WindowEvent::Shown => self.manage(window),
             WindowEvent::Uncloaked => {
@@ -340,7 +378,9 @@ impl Wm {
         tracing::debug!(?notice, "Desktop event");
         if !matches!(notice, DesktopNotice::WindowMoved(_)) {
             self.desktop_cache = vdesk::current_desktop().unwrap_or_default();
+            self.read_desktops();
         }
+        self.taskbars_dirty = true;
         match notice {
             DesktopNotice::Switched => {
                 self.update_border(position::foreground());
@@ -444,6 +484,11 @@ impl Wm {
         let Some(tracked) = self.windows.get_mut(&window) else {
             return;
         };
+        // Moved by something other than a drag (which ends with its own
+        // event), e.g. Win+Shift+arrow: it may be on another monitor now.
+        if tracked.mode == Mode::Floating && self.drag.is_none() {
+            self.taskbars_dirty = true;
+        }
         let maximized = window.is_maximized();
         if tracked.maximized != maximized {
             tracked.maximized = maximized;
@@ -545,6 +590,12 @@ impl Wm {
             position::close(window);
             return;
         }
+        self.activate(window);
+    }
+
+    /// Brings a window to the front of its stack and focuses it.
+    fn activate(&mut self, window: Window) {
+        let id = window.id();
         if let Some(key) = self.workspace_of(window) {
             self.workspaces
                 .get_mut(&key)
@@ -555,11 +606,43 @@ impl Wm {
         position::focus(window);
     }
 
+    /// Click on a task bar. A window: focus it (bringing it to the front of
+    /// its stack, restoring it if minimized), middle button: close it. A
+    /// desktop: switch to it; the button after the last desktop creates
+    /// one.
+    pub fn on_taskbar_clicked(&mut self, bar: usize, x: i32, button: MouseButton) {
+        let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
+            return;
+        };
+        match (slot.bar.hit_at(x), button) {
+            (Some(BarHit::Task(window)), MouseButton::Left) => self.activate(window),
+            (Some(BarHit::Task(window)), MouseButton::Middle) => {
+                tracing::debug!(hwnd = window.id(), "Closing window from the task bar");
+                position::close(window);
+            }
+            (Some(BarHit::Desktop(index)), MouseButton::Left) => {
+                // `switch_to` creates missing desktops. The button after
+                // the last desktop is there for that; a button that is out
+                // of date must not create more than this one.
+                let allowed = vdesk::desktop_ids().is_ok_and(|ids| index <= ids.len());
+                if allowed && let Err(e) = vdesk::switch_to(index) {
+                    tracing::warn!("{e}");
+                }
+            }
+            _ => {}
+        }
+        self.taskbars_dirty = true;
+    }
+
     pub fn on_timer(&mut self, id: usize) {
         match id {
             DRAG_TIMER => self.drag_tick(),
             DRIFT_TIMER => self.correct_drift(),
             HINT_TIMER => self.end_hints(),
+            CLOCK_TIMER => {
+                self.arm_clock();
+                self.taskbars_dirty = true;
+            }
             FLASH_TIMER => {
                 self.timers.kill(FLASH_TIMER);
                 if self.drag.is_none() {
@@ -574,19 +657,20 @@ impl Wm {
     /// changed) and rearrange everything. Returns whether a monitor was
     /// connected or disconnected (not at the first call).
     pub fn refresh_monitors(&mut self) -> bool {
-        let monitors = monitor::enumerate();
-        let mut connections_changed = false;
+        let mut monitors = monitor::enumerate();
+        let ids = |list: &[Monitor]| {
+            let mut ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let connections_changed =
+            !self.monitors.is_empty() && ids(&monitors) != ids(&self.monitors);
+        if connections_changed {
+            self.follow_monitor_ids(&monitors);
+        }
+        self.dock_taskbars(&monitors);
+        self.reserve_strips(&mut monitors);
         if monitors != self.monitors {
-            let ids = |list: &[Monitor]| {
-                let mut ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
-                ids.sort_unstable();
-                ids
-            };
-            connections_changed =
-                !self.monitors.is_empty() && ids(&monitors) != ids(&self.monitors);
-            if connections_changed {
-                self.follow_monitor_ids(&monitors);
-            }
             for m in &monitors {
                 tracing::info!(
                     id = m.id,
@@ -605,6 +689,7 @@ impl Wm {
         // event got lost (standby, Explorer restart) would otherwise go
         // unnoticed until the next switch.
         self.desktop_cache = vdesk::current_desktop().unwrap_or_default();
+        self.read_desktops();
         self.relayout_workspaces();
         connections_changed
     }
@@ -656,6 +741,13 @@ impl Wm {
                     slot.monitor = Some(to.clone());
                 }
             }
+            if !self.taskbars.iter().any(|slot| slot.monitor == to) {
+                for slot in &mut self.taskbars {
+                    if slot.monitor == from {
+                        slot.monitor.clone_from(&to);
+                    }
+                }
+            }
             for pending in &mut self.pending {
                 if pending.monitor == from {
                     pending.monitor.clone_from(&to);
@@ -686,6 +778,13 @@ impl Wm {
                 position::set_border_color(old, None);
             }
             wm.update_border(wm.focused());
+            // Task bars switched on or off, or their height changed. A strip
+            // that was given back shows up in the work area once Windows
+            // reports the change.
+            let mut monitors = std::mem::take(&mut wm.monitors);
+            wm.dock_taskbars(&monitors);
+            wm.reserve_strips(&mut monitors);
+            wm.monitors = monitors;
             wm.relayout_workspaces();
         });
     }
@@ -718,6 +817,9 @@ impl Wm {
         for slot in &mut self.bars {
             slot.bar.hide();
         }
+        // Gives their strips back to Windows.
+        self.taskbars.clear();
+        self.timers.kill(CLOCK_TIMER);
         if let Some(old) = self.border.take() {
             position::set_border_color(old, None);
         }
@@ -1169,6 +1271,7 @@ impl Wm {
 
     pub fn run_action(&mut self, action: Action) -> Result<(), String> {
         tracing::debug!("Action: {action}");
+        self.taskbars_dirty = true;
         match action {
             Action::Focus(dir) => self.focus_dir(dir),
             Action::Move(dir) => self.move_dir(dir),
@@ -1868,7 +1971,9 @@ impl Wm {
     /// Do the monitors still look as they did at the last
     /// [`Wm::refresh_monitors`]?
     pub fn monitors_unchanged(&self) -> bool {
-        monitor::enumerate() == self.monitors
+        let mut monitors = monitor::enumerate();
+        self.reserve_strips(&mut monitors);
+        monitors == self.monitors
     }
 
     /// Are some monitors still missing their device path (see
@@ -2181,8 +2286,12 @@ impl Wm {
     }
 
     /// Space above stack windows for the tab bar, DPI-scaled:
-    /// (height of the bar, gap to the window).
+    /// (height of the bar, gap to the window). None while the task bars
+    /// stand in for the tab bars.
     fn stack_offset(&self, monitor_id: &str) -> (i32, i32) {
+        if self.config.config.taskbar.enabled {
+            return (0, 0);
+        }
         let dpi = self
             .monitors
             .iter()
@@ -2194,14 +2303,17 @@ impl Wm {
         )
     }
 
-    /// Shows a tab bar above every stack on the current desktop.
+    /// Shows a tab bar above every stack on the current desktop. With task
+    /// bars there are none: those list the windows of the stacks.
     fn refresh_bars(&mut self) {
+        self.taskbars_dirty = true;
         let current = self.current_desktop();
         let appearance = &self.config.config.appearance;
+        let tab_bars = !self.config.config.taskbar.enabled;
         let mut wanted: Vec<(Tabs, Window, Vec<WindowId>)> = Vec::new();
 
         for ((monitor_id, desktop), ws) in &self.workspaces {
-            if *desktop != current || ws.paused {
+            if *desktop != current || ws.paused || !tab_bars {
                 continue;
             }
             let Some(monitor) = self.monitors.iter().find(|m| m.id == *monitor_id) else {
@@ -2266,6 +2378,294 @@ impl Wm {
             slot.bar.hide();
             slot.windows.clear();
         }
+    }
+
+    // ----- Task bars ---------------------------------------------------------------
+
+    /// Gives every monitor in `monitors` its task bar and reserves its strip
+    /// at the top, or removes the bars while they are switched off.
+    fn dock_taskbars(&mut self, monitors: &[Monitor]) {
+        let (enabled, height) = {
+            let config = &self.config.config.taskbar;
+            (config.enabled, config.height)
+        };
+        if !enabled {
+            // Dropping a bar gives its strip back to Windows.
+            self.taskbars.clear();
+            self.timers.kill(CLOCK_TIMER);
+            return;
+        }
+        self.taskbars
+            .retain(|slot| monitors.iter().any(|m| m.id == slot.monitor));
+        for m in monitors {
+            let index = match self.taskbars.iter().position(|s| s.monitor == m.id) {
+                Some(index) => index,
+                None => match TaskBar::new(self.next_taskbar) {
+                    Ok(bar) => {
+                        self.taskbars.push(TaskSlot {
+                            id: self.next_taskbar,
+                            monitor: m.id.clone(),
+                            bar,
+                        });
+                        self.next_taskbar += 1;
+                        self.taskbars.len() - 1
+                    }
+                    Err(e) => {
+                        tracing::warn!("Task bar could not be created: {e:#}");
+                        continue;
+                    }
+                },
+            };
+            let bar = &mut self.taskbars[index].bar;
+            let before = bar.strip();
+            let strip = bar.dock(m.rect, scale_px(height, m.dpi));
+            if before != Some(strip) {
+                tracing::debug!(monitor = m.id, ?strip, "Task bar docked");
+            }
+        }
+        self.arm_clock();
+        self.taskbars_dirty = true;
+    }
+
+    /// Takes the strips of the task bars off the work areas of freshly read
+    /// monitors. Windows does that too, but only reports it a moment after
+    /// a bar was docked; until then everything would be arranged for the
+    /// old work area first.
+    fn reserve_strips(&self, monitors: &mut [Monitor]) {
+        for m in monitors {
+            let strip = self
+                .taskbars
+                .iter()
+                .find(|slot| slot.monitor == m.id)
+                .and_then(|slot| slot.bar.strip());
+            if let Some(strip) = strip {
+                let work = m.work_area;
+                let top = work.y.max(strip.bottom()).min(work.bottom());
+                m.work_area = Rect::from_ltrb(work.x, top, work.right(), work.bottom());
+            }
+        }
+    }
+
+    /// The shell wants the task bars placed again; after a restart of
+    /// Explorer they also have to register again. Returns whether there are
+    /// any, i.e. whether the monitors need to be refreshed (which places
+    /// them).
+    pub fn taskbars_displaced(&mut self, restarted: bool) -> bool {
+        if restarted {
+            for slot in &mut self.taskbars {
+                slot.bar.forget_registration();
+            }
+        }
+        !self.taskbars.is_empty()
+    }
+
+    /// Reads the list of virtual desktops for the desktop selector.
+    fn read_desktops(&mut self) {
+        self.desktop_ids = if self.desktop_control {
+            vdesk::desktop_ids().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Starts the timer for the next change of the displayed time.
+    fn arm_clock(&self) {
+        let config = &self.config.config.taskbar;
+        if self.taskbars.is_empty()
+            || (config.time_format.is_empty() && config.date_format.is_empty())
+        {
+            self.timers.kill(CLOCK_TIMER);
+        } else {
+            let seconds = config.time_format.contains('s');
+            self.timers
+                .set(CLOCK_TIMER, clock::ms_until_change(seconds));
+        }
+    }
+
+    /// Redraws the task bars if something they show may have changed.
+    /// Called once after every round of events instead of at each place
+    /// that changes something.
+    pub fn flush_taskbars(&mut self) {
+        if !std::mem::take(&mut self.taskbars_dirty) || self.taskbars.is_empty() {
+            return;
+        }
+        if !self.desktop_notices {
+            // Without desktop events the list is not kept up to date.
+            self.read_desktops();
+        }
+        let desktop = self.current_desktop();
+        let focused = position::foreground().filter(|w| self.windows.contains_key(w));
+        let config = &self.config.config;
+        let clock = [
+            clock::date(&config.taskbar.date_format),
+            clock::time(&config.taskbar.time_format),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ");
+        let untiled = self.untiled_tasks(focused);
+        let current_desktop = self.desktop_ids.iter().position(|id| *id == desktop);
+        let desktops = taskbar::desktop_buttons(
+            self.desktop_ids.len(),
+            current_desktop,
+            self.last_desktop_in_use(),
+        );
+
+        let bars: Vec<(usize, Bar)> = self
+            .taskbars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let monitor = self.monitors.iter().find(|m| m.id == slot.monitor)?;
+                let ws = self.workspaces.get(&(monitor.id.clone(), desktop.clone()));
+                let rect = slot.bar.strip()?;
+                // One segment above each zone; windows outside all zones
+                // (floating, minimized) go to the nearest one.
+                let mut spans = ws.map_or_else(Vec::new, |ws| {
+                    taskbar::merge_spans(ws.zones().iter().map(|z| (z.rect.x, z.rect.right())))
+                });
+                if spans.is_empty() {
+                    spans.push((rect.x, rect.right()));
+                }
+                let mut segments: Vec<Segment> = spans
+                    .into_iter()
+                    .map(|(left, right)| Segment {
+                        left,
+                        right,
+                        tasks: Vec::new(),
+                    })
+                    .collect();
+                let tiled = ws.map_or_else(Vec::new, |ws| self.tiled_tasks(ws, focused));
+                let untiled = untiled
+                    .iter()
+                    .filter(|(on, ..)| *on == monitor.id)
+                    .map(|(_, x, task)| (*x, task.clone()));
+                for (x, task) in tiled.into_iter().chain(untiled) {
+                    if let Some(i) = taskbar::nearest_segment(&segments, x) {
+                        segments[i].tasks.push(task);
+                    }
+                }
+                let bar = Bar {
+                    rect,
+                    dpi: monitor.dpi,
+                    desktops,
+                    current_desktop,
+                    segments,
+                    clock: clock.clone(),
+                    background: config.appearance.zone_color,
+                    highlight: config.appearance.zone_highlight_color,
+                };
+                Some((i, bar))
+            })
+            .collect();
+        for (i, bar) in bars {
+            if let Err(e) = self.taskbars[i].bar.show(bar) {
+                tracing::warn!("Task bar could not be drawn: {e:#}");
+            }
+        }
+    }
+
+    /// Index of the last desktop that holds windows: tiled ones (also on
+    /// other desktops, the workspaces know them), floating and minimized
+    /// ones. Scratchpads do not count, they are not listed either.
+    fn last_desktop_in_use(&self) -> Option<usize> {
+        let index = |id: &str| self.desktop_ids.iter().position(|d| d == id);
+        let tiled = self
+            .workspaces
+            .iter()
+            .filter(|(_, ws)| !ws.is_empty())
+            .filter_map(|((_, desktop), _)| index(desktop));
+        let untiled = self
+            .windows
+            .iter()
+            .filter(|(window, tracked)| {
+                tracked.mode != Mode::Scratchpad && self.workspace_of(**window).is_none()
+            })
+            .filter_map(|(window, _)| self.desktops.as_ref()?.window_desktop(*window))
+            .filter_map(|id| index(&id));
+        tiled.chain(untiled).max()
+    }
+
+    /// The tiled windows of a workspace in the order of its zones, each with
+    /// the horizontal center of its place.
+    fn tiled_tasks(&self, ws: &Workspace, focused: Option<Window>) -> Vec<(i32, Task)> {
+        ws.placements()
+            .into_iter()
+            .filter_map(|p| {
+                let window = Window::from_id(p.id);
+                let tracked = self.windows.get(&window)?;
+                let task = Task {
+                    window,
+                    title: tracked.title.clone(),
+                    state: if focused == Some(window) {
+                        TaskState::Focused
+                    } else if p.visible {
+                        TaskState::Visible
+                    } else {
+                        TaskState::Hidden
+                    },
+                    stacked: p.stacked,
+                };
+                Some((p.rect.center().0, task))
+            })
+            .collect()
+    }
+
+    /// Floating and minimized windows on the current desktop with the
+    /// monitor they are on and their horizontal center, in a fixed order
+    /// (the windows are kept in a hash map).
+    fn untiled_tasks(&self, focused: Option<Window>) -> Vec<(String, i32, Task)> {
+        let mut tasks: Vec<(String, i32, Task)> = self
+            .windows
+            .iter()
+            .filter(|(window, tracked)| {
+                tracked.mode != Mode::Scratchpad
+                    && self.workspace_of(**window).is_none()
+                    // Windows on other desktops are hidden by the shell.
+                    && window.cloak() == Cloak::None
+            })
+            .filter_map(|(&window, tracked)| {
+                let minimized = tracked.minimized || window.is_minimized();
+                let task = Task {
+                    window,
+                    title: tracked.title.clone(),
+                    state: if minimized {
+                        TaskState::Minimized
+                    } else if focused == Some(window) {
+                        TaskState::Focused
+                    } else {
+                        TaskState::Visible
+                    },
+                    stacked: false,
+                };
+                // A minimized window sits far off the screen; what counts
+                // for it is where it will be restored.
+                let rect = if minimized {
+                    window.normal_rect()
+                } else {
+                    window.rect()
+                };
+                let monitor = self.monitor_of(window, minimized)?;
+                Some((monitor.id.clone(), rect.center().0, task))
+            })
+            .collect();
+        tasks.sort_by_key(|(_, _, task)| task.window.id());
+        tasks
+    }
+
+    /// Monitor a window is on. A minimized window sits far off the screen;
+    /// what counts for it is where it will be restored.
+    fn monitor_of(&self, window: Window, minimized: bool) -> Option<&Monitor> {
+        let by_position = || {
+            let handle = monitor::handle_for_window(window);
+            self.monitors.iter().find(|m| m.handle == handle)
+        };
+        let restored = minimized.then(|| window.normal_rect().center());
+        restored
+            .and_then(|(x, y)| self.monitors.iter().find(|m| m.rect.contains_point(x, y)))
+            .or_else(by_position)
+            .or(self.monitors.first())
     }
 
     /// Monitor and layout the zone editor should open with.

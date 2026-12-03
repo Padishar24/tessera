@@ -50,6 +50,10 @@ const MONITOR_RETRY_TIMER: usize = 104;
 const MONITOR_RETRY_MS: u32 = 1_000;
 /// Give up after this many attempts; the GDI names then remain in use.
 const MONITOR_RETRIES: u32 = 15;
+/// Timer: place the task bars again once the shell has stopped asking for
+/// it (docking a bar is followed by dozens of such notifications).
+const TASKBAR_TIMER: usize = 105;
+const TASKBAR_DELAY_MS: u32 = 150;
 /// First lines of `scenes.toml`.
 const SCENES_HEADER: &str = "\
 # Tessera - saved scenes
@@ -230,6 +234,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         daemon.timers.set(MONITOR_RETRY_TIMER, MONITOR_RETRY_MS);
     }
     daemon.timers.set(HOOK_TIMER, HOOK_INTERVAL_MS);
+    daemon.wm.flush_taskbars();
     msgloop::run(|| daemon.process_events());
 
     daemon.save_state();
@@ -307,6 +312,10 @@ impl Daemon {
                 Event::Timer(HOOK_TIMER) => self.hotkeys.reinstall(),
                 Event::Timer(SCENE_TIMER) => self.apply_auto_scene(),
                 Event::Timer(MONITOR_RETRY_TIMER) => self.retry_monitors(),
+                Event::Timer(TASKBAR_TIMER) => {
+                    self.timers.kill(TASKBAR_TIMER);
+                    self.refresh_monitors();
+                }
                 Event::Resumed => {
                     tracing::info!("Resumed from standby");
                     self.hotkeys.reinstall();
@@ -314,8 +323,17 @@ impl Daemon {
                 }
                 Event::Timer(id) => self.wm.on_timer(id),
                 Event::TabClicked { bar, x, middle } => self.wm.on_tab_clicked(bar, x, middle),
+                Event::TaskBarClicked { bar, x, button } => {
+                    self.wm.on_taskbar_clicked(bar, x, button);
+                }
+                Event::TaskBarsDisplaced { restarted } => {
+                    if self.wm.taskbars_displaced(restarted) {
+                        self.timers.set(TASKBAR_TIMER, TASKBAR_DELAY_MS);
+                    }
+                }
             }
         }
+        self.wm.flush_taskbars();
         // Hints end on their own (timeout, a window was chosen): release the
         // keyboard then.
         let capture = self.wm.hints_active();

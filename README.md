@@ -84,6 +84,7 @@ Windows you maximize yourself stay maximized and return to their tile when resto
 
 - `config.toml`:
   - Gaps, colors, the key that shows the zones while dragging
+  - The task bar (`[taskbar]`, see below)
   - Keyboard shortcuts (`"win+alt+h" = "focus left"`)
   - Window rules (`[[rules]]` with `exe`, `class` or `title` → `ignore`, `float` or `zone`)
   - Scratchpads (`[[scratchpads]]`, see below)
@@ -174,6 +175,33 @@ topmost File Explorer window on the current desktop instead of another window, r
 window if it is minimized. Without such a window, a new one opens as usual. A `win+e` entry
 under `[keybindings]` takes precedence. The action is also available as `open-explorer`, e.g.
 for another shortcut or `tesserac msg open-explorer`.
+
+### Task bar
+
+With `enabled = true` under `[taskbar]` (off by default), every monitor gets a bar at its top
+edge:
+
+| Part | Shows | Click |
+|---|---|---|
+| Desktops | One button for each virtual desktop up to the last one that holds windows, and one more; the current one highlighted | Switches to that desktop; the extra button creates the desktop if it does not exist yet |
+| Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); middle-click closes it |
+| Clock | Date and time | – |
+
+The windows are **aligned to the zones**: the part of the bar above a zone lists the windows
+of that zone, followed by floating and minimized windows that are over it. Only the room taken
+by the desktop buttons and the clock is left out. The focused window is highlighted, windows
+hidden in a stack or behind a monocle window are dimmed, minimized ones more so.
+
+While the task bar is on, **stacks have no tab bar of their own**: their windows look like
+any others in the task bar, but are stretched over the whole width of the zone, like the tabs
+were, and a click brings one to the front of the stack.
+
+The bar registers with Windows as an app bar, so its strip is taken off the work area: tiles,
+maximized windows and floating windows all start below it. A full-screen application covers
+it. `height` sets its height in logical pixels; `time_format` and `date_format` are Windows
+format pictures (`HH:mm:ss`, `h:mm tt`, `dddd d MMMM yyyy`, ...) and `""` hides that part.
+Scratchpads are not listed. The desktop buttons need the desktop interface described under
+[Limitations](#limitations).
 
 ### Zone modes
 
