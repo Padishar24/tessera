@@ -453,8 +453,8 @@ impl Painter<'_> {
         let brush = self.brush(color, alpha)?;
         let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
         let point = |(x, y): (f32, f32)| Vector2 {
-            X: x - ox,
-            Y: y - oy,
+            x: x - ox,
+            y: y - oy,
         };
         // SAFETY: inside BeginDraw/EndDraw.
         unsafe {

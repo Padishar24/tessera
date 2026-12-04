@@ -2,6 +2,7 @@
 //! window manager. Runs on the main thread.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -160,10 +161,10 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     let (tx, app_events) = mpsc::channel();
 
     let menu_tx = tx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let _ = menu_tx.send(AppEvent::Menu(event.id));
         waker.wake();
-    }));
+    })));
     let hotkey_tx = tx.clone();
     let hotkeys = Hotkeys::start(move |event| {
         let _ = hotkey_tx.send(match event {
@@ -242,7 +243,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
 
     daemon.save_state();
     daemon.wm.shutdown();
-    MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+    MenuEvent::set_event_handler(None);
     drop(daemon);
     drop(window);
     tracing::info!("Tessera stopped");
