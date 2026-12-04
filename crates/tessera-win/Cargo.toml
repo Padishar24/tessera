@@ -15,7 +15,7 @@ tessera-core.workspace = true
 tracing.workspace = true
 winvd.workspace = true
 # Point type of Direct2D (`D2D_POINT_2F`), e.g. for `DrawLine`.
-windows-numerics = "0.3"
+windows-numerics = "0.101"
 # Only for the HWND type that winvd expects.
 windows_058 = { package = "windows", version = "0.58", features = ["Win32_Foundation"] }
 
