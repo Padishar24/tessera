@@ -13,20 +13,25 @@ use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
 use tessera_core::keys::Modifiers;
 use tessera_core::monitor_id::{MonitorKey, match_monitors, model_of};
 use tessera_core::nav;
+use tessera_core::parked::Parked;
 use tessera_core::rules::{RuleEffect, WindowProps};
 use tessera_core::scene::{Scene as SavedScene, SceneMonitor, SceneWindow};
 use tessera_core::scratchpad::expand_env;
-use tessera_core::state::{SavedState, SavedWindow, SavedWorkspace};
+use tessera_core::state::{
+    RestoredStacks, SavedStack, SavedState, SavedWindow, SavedWorkspace, StackPlace,
+};
 use tessera_core::tree::{Node, Orientation, Placement, WindowId, ZoneMode};
 use tessera_core::workspace::Zone;
 use tessera_core::workspace::{DropSide, DropTarget, Workspace};
 use tessera_win::clock;
 use tessera_win::events::{MouseButton, WindowEvent};
 use tessera_win::hints::{Hint, HintOverlay, HintStyle};
+use tessera_win::menu::Item as MenuItem;
 use tessera_win::monitor::{self, Monitor};
 use tessera_win::msgloop::Timers;
 use tessera_win::overlay::{Scene, Style, ZoneOverlay};
 use tessera_win::position;
+use tessera_win::preview::Preview;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
 use tessera_win::taskbar::{
     self, Bar, BarHit, DragMark, DropMark, Segment, Spot, Task, TaskBar, TaskState,
@@ -55,6 +60,21 @@ const HINT_TIMER: usize = 4;
 const HINT_MS: u32 = 8_000;
 /// Timer: the time shown in the task bars changes.
 const CLOCK_TIMER: usize = 5;
+/// After a desktop switch: time Windows gets to move the focus itself
+/// before Tessera looks whether it stayed behind.
+const DESKTOP_FOCUS_TIMER: usize = 6;
+const DESKTOP_FOCUS_MS: u32 = 150;
+/// How long the pointer rests on an entry of a task bar before the picture
+/// of its window appears.
+const HOVER_TIMER: usize = 7;
+const HOVER_MS: u32 = 450;
+
+/// Entries of the menu of a task bar entry; desktops and monitors are
+/// numbered from their base.
+const MENU_CLOSE: u32 = 1;
+const MENU_FLOAT: u32 = 2;
+const MENU_DESKTOP: u32 = 100;
+const MENU_MONITOR: u32 = 200;
 /// A window that appears this long after its scratchpad's program was
 /// started is shown right away.
 const SCRATCHPAD_LAUNCH_WAIT: Duration = Duration::from_secs(30);
@@ -246,6 +266,14 @@ pub struct Wm {
     border: Option<Window>,
     /// State from the last run, consumed when windows are inserted.
     saved: SavedState,
+    /// Stacks of the last run that are forming again.
+    restored_stacks: RestoredStacks<WsKey>,
+    /// Workspaces of monitors that are not connected, by desktop; they
+    /// return with the monitor.
+    parked: Parked<String>,
+    /// Model of every monitor seen in this run, by identifier: a monitor
+    /// that is gone is recognized by it when it returns on another port.
+    monitor_models: HashMap<String, String>,
     /// GUID of the current desktop, tracked via the desktop events and
     /// queried again on every [`Wm::refresh_monitors`] (also after
     /// standby).
@@ -278,7 +306,13 @@ pub struct Wm {
     desktop_ids: Vec<String>,
     /// Windows that asked for attention and have not had the focus since.
     attention: HashSet<Window>,
+    /// The window that last had the focus on each desktop (by GUID).
+    desktop_focus: HashMap<String, Window>,
     bar_drag: Option<BarDrag>,
+    /// The task bar entry the pointer is on: the bar and the window.
+    hover: Option<(usize, Window)>,
+    /// Shows the window of `hover`; created when first needed.
+    preview: Option<Preview>,
 }
 
 impl Wm {
@@ -306,6 +340,9 @@ impl Wm {
             bars: Vec::new(),
             border: None,
             saved: SavedState::default(),
+            restored_stacks: RestoredStacks::default(),
+            parked: Parked::default(),
+            monitor_models: HashMap::new(),
             desktop_cache: vdesk::current_desktop().unwrap_or_default(),
             desktop_notices,
             drifting: HashSet::new(),
@@ -320,6 +357,9 @@ impl Wm {
             taskbars_dirty: false,
             desktop_ids: Vec::new(),
             attention: HashSet::new(),
+            desktop_focus: HashMap::new(),
+            hover: None,
+            preview: None,
             bar_drag: None,
         };
         wm.sync_scratchpads();
@@ -409,6 +449,8 @@ impl Wm {
             DesktopNotice::Switched => {
                 self.update_border(position::foreground());
                 self.refresh_bars();
+                self.timers.set(DESKTOP_FOCUS_TIMER, DESKTOP_FOCUS_MS);
+                self.hide_preview();
             }
             DesktopNotice::Created => {}
             DesktopNotice::Removed { removed, fallback } => {
@@ -420,6 +462,7 @@ impl Wm {
                     .filter(|(_, desktop)| *desktop == removed)
                     .cloned()
                     .collect();
+                self.parked.forget_desktop(&removed);
                 self.with_batched_apply(|wm| {
                     for key in orphans {
                         let ws = wm.workspaces.remove(&key).expect("exists");
@@ -451,30 +494,45 @@ impl Wm {
     /// Current state for saving. Workspaces that were not created in this
     /// run (e.g. disconnected monitor) are kept.
     pub fn saved_state(&self) -> SavedState {
-        let mut workspaces: Vec<SavedWorkspace> = self
-            .workspaces
-            .iter()
-            .map(|((monitor, desktop), ws)| SavedWorkspace {
-                monitor: monitor.clone(),
-                desktop: desktop.clone(),
-                layout: ws.layout.clone(),
-                paused: ws.paused,
-                zones: ws.zones().iter().map(|z| z.mode).collect(),
-                windows: ws
-                    .windows()
-                    .into_iter()
-                    .filter_map(|id| {
-                        let tracked = self.windows.get(&Window::from_id(id))?;
-                        Some(SavedWindow {
-                            exe: tracked.exe.clone(),
-                            class: tracked.class.clone(),
-                            title: tracked.title.clone(),
-                            zone: ws.zone_of(id)?,
+        let mut workspaces: Vec<SavedWorkspace> =
+            self.workspaces
+                .iter()
+                .map(|((monitor, desktop), ws)| SavedWorkspace {
+                    monitor: monitor.clone(),
+                    desktop: desktop.clone(),
+                    layout: ws.layout.clone(),
+                    paused: ws.paused,
+                    zones: ws.zones().iter().map(|z| z.mode).collect(),
+                    windows: ws
+                        .zones()
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(zone, z)| {
+                            let stacks = z.tree.stacks();
+                            z.tree.windows().into_iter().filter_map(move |id| {
+                                let tracked = self.windows.get(&Window::from_id(id))?;
+                                let stack = stacks.iter().enumerate().find_map(
+                                    |(group, (windows, active))| {
+                                        let index = windows.iter().position(|w| *w == id)?;
+                                        Some(SavedStack {
+                                            group,
+                                            index,
+                                            active: index == *active,
+                                        })
+                                    },
+                                );
+                                Some(SavedWindow {
+                                    exe: tracked.exe.clone(),
+                                    class: tracked.class.clone(),
+                                    title: tracked.title.clone(),
+                                    zone,
+                                    stack,
+                                })
+                            })
                         })
-                    })
-                    .collect(),
-            })
-            .collect();
+                        .collect(),
+                })
+                .collect();
         let untouched = self.saved.workspaces.iter().filter(|s| {
             !self
                 .workspaces
@@ -649,11 +707,13 @@ impl Wm {
     /// desktop: switch to it; the button after the last desktop creates
     /// one.
     pub fn on_taskbar_clicked(&mut self, bar: usize, x: i32, button: MouseButton) {
+        self.quiet_preview();
         let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
             return;
         };
         match (slot.bar.hit_at(x), button) {
             (Some(BarHit::Task(window)), MouseButton::Left) => self.activate(window),
+            (Some(BarHit::Task(window)), MouseButton::Right) => self.taskbar_menu(bar, window),
             (Some(BarHit::Task(window)), MouseButton::Middle) => {
                 tracing::debug!(hwnd = window.id(), "Closing window from the task bar");
                 position::close(window);
@@ -670,6 +730,291 @@ impl Wm {
             _ => {}
         }
         self.taskbars_dirty = true;
+    }
+
+    /// The menu of a task bar entry: float or tile the window, move it to
+    /// another desktop or monitor, close it.
+    fn taskbar_menu(&mut self, bar: usize, window: Window) {
+        let Some(tracked) = self.windows.get(&window) else {
+            return;
+        };
+        // Minimized windows are not arranged while they are.
+        let movable = self.bar_draggable(window);
+        let minimized = tracked.minimized || window.is_minimized();
+        let float = if tracked.mode == Mode::Tiled {
+            "Float"
+        } else {
+            "Tile"
+        };
+        let mut items = vec![MenuItem::Entry {
+            id: MENU_FLOAT,
+            label: float.into(),
+            checked: false,
+            enabled: movable,
+        }];
+
+        let desktops = self.desktop_ids.len();
+        if self.desktop_control && desktops > 0 {
+            let on = match self.workspace_of(window) {
+                Some((_, desktop)) => Some(desktop),
+                None => self
+                    .desktops
+                    .as_ref()
+                    .and_then(|d| d.window_desktop(window)),
+            };
+            let mut entries: Vec<MenuItem> = self
+                .desktop_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let here = on.as_ref() == Some(id);
+                    MenuItem::Entry {
+                        id: MENU_DESKTOP + i as u32,
+                        label: format!("Desktop {}", i + 1),
+                        checked: here,
+                        enabled: !here,
+                    }
+                })
+                .collect();
+            entries.push(MenuItem::Separator);
+            entries.push(MenuItem::entry(
+                MENU_DESKTOP + desktops as u32,
+                "New desktop",
+            ));
+            items.push(MenuItem::Submenu {
+                label: "Move to desktop".into(),
+                items: entries,
+            });
+        }
+
+        // From left to right, as they stand.
+        let mut monitors: Vec<&Monitor> = self.monitors.iter().collect();
+        monitors.sort_by_key(|m| (m.rect.x, m.rect.y));
+        let monitor_ids: Vec<String> = monitors.iter().map(|m| m.id.clone()).collect();
+        if monitors.len() > 1 {
+            let on = match self.workspace_of(window) {
+                Some((monitor, _)) => Some(monitor),
+                None => self.monitor_of(window, minimized).map(|m| m.id.clone()),
+            };
+            let entries = monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let here = on.as_ref() == Some(&m.id);
+                    MenuItem::Entry {
+                        id: MENU_MONITOR + i as u32,
+                        label: format!("{}: {}", i + 1, m.name),
+                        checked: here,
+                        enabled: movable && !here,
+                    }
+                })
+                .collect();
+            items.push(MenuItem::Submenu {
+                label: "Move to monitor".into(),
+                items: entries,
+            });
+        }
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::entry(MENU_CLOSE, "Close"));
+
+        let previous = position::foreground();
+        let (x, y) = position::cursor_pos();
+        let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
+            return;
+        };
+        let chosen = slot.bar.menu(x, y, &items);
+
+        // The menu ran its own message loop, and nothing was looked after
+        // meanwhile: the window may be gone or no longer be what the menu
+        // was built for.
+        let known = self.windows.contains_key(&window) && window.exists();
+        let mut refocus = previous;
+        match chosen {
+            Some(MENU_CLOSE) if known => {
+                tracing::debug!(hwnd = window.id(), "Closing window from the task bar");
+                position::close(window);
+            }
+            Some(MENU_FLOAT) if known && self.bar_draggable(window) => {
+                if let Err(message) = self.toggle_float_of(window) {
+                    tracing::info!("{message}");
+                }
+                refocus = Some(window);
+            }
+            Some(id) if known && (MENU_DESKTOP..MENU_MONITOR).contains(&id) => {
+                let index = (id - MENU_DESKTOP) as usize;
+                // An outdated menu must not create more than one desktop.
+                let allowed = vdesk::desktop_ids().is_ok_and(|ids| index <= ids.len());
+                if allowed {
+                    if let Err(message) = self.send_to_desktop(window, index) {
+                        tracing::warn!("{message}");
+                    }
+                    // Focusing it again would switch to its new desktop.
+                    refocus = refocus.filter(|w| *w != window);
+                }
+            }
+            Some(id) if known && id >= MENU_MONITOR && self.bar_draggable(window) => {
+                if let Some(monitor) = monitor_ids.get((id - MENU_MONITOR) as usize) {
+                    self.send_to_monitor(window, monitor);
+                    refocus = Some(window);
+                }
+            }
+            _ => {}
+        }
+        // The task bar took the focus for its menu.
+        let target = refocus.filter(|w| {
+            w.exists() && !w.is_minimized() && w.cloak() == Cloak::None && !self.is_off_desktop(*w)
+        });
+        match target {
+            Some(window) => {
+                position::focus(window);
+            }
+            None if position::foreground().is_some_and(is_own_window) => {
+                position::focus_shell();
+            }
+            None => {}
+        }
+        self.taskbars_dirty = true;
+    }
+
+    /// Moves a window to another monitor: a tiled one into the workspace
+    /// there, a floating one to the middle of it.
+    fn send_to_monitor(&mut self, window: Window, monitor: &str) {
+        let Some(area) = self
+            .monitors
+            .iter()
+            .find(|m| m.id == monitor)
+            .map(|m| m.work_area)
+        else {
+            return;
+        };
+        match self.workspace_of(window) {
+            Some((on, _)) if on == monitor => {}
+            Some((_, desktop)) => {
+                self.untile(window);
+                self.tile(window, Some(((monitor.to_owned(), desktop), None)));
+            }
+            None => {
+                let rect = window.normal_rect();
+                let (width, height) = (rect.width.min(area.width), rect.height.min(area.height));
+                position::set_rect(
+                    window,
+                    Rect::new(
+                        area.x + (area.width - width) / 2,
+                        area.y + (area.height - height) / 2,
+                        width,
+                        height,
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The wheel was turned over a task bar: over the entries of a stack it
+    /// goes through its windows, towards the user to the next one.
+    pub fn on_taskbar_wheel(&mut self, bar: usize, x: i32, steps: i32) {
+        self.quiet_preview();
+        let hit = self
+            .taskbars
+            .iter()
+            .find(|s| s.id == bar)
+            .and_then(|s| s.bar.hit_at(x));
+        let Some(BarHit::Task(window)) = hit else {
+            return;
+        };
+        let Some(key) = self.workspace_of(window) else {
+            return;
+        };
+        let id = window.id();
+        let forward = steps < 0;
+        let ws = self.workspaces.get_mut(&key).expect("exists");
+        let mut front = None;
+        for _ in 0..steps.unsigned_abs().min(8) {
+            front = ws
+                .with_tree(id, |tree, _, _| tree.cycle_stack(id, forward))
+                .flatten();
+        }
+        if let Some(front) = front {
+            self.apply(&key);
+            position::focus(Window::from_id(front));
+            self.taskbars_dirty = true;
+        }
+    }
+
+    /// The pointer moved over a task bar (`x` relative to it) or left it.
+    /// Resting on the entry of a window shows a live picture of it; once
+    /// one is shown, it follows the pointer from entry to entry at once.
+    pub fn on_taskbar_hover(&mut self, bar: usize, x: Option<i32>) {
+        if !self.config.config.taskbar.preview || self.bar_drag.is_some() {
+            return;
+        }
+        let hit = x.and_then(|x| {
+            self.taskbars
+                .iter()
+                .find(|s| s.id == bar)
+                .and_then(|s| s.bar.hit_at(x))
+        });
+        let target = match hit {
+            Some(BarHit::Task(window)) => Some((bar, window)),
+            _ => None,
+        };
+        if target == self.hover {
+            return;
+        }
+        let showing = self.preview.as_ref().is_some_and(|p| p.source().is_some());
+        match target {
+            None => self.hide_preview(),
+            Some(_) if showing => {
+                self.hover = target;
+                self.show_preview();
+            }
+            Some(_) => {
+                self.hover = target;
+                self.timers.set(HOVER_TIMER, HOVER_MS);
+            }
+        }
+    }
+
+    /// Shows the picture of the window whose entry the pointer rests on.
+    fn show_preview(&mut self) {
+        self.timers.kill(HOVER_TIMER);
+        let Some((bar, window)) = self.hover else {
+            return;
+        };
+        let place = self.taskbars.iter().find(|s| s.id == bar).and_then(|slot| {
+            let monitor = self.monitors.iter().find(|m| m.id == slot.monitor)?;
+            Some((slot.bar.task_rect(window)?, monitor.rect, monitor.dpi))
+        });
+        let Some((anchor, bounds, dpi)) = place else {
+            return self.hide_preview();
+        };
+        if self.preview.is_none() {
+            match Preview::new() {
+                Ok(preview) => self.preview = Some(preview),
+                Err(e) => tracing::warn!("Window preview is not available: {e:#}"),
+            }
+        }
+        let background = self.config.config.appearance.zone_color;
+        if let Some(preview) = &mut self.preview {
+            preview.show(window, anchor, bounds, dpi, background);
+        }
+    }
+
+    /// Takes the picture away until the pointer rests on an entry again.
+    fn hide_preview(&mut self) {
+        self.timers.kill(HOVER_TIMER);
+        self.hover = None;
+        if let Some(preview) = &mut self.preview {
+            preview.hide();
+        }
+    }
+
+    /// Takes the picture away while the pointer stays where it is, e.g.
+    /// after a click: it only comes back for another entry.
+    fn quiet_preview(&mut self) {
+        self.timers.kill(HOVER_TIMER);
+        if let Some(preview) = &mut self.preview {
+            preview.hide();
+        }
     }
 
     /// A window is dragged by its entry in a task bar (`from`: where the
@@ -704,6 +1049,7 @@ impl Wm {
                 mark: None,
             });
             self.taskbars_dirty = true;
+            self.quiet_preview();
         }
         let window = self.bar_drag.as_ref().expect("set above").window;
         let (drop, mark) = self.bar_drop_at(window, x, y).unzip();
@@ -878,6 +1224,11 @@ impl Wm {
                 self.arm_clock();
                 self.taskbars_dirty = true;
             }
+            HOVER_TIMER => self.show_preview(),
+            DESKTOP_FOCUS_TIMER => {
+                self.timers.kill(DESKTOP_FOCUS_TIMER);
+                self.focus_on_desktop();
+            }
             FLASH_TIMER => {
                 self.timers.kill(FLASH_TIMER);
                 if self.drag.is_none() {
@@ -900,9 +1251,12 @@ impl Wm {
         };
         let connections_changed =
             !self.monitors.is_empty() && ids(&monitors) != ids(&self.monitors);
-        if connections_changed {
-            self.follow_monitor_ids(&monitors);
-        }
+        // Monitors that were just connected.
+        let fresh = if connections_changed {
+            self.follow_monitor_ids(&monitors)
+        } else {
+            Vec::new()
+        };
         self.dock_taskbars(&monitors);
         self.reserve_strips(&mut monitors);
         if monitors != self.monitors {
@@ -925,7 +1279,15 @@ impl Wm {
         // unnoticed until the next switch.
         self.desktop_cache = vdesk::current_desktop().unwrap_or_default();
         self.read_desktops();
-        self.relayout_workspaces();
+        for m in &self.monitors {
+            if let Some(model) = &m.model {
+                self.monitor_models.insert(m.id.clone(), model.clone());
+            }
+        }
+        self.with_batched_apply(|wm| {
+            wm.unpark(&fresh);
+            wm.relayout_workspaces();
+        });
         connections_changed
     }
 
@@ -933,8 +1295,9 @@ impl Wm {
     /// path not known yet right after docking, or known again; another
     /// port) keep their workspaces: they are renamed instead of being
     /// treated as removed, which would pile their windows onto the primary
-    /// monitor.
-    fn follow_monitor_ids(&mut self, monitors: &[Monitor]) {
+    /// monitor. Returns the identifiers of the monitors that were not there
+    /// before.
+    fn follow_monitor_ids(&mut self, monitors: &[Monitor]) -> Vec<String> {
         let old: Vec<MonitorKey<'_>> = self.monitors.iter().map(Monitor::key).collect();
         let new: Vec<MonitorKey<'_>> = monitors.iter().map(Monitor::key).collect();
         let mut matched = match_monitors(&old, &new);
@@ -950,6 +1313,17 @@ impl Wm {
                 free(j) && n.device == o.device && (!o.has_device_path() || !n.has_device_path())
             });
         }
+        let fresh: Vec<String> = monitors
+            .iter()
+            .enumerate()
+            .filter(|(j, n)| match matched.iter().position(|m| *m == Some(*j)) {
+                None => true,
+                // There before, but under a stand-in name and without a
+                // model: only now it can be told which monitor it is.
+                Some(i) => self.monitors[i].model.is_none() && n.model.is_some(),
+            })
+            .map(|(_, n)| n.id.clone())
+            .collect();
         let renames: Vec<(String, String)> = matched
             .into_iter()
             .zip(&old)
@@ -988,12 +1362,16 @@ impl Wm {
                     pending.monitor.clone_from(&to);
                 }
             }
+            self.parked.monitor_renamed(&from, &to);
         }
+        fresh
     }
 
     /// After reloading the configuration: apply rules, gaps and layouts.
     pub fn config_changed(&mut self) {
         self.end_hints();
+        // The pictures may have been switched off.
+        self.hide_preview();
         let ignored: Vec<Window> = self
             .windows
             .iter_mut()
@@ -1158,6 +1536,11 @@ impl Wm {
         }
         self.drifting.remove(&window);
         self.attention.remove(&window);
+        self.desktop_focus.retain(|_, w| *w != window);
+        self.parked.forget_window(window.id());
+        if self.hover.is_some_and(|(_, w)| w == window) {
+            self.hide_preview();
+        }
         for slot in &mut self.scratch {
             if slot.window == Some(window) {
                 slot.window = None;
@@ -1205,14 +1588,46 @@ impl Wm {
             (None, Some((monitor, _))) => ((monitor.clone(), self.key_for_window(window).1), None),
             (None, None) => (self.key_for_window(window), None),
         };
-        // Without a rule: the zone from the last run, if the window was there.
+        // Without a rule: the place from the last run, if the window was there.
         let saved_monitor = self.saved_monitor(&key.0, &key.1);
-        let zone = rule_zone.or(pending.map(|(_, zone)| zone)).or_else(|| {
-            let tracked = &self.windows[&window];
-            self.saved.take_zone(&saved_monitor, &key.1, props(tracked))
-        });
+        let given = rule_zone.or(pending.map(|(_, zone)| zone));
+        let saved = match given {
+            Some(_) => None,
+            None => {
+                let tracked = &self.windows[&window];
+                self.saved
+                    .take_window(&saved_monitor, &key.1, props(tracked))
+            }
+        };
+        let zone = given.or(saved.as_ref().map(|s| s.zone));
         let maximized = window.is_maximized();
-        self.workspace_mut(&key).insert(window.id(), zone, next_to);
+        let id = window.id();
+        self.workspace_mut(&key);
+        let ws = self.workspaces.get_mut(&key).expect("just created");
+        // Back into the stack it was in, next to the members that returned
+        // before it and are still in that zone.
+        let restored = saved.is_some() || self.adopting;
+        let place = saved
+            .and_then(|s| s.stack.map(|stack| (s.zone, stack)))
+            .filter(|(zone, _)| *zone < ws.zones().len())
+            .and_then(|(zone, stack)| {
+                let there = |member| ws.zone_of(member) == Some(zone);
+                self.restored_stacks
+                    .join(key.clone(), zone, stack, id, there)
+            })
+            // Later on, e.g. restored from the task bar, the window was
+            // asked for: it stays in front of its stack.
+            .map(|place| StackPlace {
+                front: place.front.filter(|_| self.adopting),
+                ..place
+            });
+        if restored {
+            // Also what was opened while Tessera was not running: nobody
+            // put it into the stack that happens to come before it.
+            ws.insert_restored(id, zone, next_to, place);
+        } else {
+            ws.insert(id, zone, next_to);
+        }
         self.apply(&key);
         // `apply` leaves maximized windows alone; on insertion, however, the
         // maximization is lifted (in a batch phase only at its end).
@@ -1287,6 +1702,7 @@ impl Wm {
         self.foreground = Some(window);
         self.attention.remove(&window);
         self.update_border(Some(window));
+        self.note_desktop_focus(window);
         let Some(key) = self.workspace_of(window) else {
             self.refresh_bars();
             return;
@@ -1302,6 +1718,101 @@ impl Wm {
         } else {
             // Update the z-order of the tab bars.
             self.refresh_bars();
+        }
+    }
+
+    /// Remembers a managed window as the one last focused on its desktop.
+    /// Scratchpads do not count: they follow the user from desktop to
+    /// desktop.
+    fn note_desktop_focus(&mut self, window: Window) {
+        if !self
+            .windows
+            .get(&window)
+            .is_some_and(|t| t.mode != Mode::Scratchpad)
+        {
+            return;
+        }
+        let desktop = match self.workspace_of(window) {
+            Some((_, desktop)) => desktop,
+            None => self
+                .desktops
+                .as_ref()
+                .and_then(|d| d.window_desktop(window))
+                .unwrap_or_else(|| self.current_desktop()),
+        };
+        self.desktop_focus.insert(desktop, window);
+    }
+
+    /// Is the window on another desktop than the current one? `false` for
+    /// windows that are on all desktops or belong to the shell.
+    fn is_off_desktop(&self, window: Window) -> bool {
+        match self
+            .desktops
+            .as_ref()
+            .and_then(|d| d.is_on_current_desktop(window))
+        {
+            Some(here) => !here,
+            None => window.cloak() == Cloak::OtherDesktop,
+        }
+    }
+
+    /// After a desktop switch the focus can stay behind on a window of the
+    /// desktop that was left, above all when the switch did not come from
+    /// the keyboard shortcuts of Windows: typing would then go to a window
+    /// nobody sees. In that case the window that last had the focus on the
+    /// current desktop gets it, otherwise one of the monitor in use, and on
+    /// an empty desktop the desktop itself.
+    fn focus_on_desktop(&mut self) {
+        // The desktop having the focus is like no window having it: that is
+        // how an empty desktop is left again.
+        let foreground = position::foreground().filter(|w| !position::is_shell(*w));
+        if foreground.is_some_and(|w| !self.is_off_desktop(w)) {
+            return;
+        }
+        let desktop = self.current_desktop();
+        let usable = |wm: &Self, window: Window| {
+            wm.windows
+                .get(&window)
+                .is_some_and(|t| t.mode != Mode::Scratchpad && !t.minimized)
+                && !window.is_minimized()
+                && window.cloak() == Cloak::None
+                && !wm.is_off_desktop(window)
+        };
+        let remembered = self
+            .desktop_focus
+            .get(&desktop)
+            .copied()
+            .filter(|w| usable(self, *w));
+        let of_workspace = |wm: &Self, monitor: &str| {
+            let ws = wm.workspaces.get(&(monitor.to_owned(), desktop.clone()))?;
+            ws.last_focus
+                .or_else(|| ws.placements().iter().find(|p| p.visible).map(|p| p.id))
+                .map(Window::from_id)
+                .filter(|w| usable(wm, *w))
+        };
+        let in_use = self.monitor_at_cursor().map(|m| m.id.clone());
+        let target = remembered
+            .or_else(|| in_use.and_then(|m| of_workspace(self, &m)))
+            .or_else(|| self.monitors.iter().find_map(|m| of_workspace(self, &m.id)))
+            .or_else(|| {
+                // Floating windows; the lowest handle for a stable choice.
+                self.windows
+                    .keys()
+                    .copied()
+                    .filter(|w| usable(self, *w))
+                    .min_by_key(|w| w.id())
+            });
+        match target {
+            Some(window) => {
+                tracing::debug!(hwnd = window.id(), "Focus follows to the current desktop");
+                position::focus(window);
+            }
+            // Only away from a window that is not here; no window having
+            // the focus is fine on an empty desktop.
+            None if foreground.is_some() => {
+                position::focus_shell();
+            }
+            None => {}
         }
     }
 
@@ -1725,8 +2236,16 @@ impl Wm {
         let window = self
             .focused()
             .ok_or("no managed window in the foreground")?;
+        self.toggle_float_of(window)
+    }
+
+    /// Makes a tiled window float and a floating one tiled.
+    fn toggle_float_of(&mut self, window: Window) -> Result<(), String> {
         self.require_not_scratchpad(window)?;
-        let tracked = self.windows.get_mut(&window).expect("managed");
+        let tracked = self
+            .windows
+            .get_mut(&window)
+            .ok_or("the window is not managed")?;
         match tracked.mode {
             Mode::Tiled => {
                 tracked.mode = Mode::Floating;
@@ -2974,8 +3493,9 @@ impl Wm {
         self.apply(key);
     }
 
-    /// Recompute the rects of all workspaces; workspaces of vanished monitors
-    /// are moved to the primary monitor.
+    /// Recompute the rects of all workspaces; the windows of vanished
+    /// monitors are moved to the primary monitor, and their workspaces are
+    /// kept for the monitor's return (see [`Wm::unpark`]).
     fn relayout_workspaces(&mut self) {
         self.with_batched_apply(|wm| {
             let keys: Vec<WsKey> = wm.workspaces.keys().cloned().collect();
@@ -2986,16 +3506,104 @@ impl Wm {
                     continue;
                 }
                 let orphan = wm.workspaces.remove(&key).expect("exists");
+                let windows = orphan.windows();
+                tracing::info!(monitor = key.0, "Monitor removed, moving its windows");
+                let model = wm.monitor_models.get(&key.0).cloned();
+                let now = Instant::now();
+                wm.parked
+                    .park(&key.0, model.as_deref(), key.1.clone(), orphan, now);
                 let Some(primary) = wm.monitors.first() else {
                     continue;
                 };
                 let target = (primary.id.clone(), key.1.clone());
-                tracing::info!(monitor = key.0, "Monitor removed, moving its windows");
-                for id in orphan.windows() {
+                for id in windows {
+                    wm.parked.displaced(id, &target.0, target.1.clone(), now);
                     wm.tile(Window::from_id(id), Some((target.clone(), None)));
                 }
             }
         });
+    }
+
+    /// Brings back the workspaces of monitors that are connected again, on
+    /// every desktop: the windows that are still tiled there return from
+    /// wherever they went in the meantime, into their zones, splits and
+    /// stacks. `fresh` are the monitors that were just connected. The
+    /// caller arranges the workspaces afterwards.
+    fn unpark(&mut self, fresh: &[String]) {
+        if self.parked.is_empty() {
+            return;
+        }
+        let returning = {
+            let live = self.monitor_keys();
+            let fresh: Vec<MonitorKey<'_>> = live
+                .iter()
+                .filter(|key| fresh.iter().any(|id| id == key.id))
+                .copied()
+                .collect();
+            self.parked.returning(&live, &fresh)
+        };
+        if returning.is_empty() {
+            return;
+        }
+        let mut parked = std::mem::take(&mut self.parked);
+        for (from, to) in returning {
+            let workspaces = parked.take(&from, |desktop, id| self.returns_to(&to, desktop, id));
+            for (desktop, workspace) in workspaces {
+                self.unpark_workspace((to.clone(), desktop), workspace);
+            }
+        }
+        self.parked = parked;
+    }
+
+    /// Does a window of a parked workspace of `desktop` go back to
+    /// `monitor`? Not if it was closed, minimized or made floating, moved to
+    /// another desktop, or if it is on that monitor already.
+    fn returns_to(&self, monitor: &str, desktop: &str, id: WindowId) -> bool {
+        let window = Window::from_id(id);
+        self.windows
+            .get(&window)
+            .is_some_and(|t| t.mode == Mode::Tiled && !t.minimized)
+            && self
+                .workspace_of(window)
+                .is_none_or(|key| key.1 == desktop && key.0 != monitor)
+    }
+
+    /// Puts a parked workspace back as `key` and takes its windows out of
+    /// the workspaces they were moved to.
+    fn unpark_workspace(&mut self, key: WsKey, workspace: Workspace) {
+        let ids = workspace.windows();
+        if !ids.is_empty() {
+            tracing::info!(
+                monitor = key.0,
+                windows = ids.len(),
+                "Monitor is back, returning its windows"
+            );
+        }
+        for &id in &ids {
+            let window = Window::from_id(id);
+            self.untile(window);
+            if let Some(tracked) = self.windows.get_mut(&window) {
+                tracked.drift = None;
+            }
+            // Like a window that is inserted: `apply` leaves maximized ones
+            // where they are, which is on another monitor here.
+            if window.is_maximized()
+                && let Some(batch) = &mut self.batch
+                && !batch.unmaximize.contains(&window)
+            {
+                batch.unmaximize.push(window);
+            }
+        }
+        if self.workspaces.get(&key).is_none_or(Workspace::is_empty) {
+            self.workspaces.insert(key.clone(), workspace);
+        } else {
+            // Something is there already: the windows join it in their zones.
+            let target = self.workspaces.get_mut(&key).expect("checked above");
+            for id in ids {
+                target.insert(id, workspace.zone_of(id), None);
+            }
+        }
+        self.apply(&key);
     }
 
     /// Zones of the layout `layout` (or of the default layout if it no

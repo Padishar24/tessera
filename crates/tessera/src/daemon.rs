@@ -335,6 +335,8 @@ impl Daemon {
                     dropped,
                 } => self.wm.on_taskbar_dragged(bar, from, x, y, dropped),
                 Event::TaskBarDragCanceled => self.wm.on_taskbar_drag_canceled(),
+                Event::TaskBarWheel { bar, x, steps } => self.wm.on_taskbar_wheel(bar, x, steps),
+                Event::TaskBarHover { bar, x } => self.wm.on_taskbar_hover(bar, x),
                 Event::TaskBarClicked { bar, x, button } => {
                     self.wm.on_taskbar_clicked(bar, x, button);
                 }

@@ -13,9 +13,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, PostMessageW, SC_RESTORE, SMTO_ABORTIFHUNG,
-    SMTO_NORMAL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowRect, PostMessageW, SC_RESTORE,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
     SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_SYSCOMMAND,
 };
 
@@ -177,6 +177,22 @@ pub fn focus(window: Window) -> bool {
         SendInput(&[input], size_of::<INPUT>() as i32);
         SetForegroundWindow(window.0).as_bool()
     }
+}
+
+/// Gives the focus to the desktop itself, away from any window.
+pub fn focus_shell() -> bool {
+    // SAFETY: pure query, then as in `focus`.
+    unsafe {
+        let shell = GetShellWindow();
+        !shell.is_invalid() && SetForegroundWindow(shell).as_bool()
+    }
+}
+
+/// Is this the desktop itself, i.e. the window [`focus_shell`] gives the
+/// focus to?
+pub fn is_shell(window: Window) -> bool {
+    // SAFETY: pure query.
+    unsafe { GetShellWindow() == window.0 }
 }
 
 pub fn cursor_pos() -> (i32, i32) {

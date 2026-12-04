@@ -134,6 +134,23 @@ impl Tree {
         out
     }
 
+    /// The stacks in tree order, each with its windows and the position of
+    /// the visible one.
+    pub fn stacks(&self) -> Vec<(&[WindowId], usize)> {
+        fn collect<'a>(node: &'a Node, out: &mut Vec<(&'a [WindowId], usize)>) {
+            match node {
+                Node::Window(_) => {}
+                Node::Stack { windows, active } => out.push((windows, *active)),
+                Node::Split { children, .. } => children.iter().for_each(|c| collect(c, out)),
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            collect(root, &mut out);
+        }
+        out
+    }
+
     pub fn monocle(&self) -> Option<WindowId> {
         self.monocle
     }
@@ -1093,6 +1110,20 @@ mod tests {
         // Contained already, or no such target.
         assert!(!t.insert_stacked_beside(4, 1, true));
         assert!(!t.insert_stacked_beside(9, 99, true));
+    }
+
+    #[test]
+    fn stacks_lists_them_in_tree_order() {
+        let mut t = three();
+        assert!(t.stacks().is_empty());
+        assert!(t.insert_stacked(4, 3));
+        assert!(t.insert_stacked_beside(5, 1, false));
+        let stacks: Vec<(Vec<WindowId>, usize)> = t
+            .stacks()
+            .into_iter()
+            .map(|(windows, active)| (windows.to_vec(), active))
+            .collect();
+        assert_eq!(stacks, [(vec![5, 1], 0), (vec![3, 4], 1)]);
     }
 
     #[test]

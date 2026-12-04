@@ -21,7 +21,9 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::Shell::{
     ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA,
     SHAppBarMessage,
@@ -29,17 +31,24 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     MA_NOACTIVATE, RegisterWindowMessageW, SM_CXDRAG, SM_CYDRAG, WM_APP, WM_CAPTURECHANGED,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONUP,
 };
 use windows::core::w;
 
 use crate::events::{self, Event, MouseButton};
 use crate::icon;
 use crate::layered::{LayeredWindow, Options};
+use crate::menu;
 use crate::window::Window;
 
 /// Message the shell sends its app bar notifications with.
 const WM_APPBAR: u32 = WM_APP + 2;
+
+/// The pointer has left the window (asked for with `TrackMouseEvent`).
+const WM_MOUSELEAVE: u32 = 0x02A3;
+/// One notch of the wheel.
+const WHEEL_NOTCH: i32 = 120;
 
 /// A bar is moved at most [`MAX_MOVES`] times within this time. Moving it
 /// changes the work area, which makes the daemon dock it again; should the
@@ -474,6 +483,19 @@ impl TaskBar {
         regions.spot(bar, x)
     }
 
+    /// Where the entry of a window is on the screen.
+    pub fn task_rect(&self, window: Window) -> Option<Rect> {
+        let (bar, regions) = self.shown.as_ref()?;
+        let index = bar.tasks().position(|t| t.window == window)?;
+        regions.tasks.get(index).copied().filter(|r| r.width > 0)
+    }
+
+    /// Shows a menu at a point on the screen and returns the id of the
+    /// chosen entry, see [`menu::popup`]. The bar has the focus afterwards.
+    pub fn menu(&self, x: i32, y: i32, items: &[menu::Item]) -> Option<u32> {
+        menu::popup(self.window.hwnd(), x, y, items)
+    }
+
     fn appbar_data(&self) -> APPBARDATA {
         APPBARDATA {
             cbSize: size_of::<APPBARDATA>() as u32,
@@ -703,6 +725,9 @@ struct Press {
 
 thread_local! {
     static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
+    /// Wheel movement that has not added up to a notch yet (touchpads
+    /// report fractions).
+    static WHEEL: Cell<i32> = const { Cell::new(0) };
 }
 
 /// Position in a mouse message; negative while the captured pointer is left
@@ -728,6 +753,12 @@ fn push_drag(hwnd: HWND, press: Press, (x, y): (i32, i32), dropped: bool) {
         y: rect.top + y,
         dropped,
     });
+}
+
+fn push_hover(hwnd: HWND, x: Option<i32>) {
+    // SAFETY: own window; USERDATA was set on creation.
+    let bar = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
+    events::push(Event::TaskBarHover { bar, x });
 }
 
 fn push_click(hwnd: HWND, x: i32, button: MouseButton) {
@@ -768,7 +799,53 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if press.dragging {
                     push_drag(hwnd, press, (x, y), false);
                 }
+            } else {
+                // Asked for with every move: the request ends with the
+                // message it brings, and also e.g. when a menu was open.
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: own window; answered with WM_MOUSELEAVE.
+                unsafe {
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                let (x, _) = client_point(lparam);
+                push_hover(hwnd, Some(x));
             }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            push_hover(hwnd, None);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = i32::from((wparam.0 >> 16) as u16 as i16);
+            let total = WHEEL.get() + delta;
+            WHEEL.set(total % WHEEL_NOTCH);
+            let steps = total / WHEEL_NOTCH;
+            if steps != 0 {
+                let mut rect = RECT::default();
+                // SAFETY: own window; USERDATA was set on creation.
+                let bar = unsafe {
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                    GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+                } as usize;
+                // Unlike the other mouse messages this one carries a point
+                // on the screen.
+                let (x, _) = client_point(lparam);
+                events::push(Event::TaskBarWheel {
+                    bar,
+                    x: x - rect.left,
+                    steps,
+                });
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            push_click(hwnd, client_point(lparam).0, MouseButton::Right);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {

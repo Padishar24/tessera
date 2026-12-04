@@ -92,8 +92,12 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   nested split (`split`), or as free rectangles in percent (`canvas`).
 - Both files are **reloaded automatically** when you save them. If there is an error, the
   previous configuration stays active and a message appears.
+- When a monitor is disconnected (undocking, standby), its windows move to the primary
+  monitor. When it is connected again, they return to it, into their zones and stacks, on
+  every virtual desktop. This memory lasts as long as Tessera runs.
 - `state.json` remembers the layout and pause state per monitor and desktop, the mode of each
-  zone, and each window's zone. After a restart, windows land back in their zones.
+  zone, and each window's zone and stack. After a restart, windows land back in their zones,
+  and stacks form again with their windows in the same order and the same one in front.
 
 ### Window hints
 
@@ -184,7 +188,7 @@ edge:
 | Part | Shows | Click |
 |---|---|---|
 | Desktops | One button for each virtual desktop up to the last one that holds windows, and one more; the current one highlighted | Switches to that desktop; the extra button creates the desktop if it does not exist yet |
-| Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); middle-click closes it |
+| Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); middle-click closes it; right-click opens its menu |
 | Clock | Date and time | – |
 
 The windows are **aligned to the zones**: the part of the bar above a zone lists the windows
@@ -194,7 +198,17 @@ hidden in a stack or behind a monocle window are dimmed, minimized ones more so.
 
 While the task bar is on, **stacks have no tab bar of their own**: their windows look like
 any others in the task bar, but are stretched over the whole width of the zone, like the tabs
-were, and a click brings one to the front of the stack.
+were, and a click brings one to the front of the stack. Turning the **mouse wheel** over the
+entries of a stack goes through its windows (this needs the Windows setting *Scroll inactive
+windows when hovering over them*, which is on by default).
+
+**Menu.** A right-click on an entry offers: *Float* or *Tile*, *Move to desktop* (also to a
+new one), *Move to monitor* and *Close*. A minimized window can be closed and sent to another
+desktop this way, but not rearranged.
+
+**Preview.** While the pointer rests on an entry, a live picture of that window appears below
+it, also for windows hidden in a stack and minimized ones. Once it is there, it follows the
+pointer from entry to entry. `preview = false` switches it off.
 
 **Attention.** A window that asks for attention (its button in the Windows taskbar flashes,
 e.g. for a new chat message) is marked in `attention_color` until it gets the focus. If it is
@@ -219,7 +233,8 @@ The bar registers with Windows as an app bar, so its strip is taken off the work
 maximized windows and floating windows all start below it. A full-screen application covers
 it. `height` sets its height in logical pixels; `time_format` and `date_format` are Windows
 format pictures (`HH:mm:ss`, `h:mm tt`, `dddd d MMMM yyyy`, ...) and `""` hides that part;
-`attention_color` is the color of the attention mark.
+`attention_color` is the color of the attention mark, `preview` switches the window pictures
+on or off.
 Scratchpads are not listed. The desktop buttons need the desktop interface described under
 [Limitations](#limitations).
 

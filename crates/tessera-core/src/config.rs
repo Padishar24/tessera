@@ -139,6 +139,9 @@ pub struct TaskBar {
     pub date_format: String,
     /// Marks windows that ask for attention (their taskbar button flashes).
     pub attention_color: Color,
+    /// A live picture of the window appears while the pointer rests on its
+    /// entry.
+    pub preview: bool,
 }
 
 impl TaskBar {
@@ -154,6 +157,7 @@ impl Default for TaskBar {
             time_format: "HH:mm".into(),
             date_format: "ddd d MMM".into(),
             attention_color: Color::rgb(0xe6, 0x61, 0x00),
+            preview: true,
         }
     }
 }
@@ -466,6 +470,9 @@ date_format = \"\"
         assert_eq!(taskbar.time_format, "HH:mm");
         assert!(taskbar.date_format.is_empty());
         assert_eq!(taskbar.attention_color, Color::rgb(0xe6, 0x61, 0x00));
+        assert!(taskbar.preview);
+        let plain = LoadedConfig::parse("[taskbar]\npreview = false\n");
+        assert!(!plain.unwrap().config.taskbar.preview);
         let colored = LoadedConfig::parse("[taskbar]\nattention_color = \"#ff0080\"\n");
         let color = colored.unwrap().config.taskbar.attention_color;
         assert_eq!(color, Color::rgb(0xff, 0x00, 0x80));

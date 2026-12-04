@@ -4,7 +4,8 @@
 use crate::action::Direction;
 use crate::geometry::Rect;
 use crate::nav;
-use crate::tree::{Placement, Tree, WindowId, ZoneMode};
+use crate::state::StackPlace;
+use crate::tree::{Orientation, Placement, Tree, WindowId, ZoneMode};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Zone {
@@ -158,6 +159,75 @@ impl Workspace {
             .unwrap_or(0);
         let gap = self.gap;
         let zone = &mut self.zones[index];
+        zone.tree
+            .insert_in_mode(id, zone.mode, focus, zone.rect, gap);
+    }
+
+    /// Inserts a window that returns to where it was in the last run:
+    /// with `place` into the stack it belonged to, otherwise like
+    /// [`insert`](Self::insert) - but beside a stack and not into it, as a
+    /// new window would go that is opened while a stack has the focus. It
+    /// was not part of that stack.
+    pub fn insert_restored(
+        &mut self,
+        id: WindowId,
+        zone: Option<usize>,
+        next_to: Option<WindowId>,
+        place: Option<StackPlace>,
+    ) {
+        if self.contains(id) {
+            return;
+        }
+        if let (Some(zone), Some(place)) = (zone, place)
+            && self.zone_of(place.target) == Some(zone)
+        {
+            let side = DropSide::StackBeside { after: place.after };
+            self.insert_at(
+                id,
+                DropTarget {
+                    zone,
+                    beside: Some((place.target, side)),
+                },
+            );
+            // The one that joins is in front; the one that was stays.
+            if let Some(front) = place.front.filter(|front| *front != id) {
+                self.with_tree(front, |tree, _, _| tree.activate(front));
+            }
+            return;
+        }
+        let focus = next_to.or(self.last_focus);
+        let index = zone
+            .filter(|z| *z < self.zones.len())
+            .or_else(|| focus.and_then(|f| self.zone_of(f)))
+            .unwrap_or(0);
+        let gap = self.gap;
+        let zone = &mut self.zones[index];
+        if zone.mode == ZoneMode::Auto {
+            let target = focus
+                .filter(|f| zone.tree.contains(*f))
+                .or_else(|| zone.tree.windows().last().copied());
+            let stacked = |target: &WindowId| {
+                zone.tree
+                    .stacks()
+                    .iter()
+                    .any(|(windows, _)| windows.contains(target))
+            };
+            if let Some(target) = target.filter(stacked) {
+                let rect = zone
+                    .tree
+                    .layout(zone.rect, gap)
+                    .into_iter()
+                    .find(|p| p.id == target)
+                    .map_or(zone.rect, |p| p.rect);
+                let side = match Orientation::for_rect(rect) {
+                    Orientation::Horizontal => Direction::Right,
+                    Orientation::Vertical => Direction::Down,
+                };
+                if zone.tree.insert_beside(id, target, side) {
+                    return;
+                }
+            }
+        }
         zone.tree
             .insert_in_mode(id, zone.mode, focus, zone.rect, gap);
     }
@@ -595,6 +665,137 @@ mod tests {
         assert_eq!(at(250, 10), DropSide::Edge(Direction::Up));
         assert_eq!(at(250, 590), DropSide::Edge(Direction::Down));
         assert_eq!(ws.drop_target(2000, 0, 9), None);
+    }
+
+    /// Saves the stacks of a workspace the way `state.json` holds them and
+    /// brings the windows back in the given order.
+    fn restart(before: &Workspace, order: &[WindowId]) -> Workspace {
+        use crate::state::{RestoredStacks, SavedStack};
+        let saved = |id: WindowId| {
+            let zone = before.zone_of(id).unwrap();
+            let stacks = before.zones()[zone].tree.stacks();
+            let stack = stacks
+                .iter()
+                .enumerate()
+                .find_map(|(group, (windows, active))| {
+                    let index = windows.iter().position(|w| *w == id)?;
+                    Some(SavedStack {
+                        group,
+                        index,
+                        active: index == *active,
+                    })
+                });
+            (zone, stack)
+        };
+        let mut after = two_zones();
+        for (index, zone) in before.zones().iter().enumerate() {
+            after.set_zone_mode(index, zone.mode, None);
+        }
+        let mut stacks = RestoredStacks::default();
+        for &id in order {
+            let (zone, stack) = saved(id);
+            let place = stack.and_then(|stack| {
+                stacks.join((), zone, stack, id, |m| after.zone_of(m) == Some(zone))
+            });
+            after.insert_restored(id, Some(zone), None, place);
+        }
+        after
+    }
+
+    /// The stacks of zone 0 with their visible window, and the windows
+    /// outside of stacks.
+    fn shape(ws: &Workspace) -> (Vec<(Vec<WindowId>, WindowId)>, Vec<WindowId>) {
+        let tree = &ws.zones()[0].tree;
+        let stacks: Vec<(Vec<WindowId>, WindowId)> = tree
+            .stacks()
+            .into_iter()
+            .map(|(windows, active)| (windows.to_vec(), windows[active]))
+            .collect();
+        let mut plain = tree.windows();
+        plain.retain(|id| !stacks.iter().any(|(windows, _)| windows.contains(id)));
+        (stacks, plain)
+    }
+
+    #[test]
+    fn stacks_come_back_whatever_the_order_of_the_windows() {
+        // A plain window beside a stack of three, the middle one in front.
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(0), Some(1));
+        ws.insert_at(
+            3,
+            DropTarget {
+                zone: 0,
+                beside: Some((2, DropSide::Stack)),
+            },
+        );
+        ws.insert_at(
+            4,
+            DropTarget {
+                zone: 0,
+                beside: Some((3, DropSide::Stack)),
+            },
+        );
+        ws.with_tree(3, |tree, _, _| tree.activate(3));
+        let wanted = (vec![(vec![2, 3, 4], 3)], vec![1]);
+        assert_eq!(shape(&ws), wanted);
+        for order in [[1, 2, 3, 4], [2, 3, 4, 1], [4, 3, 2, 1], [3, 1, 4, 2]] {
+            assert_eq!(shape(&restart(&ws, &order)), wanted, "order {order:?}");
+        }
+        // Without the one that was in front, the first one is.
+        for order in [[4, 1, 2], [2, 1, 4], [1, 4, 2]] {
+            assert_eq!(
+                shape(&restart(&ws, &order)),
+                (vec![(vec![2, 4], 2)], vec![1]),
+                "order {order:?}"
+            );
+        }
+        // A lone member is no stack.
+        assert_eq!(shape(&restart(&ws, &[1, 3])), (vec![], vec![1, 3]));
+    }
+
+    #[test]
+    fn two_stacks_in_a_zone_stay_apart() {
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.insert(3, Some(0), Some(1));
+        ws.insert_at(
+            2,
+            DropTarget {
+                zone: 0,
+                beside: Some((1, DropSide::Stack)),
+            },
+        );
+        ws.insert_at(
+            4,
+            DropTarget {
+                zone: 0,
+                beside: Some((3, DropSide::Stack)),
+            },
+        );
+        let wanted = (vec![(vec![1, 2], 2), (vec![3, 4], 4)], vec![]);
+        assert_eq!(shape(&ws), wanted);
+        for order in [[1, 2, 3, 4], [1, 3, 2, 4], [4, 2, 3, 1]] {
+            let (mut stacks, plain) = shape(&restart(&ws, &order));
+            // Which stack comes first in the tree follows the order of arrival.
+            stacks.sort();
+            assert_eq!((stacks, plain), wanted, "order {order:?}");
+        }
+    }
+
+    #[test]
+    fn a_stack_zone_gets_its_order_back() {
+        let mut ws = two_zones();
+        ws.set_zone_mode(0, ZoneMode::Stack, None);
+        for id in [1, 2, 3, 4] {
+            ws.insert(id, Some(0), None);
+        }
+        ws.with_tree(2, |tree, _, _| tree.activate(2));
+        let wanted = (vec![(vec![1, 2, 3, 4], 2)], vec![]);
+        assert_eq!(shape(&ws), wanted);
+        for order in [[4, 3, 2, 1], [2, 4, 1, 3]] {
+            assert_eq!(shape(&restart(&ws, &order)), wanted, "order {order:?}");
+        }
     }
 
     #[test]

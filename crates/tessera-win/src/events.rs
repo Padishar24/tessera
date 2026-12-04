@@ -82,6 +82,20 @@ pub enum Event {
     },
     /// The drag ended without the button being released over anything.
     TaskBarDragCanceled,
+    /// The wheel was turned over a [`TaskBar`](crate::taskbar::TaskBar) by
+    /// `steps` notches (positive: away from the user); `x` relative to the
+    /// bar.
+    TaskBarWheel {
+        bar: usize,
+        x: i32,
+        steps: i32,
+    },
+    /// The pointer moved over a [`TaskBar`](crate::taskbar::TaskBar) with no
+    /// button held (`x` relative to the bar), or left it (`None`).
+    TaskBarHover {
+        bar: usize,
+        x: Option<i32>,
+    },
     /// The area reserved for the task bars has to be negotiated with the
     /// shell again: another app bar or the Windows taskbar changed, or
     /// (`restarted`) Explorer announced a new taskbar and may have forgotten
@@ -95,6 +109,7 @@ pub enum Event {
 pub enum MouseButton {
     Left,
     Middle,
+    Right,
 }
 
 const HOOKED: &[(u32, WindowEvent)] = &[
