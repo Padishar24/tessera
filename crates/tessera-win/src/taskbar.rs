@@ -8,6 +8,7 @@
 //! user drags a window there, and a full-screen application simply covers
 //! it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::OnceLock;
@@ -20,13 +21,15 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
     ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA,
     SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, MA_NOACTIVATE, RegisterWindowMessageW,
-    WM_APP, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    DefWindowProcW, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    MA_NOACTIVATE, RegisterWindowMessageW, SM_CXDRAG, SM_CYDRAG, WM_APP, WM_CAPTURECHANGED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
 };
 use windows::core::w;
 
@@ -65,6 +68,8 @@ pub struct Task {
     /// Belongs to a stack: stretched over the room of its zone, like the
     /// tabs above a stack.
     pub stacked: bool,
+    /// Asks for attention (see [`Event::Attention`]).
+    pub attention: bool,
 }
 
 /// Part of the bar above a zone (or above zones that lie on top of each
@@ -88,12 +93,54 @@ pub struct Bar {
     pub desktops: usize,
     /// 0-based.
     pub current_desktop: Option<usize>,
+    /// Desktops (0-based) with a window that asks for attention.
+    pub attention_desktops: Vec<usize>,
     /// From left to right, not overlapping.
     pub segments: Vec<Segment>,
     /// Date and time as shown; empty for none.
     pub clock: String,
     pub background: Color,
     pub highlight: Color,
+    /// Marks what asks for attention.
+    pub attention: Color,
+    /// A window is being dragged by its entry.
+    pub drag: Option<DragMark>,
+}
+
+/// How a bar shows a drag: the entry of the dragged window steps back and
+/// the place it would go to is marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragMark {
+    pub window: Window,
+    pub target: Option<DropMark>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropMark {
+    /// The button of the n-th desktop (0-based).
+    Desktop(usize),
+    /// Left or right of the entry of a window.
+    Before(Window),
+    After(Window),
+    /// Together with a window.
+    Onto(Window),
+    /// The room between two screen x positions, e.g. above a zone.
+    Span {
+        left: i32,
+        right: i32,
+    },
+}
+
+/// What the pointer is over while something is dragged along the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    /// Button of the n-th desktop (0-based).
+    Desktop(usize),
+    /// The entry of a window; `permille` runs from its left edge (0) to its
+    /// right edge (1000).
+    Task { window: Window, permille: i32 },
+    /// The room for windows, where there is none.
+    Free,
 }
 
 /// What a click on the bar hits.
@@ -149,6 +196,8 @@ struct Regions {
     /// no room.
     tasks: Vec<Rect>,
     clock: Option<Rect>,
+    /// The room the tasks share, between desktops and clock.
+    room: Rect,
 }
 
 impl Bar {
@@ -238,6 +287,7 @@ impl Bar {
             desktops,
             tasks,
             clock,
+            room: Rect::new(left, top, (right - left).max(0), height),
         }
     }
 }
@@ -252,6 +302,33 @@ impl Regions {
         }
         let i = self.tasks.iter().position(within)?;
         bar.tasks().nth(i).map(|t| BarHit::Task(t.window))
+    }
+
+    /// What a dragged window is over at `x` in screen coordinates. The gap
+    /// before an entry belongs to it, so the target does not flicker between
+    /// two entries.
+    fn spot(&self, bar: &Bar, x: i32) -> Option<Spot> {
+        if let Some(i) = self
+            .desktops
+            .iter()
+            .position(|r| (r.x..r.right()).contains(&x))
+        {
+            return Some(Spot::Desktop(i));
+        }
+        let gap = scale_px(2, bar.dpi);
+        let entry = bar
+            .tasks()
+            .zip(&self.tasks)
+            .find(|(_, r)| r.width > 0 && (r.x - gap..r.right()).contains(&x));
+        if let Some((task, r)) = entry {
+            return Some(Spot::Task {
+                window: task.window,
+                permille: ((x - r.x).max(0) * 1000 / r.width).min(1000),
+            });
+        }
+        (self.room.x..self.room.right())
+            .contains(&x)
+            .then_some(Spot::Free)
     }
 }
 
@@ -391,6 +468,12 @@ impl TaskBar {
         regions.hit(bar, bar.rect.x + x)
     }
 
+    /// What a dragged window is over at the screen position `x`.
+    pub fn spot_at(&self, x: i32) -> Option<Spot> {
+        let (bar, regions) = self.shown.as_ref()?;
+        regions.spot(bar, x)
+    }
+
     fn appbar_data(&self) -> APPBARDATA {
         APPBARDATA {
             cbSize: size_of::<APPBARDATA>() as u32,
@@ -462,6 +545,11 @@ impl TaskBar {
                     (&centered, 0.7)
                 };
                 p.text(&(i + 1).to_string(), *rect, format, white, alpha)?;
+                if bar.attention_desktops.contains(&i) {
+                    let size = scale_px(7, bar.dpi);
+                    let dot = Rect::new(rect.right() - size, rect.y, size, size);
+                    p.fill(dot, bar.attention, 1.0, size as f32 / 2.0)?;
+                }
             }
 
             // A window looks the same in a stack as elsewhere; only its
@@ -473,6 +561,10 @@ impl TaskBar {
                 let (format, alpha) = match task.state {
                     TaskState::Focused => {
                         p.fill(rect, bar.highlight, 0.95, radius)?;
+                        (&bold, 1.0)
+                    }
+                    _ if task.attention => {
+                        p.fill(rect, bar.attention, 0.9, radius)?;
                         (&bold, 1.0)
                     }
                     TaskState::Visible => {
@@ -506,6 +598,55 @@ impl TaskBar {
                 if text_right > text_left {
                     let text = Rect::new(text_left, rect.y, text_right - text_left, rect.height);
                     p.text(&task.title, text, format, white, alpha)?;
+                }
+            }
+
+            if let Some(drag) = bar.drag {
+                let rect_of = |window: Window| {
+                    bar.tasks()
+                        .zip(regions.tasks.iter().copied())
+                        .find(|(t, r)| t.window == window && r.width > 0)
+                        .map(|(_, r)| r)
+                };
+                // The dragged window steps back, its target comes forward.
+                if let Some(r) = rect_of(drag.window) {
+                    p.fill(r, bar.background, 0.6, radius)?;
+                }
+                let line = scale_px(3, bar.dpi);
+                let frame = 2.0 * scale.max(1.0);
+                match drag.target {
+                    Some(DropMark::Desktop(i)) => {
+                        if let Some(r) = regions.desktops.get(i) {
+                            p.stroke(*r, white, 0.95, frame, radius)?;
+                        }
+                    }
+                    Some(DropMark::Before(window)) => {
+                        if let Some(r) = rect_of(window) {
+                            let mark = Rect::new(r.x - line, r.y, line, r.height);
+                            p.fill(mark, white, 0.95, 0.0)?;
+                        }
+                    }
+                    Some(DropMark::After(window)) => {
+                        if let Some(r) = rect_of(window) {
+                            let mark = Rect::new(r.right(), r.y, line, r.height);
+                            p.fill(mark, white, 0.95, 0.0)?;
+                        }
+                    }
+                    Some(DropMark::Onto(window)) => {
+                        if let Some(r) = rect_of(window) {
+                            p.stroke(r, white, 0.95, frame, radius)?;
+                        }
+                    }
+                    Some(DropMark::Span { left, right }) => {
+                        let room = regions.room;
+                        let (from, to) = (left.max(room.x), right.min(room.right()));
+                        if to > from {
+                            let area = Rect::new(from, room.y, to - from, room.height);
+                            p.fill(area, white, 0.1, radius)?;
+                            p.stroke(area, white, 0.8, frame, radius)?;
+                        }
+                    }
+                    None => {}
                 }
             }
 
@@ -549,20 +690,117 @@ fn taskbar_created() -> u32 {
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
+/// The left button is held down on a bar.
+#[derive(Clone, Copy)]
+struct Press {
+    hwnd: isize,
+    /// Where it went down, relative to the bar.
+    x: i32,
+    y: i32,
+    /// The pointer has moved far enough since for this to be a drag.
+    dragging: bool,
+}
+
+thread_local! {
+    static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
+}
+
+/// Position in a mouse message; negative while the captured pointer is left
+/// of or above the window.
+fn client_point(lparam: LPARAM) -> (i32, i32) {
+    (
+        i32::from(lparam.0 as u16 as i16),
+        i32::from((lparam.0 >> 16) as u16 as i16),
+    )
+}
+
+fn push_drag(hwnd: HWND, press: Press, (x, y): (i32, i32), dropped: bool) {
+    let mut rect = RECT::default();
+    // SAFETY: own window; USERDATA was set on creation.
+    let bar = unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+    } as usize;
+    events::push(Event::TaskBarDragged {
+        bar,
+        from: press.x,
+        x: rect.left + x,
+        y: rect.top + y,
+        dropped,
+    });
+}
+
+fn push_click(hwnd: HWND, x: i32, button: MouseButton) {
+    // SAFETY: own window; USERDATA was set on creation.
+    let bar = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
+    events::push(Event::TaskBarClicked { bar, x, button });
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         // Clicks should not move the focus to the bar.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP | WM_MBUTTONUP => {
-            // SAFETY: own window; USERDATA was set on creation.
-            let bar = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
-            let x = i32::from(lparam.0 as u16 as i16);
-            let button = if msg == WM_MBUTTONUP {
-                MouseButton::Middle
-            } else {
-                MouseButton::Left
-            };
-            events::push(Event::TaskBarClicked { bar, x, button });
+        WM_LBUTTONDOWN => {
+            let (x, y) = client_point(lparam);
+            // The pointer may leave the bar, e.g. for the bar of another
+            // monitor. Before the press is noted: taking the capture ends
+            // one that is still under way.
+            // SAFETY: own window; released on button up.
+            unsafe { SetCapture(hwnd) };
+            PRESS.set(Some(Press {
+                hwnd: hwnd.0 as isize,
+                x,
+                y,
+                dragging: false,
+            }));
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some(mut press) = PRESS.get().filter(|p| p.hwnd == hwnd.0 as isize) {
+                let (x, y) = client_point(lparam);
+                if !press.dragging {
+                    // SAFETY: pure queries.
+                    let (dx, dy) =
+                        unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+                    press.dragging = (x - press.x).abs() > dx || (y - press.y).abs() > dy;
+                    PRESS.set(Some(press));
+                }
+                if press.dragging {
+                    push_drag(hwnd, press, (x, y), false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            // Something else takes the pointer away: the press is over. Not
+            // after a button up, which has taken the press already.
+            if lparam.0 != hwnd.0 as isize && PRESS.take().is_some_and(|p| p.dragging) {
+                events::push(Event::TaskBarDragCanceled);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            // Taken before the capture is released: that sends
+            // WM_CAPTURECHANGED right away.
+            let press = PRESS.take().filter(|p| p.hwnd == hwnd.0 as isize);
+            // SAFETY: gives up the capture taken on button down, also one
+            // whose press is gone.
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            let point = client_point(lparam);
+            match press {
+                Some(press) if press.dragging => push_drag(hwnd, press, point, true),
+                Some(_) => push_click(hwnd, point.0, MouseButton::Left),
+                // The button went down elsewhere, or the drag was canceled.
+                None => {}
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            push_click(hwnd, client_point(lparam).0, MouseButton::Middle);
             LRESULT(0)
         }
         WM_APPBAR => {
@@ -595,6 +833,7 @@ mod tests {
             title: String::new(),
             state: TaskState::Visible,
             stacked,
+            attention: false,
         }
     }
 
@@ -605,10 +844,13 @@ mod tests {
             dpi: 96,
             desktops,
             current_desktop: Some(0),
+            attention_desktops: Vec::new(),
             segments,
             clock: "12:00".into(),
             background: Color::rgb(0, 0, 0),
             highlight: Color::rgb(0, 0, 0),
+            attention: Color::rgb(0, 0, 0),
+            drag: None,
         }
     }
 
@@ -754,6 +996,38 @@ mod tests {
         let r = b.regions(60);
         assert!(r.clock.is_none());
         assert!(r.tasks[0].width >= 0 && r.tasks[0].right() <= b.rect.right());
+    }
+
+    #[test]
+    fn spots_for_a_dragged_window() {
+        let b = bar(
+            2,
+            vec![
+                segment(1008, 1600, vec![task(1, false)]),
+                segment(1608, 2192, vec![task(2, true), task(3, true)]),
+            ],
+        );
+        let r = b.regions(60);
+        assert_eq!(r.spot(&b, 1040), Some(Spot::Desktop(1)));
+        // Along an entry, from its left edge to its right one.
+        let first = r.tasks[0];
+        let at = |x| match r.spot(&b, x) {
+            Some(Spot::Task { window, permille }) => (window, permille),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(at(first.x), (window(1), 0));
+        assert_eq!(at(first.x + first.width / 2), (window(1), 500));
+        assert_eq!(at(first.right() - 1).0, window(1));
+        assert!(at(first.right() - 1).1 > 990);
+        // The gap before an entry belongs to it.
+        assert_eq!(at(r.tasks[2].x - 1), (window(3), 0));
+        assert_eq!(at(r.tasks[2].x - 3).0, window(2));
+        // Room without a window, also above the zone of the first one.
+        assert_eq!(r.spot(&b, first.right() + 50), Some(Spot::Free));
+        // Nothing to drop on: the edge of the bar and the clock.
+        assert_eq!(r.spot(&b, 1001), None);
+        assert_eq!(r.spot(&b, r.clock.unwrap().x + 5), None);
+        assert_eq!(r.spot(&b, 5000), None);
     }
 
     #[test]

@@ -153,6 +153,9 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     };
 
     let window = MessageWindow::new()?;
+    if !window.watch_shell() {
+        tracing::warn!("The shell reports no windows asking for attention");
+    }
     let waker = window.waker();
     let (tx, app_events) = mpsc::channel();
 
@@ -323,6 +326,15 @@ impl Daemon {
                 }
                 Event::Timer(id) => self.wm.on_timer(id),
                 Event::TabClicked { bar, x, middle } => self.wm.on_tab_clicked(bar, x, middle),
+                Event::Attention(window) => self.wm.on_attention(window),
+                Event::TaskBarDragged {
+                    bar,
+                    from,
+                    x,
+                    y,
+                    dropped,
+                } => self.wm.on_taskbar_dragged(bar, from, x, y, dropped),
+                Event::TaskBarDragCanceled => self.wm.on_taskbar_drag_canceled(),
                 Event::TaskBarClicked { bar, x, button } => {
                     self.wm.on_taskbar_clicked(bar, x, button);
                 }

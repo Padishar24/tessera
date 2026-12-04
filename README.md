@@ -196,10 +196,30 @@ While the task bar is on, **stacks have no tab bar of their own**: their windows
 any others in the task bar, but are stretched over the whole width of the zone, like the tabs
 were, and a click brings one to the front of the stack.
 
+**Attention.** A window that asks for attention (its button in the Windows taskbar flashes,
+e.g. for a new chat message) is marked in `attention_color` until it gets the focus. If it is
+on another desktop, the button of that desktop gets a dot. Applications that only show a
+notification or a badge on their taskbar icon cannot be seen this way.
+
+**Drag and drop.** Windows can be moved by dragging their entry along the task bar, also onto
+the task bar of another monitor. The zones appear and show where the window would land:
+
+| Dropped on | Result |
+|---|---|
+| The entry of a window in a stack, left or right half | Into that stack, before or after that window |
+| The entry of another tiled window, left or right third | Next to that window, on that side |
+| The entry of another tiled window, middle | Into a stack with that window |
+| Free room of the bar | Into the zone below (of zones on top of each other: the upper one) |
+| A desktop button | To that desktop; the extra button creates it first |
+
+A floating window gets tiled by this. Releasing the button away from the task bars cancels
+the drag; minimized windows cannot be dragged.
+
 The bar registers with Windows as an app bar, so its strip is taken off the work area: tiles,
 maximized windows and floating windows all start below it. A full-screen application covers
 it. `height` sets its height in logical pixels; `time_format` and `date_format` are Windows
-format pictures (`HH:mm:ss`, `h:mm tt`, `dddd d MMMM yyyy`, ...) and `""` hides that part.
+format pictures (`HH:mm:ss`, `h:mm tt`, `dddd d MMMM yyyy`, ...) and `""` hides that part;
+`attention_color` is the color of the attention mark.
 Scratchpads are not listed. The desktop buttons need the desktop interface described under
 [Limitations](#limitations).
 

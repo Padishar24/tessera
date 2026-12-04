@@ -56,6 +56,11 @@ pub enum Event {
         x: i32,
         middle: bool,
     },
+    /// A window asks for attention: its taskbar button flashes
+    /// (`FlashWindowEx`, or the system did it because the window was not
+    /// allowed to take the focus). Repeats with every flash. Only with
+    /// [`MessageWindow::watch_shell`](crate::msgloop::MessageWindow::watch_shell).
+    Attention(Window),
     /// Click on a [`TaskBar`](crate::taskbar::TaskBar); `x` relative to the
     /// bar.
     TaskBarClicked {
@@ -63,6 +68,20 @@ pub enum Event {
         x: i32,
         button: MouseButton,
     },
+    /// The left button went down on a [`TaskBar`](crate::taskbar::TaskBar)
+    /// and the pointer moved away with it: `from` is where it began (x
+    /// relative to the bar), `x`/`y` where the pointer is on the screen.
+    /// Sent with every move and, with `dropped`, when the button is released
+    /// (instead of [`Event::TaskBarClicked`]).
+    TaskBarDragged {
+        bar: usize,
+        from: i32,
+        x: i32,
+        y: i32,
+        dropped: bool,
+    },
+    /// The drag ended without the button being released over anything.
+    TaskBarDragCanceled,
     /// The area reserved for the task bars has to be negotiated with the
     /// shell again: another app bar or the Windows taskbar changed, or
     /// (`restarted`) Explorer announced a new taskbar and may have forgotten

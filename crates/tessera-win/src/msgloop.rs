@@ -1,20 +1,31 @@
 //! Win32 message loop of the main thread and waking it from other threads.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
-    PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassW, SPI_SETWORKAREA,
-    SetTimer, TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_POWERBROADCAST,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, DispatchMessageW,
+    GetMessageW, HSHELL_REDRAW, KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW,
+    SPI_SETWORKAREA, SetTimer, TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
 use crate::events::{self, Event};
+use crate::window::Window;
 
 const WM_APP_WAKE: u32 = WM_APP + 1;
+
+/// Shell notification for a window whose taskbar button flashes
+/// (`HSHELL_REDRAW | HSHELL_HIGHBIT` in the headers).
+const HSHELL_FLASH: u32 = HSHELL_REDRAW | 0x8000;
+
+/// Message the shell notifications arrive with, once
+/// [`MessageWindow::watch_shell`] has asked for them.
+static SHELL_HOOK: OnceLock<u32> = OnceLock::new();
 
 /// Invisible top-level window of the daemon.
 ///
@@ -58,6 +69,20 @@ impl MessageWindow {
         }
     }
 
+    /// Has the shell report windows that ask for attention, as
+    /// [`Event::Attention`]: the notifications the Windows taskbar flashes
+    /// its buttons on. `false` if the shell refuses.
+    pub fn watch_shell(&self) -> bool {
+        // SAFETY: valid, null-terminated string.
+        let message = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+        if message == 0 {
+            return false;
+        }
+        SHELL_HOOK.get_or_init(|| message);
+        // SAFETY: own top-level window; deregistered in Drop.
+        unsafe { RegisterShellHookWindow(self.0) }.as_bool()
+    }
+
     pub fn waker(&self) -> Waker {
         Waker(self.0.0 as usize)
     }
@@ -93,14 +118,26 @@ impl Timers {
 
 impl Drop for MessageWindow {
     fn drop(&mut self) {
-        // SAFETY: own window, only destroyed here.
+        // SAFETY: own window, only destroyed here; deregistering a window
+        // that was never registered just fails.
         unsafe {
+            let _ = DeregisterShellHookWindow(self.0);
             let _ = DestroyWindow(self.0);
         }
     }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if SHELL_HOOK.get() == Some(&msg) {
+        // Flashing alternates with HSHELL_REDRAW, which also reports title
+        // changes and the end of the flashing: only the flash itself tells
+        // something.
+        if wparam.0 as u32 == HSHELL_FLASH {
+            let window = Window(HWND(lparam.0 as *mut c_void));
+            events::push(Event::Attention(window));
+        }
+        return LRESULT(0);
+    }
     // WM_APP_WAKE needs no handling: the message loop calls its callback
     // after every message.
     match msg {

@@ -28,7 +28,9 @@ use tessera_win::msgloop::Timers;
 use tessera_win::overlay::{Scene, Style, ZoneOverlay};
 use tessera_win::position;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
-use tessera_win::taskbar::{self, Bar, BarHit, Segment, Task, TaskBar, TaskState};
+use tessera_win::taskbar::{
+    self, Bar, BarHit, DragMark, DropMark, Segment, Spot, Task, TaskBar, TaskState,
+};
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{Cloak, Window};
 
@@ -209,6 +211,23 @@ struct Drag {
     resizing: bool,
 }
 
+/// A window dragged by its entry in a task bar.
+struct BarDrag {
+    window: Window,
+    /// What releasing the button would do right now.
+    drop: Option<BarDrop>,
+    /// The task bar that marks the target, and how.
+    mark: Option<(usize, DropMark)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BarDrop {
+    /// To the n-th desktop (0-based).
+    Desktop(usize),
+    /// Into a zone, like a window dropped there with the mouse.
+    Zone(WsKey, DropTarget),
+}
+
 pub struct Wm {
     pub config: LoadedConfig,
     monitors: Vec<Monitor>,
@@ -257,6 +276,9 @@ pub struct Wm {
     /// GUIDs of the virtual desktops in order, for the desktop selector;
     /// kept up to date like `desktop_cache`.
     desktop_ids: Vec<String>,
+    /// Windows that asked for attention and have not had the focus since.
+    attention: HashSet<Window>,
+    bar_drag: Option<BarDrag>,
 }
 
 impl Wm {
@@ -297,6 +319,8 @@ impl Wm {
             next_taskbar: 0,
             taskbars_dirty: false,
             desktop_ids: Vec::new(),
+            attention: HashSet::new(),
+            bar_drag: None,
         };
         wm.sync_scratchpads();
         wm.refresh_monitors();
@@ -606,6 +630,20 @@ impl Wm {
         position::focus(window);
     }
 
+    /// A window asks for attention (its button in the Windows taskbar
+    /// flashes). The task bars mark it until it gets the focus; what tells
+    /// that the flashing has stopped cannot be told from a title change.
+    pub fn on_attention(&mut self, window: Window) {
+        let listed = self
+            .windows
+            .get(&window)
+            .is_some_and(|t| t.mode != Mode::Scratchpad);
+        if listed && position::foreground() != Some(window) && self.attention.insert(window) {
+            tracing::debug!(hwnd = window.id(), "Window asks for attention");
+            self.taskbars_dirty = true;
+        }
+    }
+
     /// Click on a task bar. A window: focus it (bringing it to the front of
     /// its stack, restoring it if minimized), middle button: close it. A
     /// desktop: switch to it; the button after the last desktop creates
@@ -632,6 +670,203 @@ impl Wm {
             _ => {}
         }
         self.taskbars_dirty = true;
+    }
+
+    /// A window is dragged by its entry in a task bar (`from`: where the
+    /// drag began, relative to bar `bar`) and is now at `x`/`y` on the
+    /// screen. Over a task bar, also that of another monitor, the target is
+    /// marked and the zones show where the window would go; `dropped` puts
+    /// it there:
+    ///
+    /// - on the entry of a stacked window: into that stack, before or after
+    ///   it,
+    /// - on the entry of another tiled window: left or right of it, or in
+    ///   the middle into a stack with it,
+    /// - on free room: into the zone below,
+    /// - on a desktop button: to that desktop.
+    pub fn on_taskbar_dragged(&mut self, bar: usize, from: i32, x: i32, y: i32, dropped: bool) {
+        if self.bar_drag.is_none() {
+            // Resolved once: the bars are redrawn while the drag goes on.
+            let hit = self
+                .taskbars
+                .iter()
+                .find(|s| s.id == bar)
+                .and_then(|s| s.bar.hit_at(from));
+            let window = match hit {
+                Some(BarHit::Task(window)) if self.bar_draggable(window) => window,
+                // Nothing to drag there: a click with an unsteady hand.
+                _ if dropped => return self.on_taskbar_clicked(bar, from, MouseButton::Left),
+                _ => return,
+            };
+            self.bar_drag = Some(BarDrag {
+                window,
+                drop: None,
+                mark: None,
+            });
+            self.taskbars_dirty = true;
+        }
+        let window = self.bar_drag.as_ref().expect("set above").window;
+        let (drop, mark) = self.bar_drop_at(window, x, y).unzip();
+        if dropped {
+            self.on_taskbar_drag_canceled();
+            match drop {
+                Some(drop) => self.bar_drop(window, drop),
+                // Back on its own entry: a click with an unsteady hand.
+                None if self.bar_entry_at(x, y) == Some(window) => self.activate(window),
+                None => {}
+            }
+            return;
+        }
+        let drag = self.bar_drag.as_mut().expect("set above");
+        if drag.drop != drop || drag.mark != mark {
+            drag.drop = drop.clone();
+            drag.mark = mark;
+            match drop {
+                Some(BarDrop::Zone(key, target)) => self.show_zones(&key, Some((window, target))),
+                _ => self.hide_zones(),
+            }
+            self.taskbars_dirty = true;
+        }
+    }
+
+    /// The drag along the task bars is over; nothing is moved.
+    pub fn on_taskbar_drag_canceled(&mut self) {
+        if self.bar_drag.take().is_some() {
+            self.hide_zones();
+            self.taskbars_dirty = true;
+        }
+    }
+
+    /// The window whose task bar entry is at a point on the screen.
+    fn bar_entry_at(&self, x: i32, y: i32) -> Option<Window> {
+        let slot = self
+            .taskbars
+            .iter()
+            .find(|s| s.bar.strip().is_some_and(|r| r.contains_point(x, y)))?;
+        match slot.bar.spot_at(x)? {
+            Spot::Task { window, .. } => Some(window),
+            _ => None,
+        }
+    }
+
+    /// Windows that can be dragged by their entry: not minimized ones,
+    /// which are not arranged while they are.
+    fn bar_draggable(&self, window: Window) -> bool {
+        self.windows.get(&window).is_some_and(|tracked| {
+            tracked.mode != Mode::Scratchpad && !tracked.minimized && !window.is_minimized()
+        })
+    }
+
+    /// What dropping `window` at a point on the screen would do, and how
+    /// which task bar marks it. `None` away from the task bars and where
+    /// nothing would change.
+    fn bar_drop_at(
+        &mut self,
+        window: Window,
+        x: i32,
+        y: i32,
+    ) -> Option<(BarDrop, (usize, DropMark))> {
+        let slot = self
+            .taskbars
+            .iter()
+            .find(|s| s.bar.strip().is_some_and(|r| r.contains_point(x, y)))?;
+        let (bar, monitor) = (slot.id, slot.monitor.clone());
+        let spot = slot.bar.spot_at(x)?;
+        let key = (monitor, self.current_desktop());
+        let tiled = |other: Window| {
+            self.workspaces
+                .get(&key)
+                .is_some_and(|ws| ws.contains(other.id()))
+        };
+        match spot {
+            Spot::Desktop(index) => {
+                let current = self.desktop_ids.iter().position(|d| *d == key.1);
+                // The button after the last desktop creates one, as a click
+                // on it does; an outdated button must not create more.
+                let possible = self.desktop_control
+                    && Some(index) != current
+                    && index <= self.desktop_ids.len();
+                possible.then_some((BarDrop::Desktop(index), (bar, DropMark::Desktop(index))))
+            }
+            Spot::Task { window: other, .. } if other == window => None,
+            Spot::Task {
+                window: other,
+                permille,
+            } if tiled(other) => {
+                let ws = &self.workspaces[&key];
+                // By the window, not by where its entry is: entries of a
+                // zone without room sit above a neighbor.
+                let zone = ws.zone_of(other.id())?;
+                // In a stack zone also a window that is alone there.
+                let stacked = ws.zones()[zone].mode == ZoneMode::Stack
+                    || ws
+                        .placements()
+                        .iter()
+                        .any(|p| p.id == other.id() && p.stacked);
+                let (side, mark) = match permille {
+                    p if stacked && p < 500 => (
+                        DropSide::StackBeside { after: false },
+                        DropMark::Before(other),
+                    ),
+                    _ if stacked => (
+                        DropSide::StackBeside { after: true },
+                        DropMark::After(other),
+                    ),
+                    p if p < 333 => (DropSide::Edge(Direction::Left), DropMark::Before(other)),
+                    p if p >= 667 => (DropSide::Edge(Direction::Right), DropMark::After(other)),
+                    _ => (DropSide::Stack, DropMark::Onto(other)),
+                };
+                let target = DropTarget {
+                    zone,
+                    beside: Some((other.id(), side)),
+                };
+                Some((BarDrop::Zone(key, target), (bar, mark)))
+            }
+            // Free room, or the entry of a window that is not tiled: into
+            // the zone below; of zones on top of each other the upper one.
+            Spot::Task { .. } | Spot::Free => {
+                let ws = self.workspace_mut(&key);
+                let (zone, rect) = ws
+                    .zones()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, z)| (z.rect.x..z.rect.right()).contains(&x))
+                    .min_by_key(|(_, z)| z.rect.y)
+                    .map(|(i, z)| (i, z.rect))?;
+                if ws.zone_of(window.id()) == Some(zone) {
+                    return None;
+                }
+                let mark = DropMark::Span {
+                    left: rect.x,
+                    right: rect.right(),
+                };
+                let target = DropTarget { zone, beside: None };
+                Some((BarDrop::Zone(key, target), (bar, mark)))
+            }
+        }
+    }
+
+    fn bar_drop(&mut self, window: Window, drop: BarDrop) {
+        if !self.bar_draggable(window) {
+            return;
+        }
+        tracing::debug!(hwnd = window.id(), ?drop, "Dropped on a task bar");
+        match drop {
+            BarDrop::Desktop(index) => {
+                if let Err(e) = self.send_to_desktop(window, index) {
+                    tracing::warn!("{e}");
+                }
+            }
+            BarDrop::Zone(key, target) => {
+                let before = window.normal_rect();
+                self.drop_into(window, before, &key, target);
+                // `apply` leaves maximized windows alone.
+                if window.is_maximized() {
+                    self.unmaximize_into_tile(window);
+                }
+                position::focus(window);
+            }
+        }
     }
 
     pub fn on_timer(&mut self, id: usize) {
@@ -922,6 +1157,7 @@ impl Wm {
             position::set_border_color(window, None);
         }
         self.drifting.remove(&window);
+        self.attention.remove(&window);
         for slot in &mut self.scratch {
             if slot.window == Some(window) {
                 slot.window = None;
@@ -1049,6 +1285,7 @@ impl Wm {
     fn on_foreground(&mut self, window: Window) {
         self.hide_scratchpads_on_focus_loss(window);
         self.foreground = Some(window);
+        self.attention.remove(&window);
         self.update_border(Some(window));
         let Some(key) = self.workspace_of(window) else {
             self.refresh_bars();
@@ -1453,6 +1690,15 @@ impl Wm {
         let window = self
             .focused()
             .ok_or("no managed window in the foreground")?;
+        self.send_to_desktop(window, index)
+    }
+
+    /// Moves a window to desktop `index` (0-based), see
+    /// [`Self::move_to_desktop`]. The focus only moves on if the window had
+    /// it.
+    fn send_to_desktop(&mut self, window: Window, index: usize) -> Result<(), String> {
+        self.require_desktop_control()?;
+        let focused = self.focused() == Some(window);
         let old_key = self
             .workspace_of(window)
             .unwrap_or_else(|| self.key_for_window(window));
@@ -1469,7 +1715,7 @@ impl Wm {
                 .filter(|id| *id != window.id())
                 .or_else(|| ws.placements().iter().find(|p| p.visible).map(|p| p.id))
         });
-        if let Some(next) = next {
+        if focused && let Some(next) = next {
             position::focus(Window::from_id(next));
         }
         Ok(())
@@ -2511,6 +2757,21 @@ impl Wm {
             current_desktop,
             self.last_desktop_in_use(),
         );
+        // On the current desktop the window itself is marked.
+        let mut attention_desktops: Vec<usize> = self
+            .attention
+            .iter()
+            .filter_map(|window| {
+                let id = match self.workspace_of(*window) {
+                    Some((_, desktop)) => desktop,
+                    None => self.desktops.as_ref()?.window_desktop(*window)?,
+                };
+                self.desktop_ids.iter().position(|d| *d == id)
+            })
+            .filter(|i| Some(*i) != current_desktop)
+            .collect();
+        attention_desktops.sort_unstable();
+        attention_desktops.dedup();
 
         let bars: Vec<(usize, Bar)> = self
             .taskbars
@@ -2551,10 +2812,19 @@ impl Wm {
                     dpi: monitor.dpi,
                     desktops,
                     current_desktop,
+                    attention_desktops: attention_desktops.clone(),
                     segments,
                     clock: clock.clone(),
                     background: config.appearance.zone_color,
                     highlight: config.appearance.zone_highlight_color,
+                    attention: config.taskbar.attention_color,
+                    drag: self.bar_drag.as_ref().map(|drag| DragMark {
+                        window: drag.window,
+                        target: drag
+                            .mark
+                            .filter(|(bar, _)| *bar == slot.id)
+                            .map(|(_, mark)| mark),
+                    }),
                 };
                 Some((i, bar))
             })
@@ -2606,6 +2876,7 @@ impl Wm {
                         TaskState::Hidden
                     },
                     stacked: p.stacked,
+                    attention: self.attention.contains(&window),
                 };
                 Some((p.rect.center().0, task))
             })
@@ -2638,6 +2909,7 @@ impl Wm {
                         TaskState::Visible
                     },
                     stacked: false,
+                    attention: self.attention.contains(&window),
                 };
                 // A minimized window sits far off the screen; what counts
                 // for it is where it will be restored.

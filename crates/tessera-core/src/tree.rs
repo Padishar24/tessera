@@ -255,6 +255,43 @@ impl Tree {
         true
     }
 
+    /// Like [`insert_stacked`](Self::insert_stacked), but directly before
+    /// or after `target` instead of after the visible window.
+    pub fn insert_stacked_beside(&mut self, id: WindowId, target: WindowId, after: bool) -> bool {
+        if self.contains(id) {
+            return false;
+        }
+        let Some(path) = self.path(target) else {
+            return false;
+        };
+        self.monocle = None;
+        let node = self.node_mut(&path);
+        match node {
+            Node::Stack { windows, active } => {
+                let at = windows
+                    .iter()
+                    .position(|w| *w == target)
+                    .expect("in the stack")
+                    + usize::from(after);
+                windows.insert(at, id);
+                *active = at;
+            }
+            Node::Window(existing) => {
+                let windows = if after {
+                    vec![*existing, id]
+                } else {
+                    vec![id, *existing]
+                };
+                *node = Node::Stack {
+                    windows,
+                    active: usize::from(after),
+                };
+            }
+            Node::Split { .. } => unreachable!("path ends at a window or stack"),
+        }
+        true
+    }
+
     /// Removes `id`; empty splits collapse. `false` if not contained.
     pub fn remove(&mut self, id: WindowId) -> bool {
         let Some(path) = self.path(id) else {
@@ -1027,6 +1064,35 @@ mod tests {
         assert!(rect_of(&t, 5).y < rect_of(&t, 1).y);
         assert!(!t.insert_beside(5, 1, Direction::Left));
         assert!(!t.insert_beside(6, 99, Direction::Left));
+    }
+
+    #[test]
+    fn insert_stacked_beside_keeps_the_place() {
+        let visible = |t: &Tree| -> Vec<WindowId> {
+            t.layout(AREA, GAP)
+                .into_iter()
+                .filter(|p| p.visible)
+                .map(|p| p.id)
+                .collect()
+        };
+        let mut t = Tree::default();
+        t.insert(1, None, AREA, GAP);
+        // A single window and the new one form a stack in the wanted order.
+        assert!(t.insert_stacked_beside(2, 1, false));
+        assert_eq!(t.windows(), [2, 1]);
+        assert_eq!(visible(&t), [2]);
+        assert!(t.insert_stacked_beside(3, 1, true));
+        assert_eq!(t.windows(), [2, 1, 3]);
+        assert!(t.insert_stacked_beside(4, 1, false));
+        assert_eq!(t.windows(), [2, 4, 1, 3]);
+        // The inserted window is the visible one, wherever the visible one was.
+        assert_eq!(visible(&t), [4]);
+        assert!(t.insert_stacked_beside(5, 3, true));
+        assert_eq!(t.windows(), [2, 4, 1, 3, 5]);
+        assert_eq!(visible(&t), [5]);
+        // Contained already, or no such target.
+        assert!(!t.insert_stacked_beside(4, 1, true));
+        assert!(!t.insert_stacked_beside(9, 99, true));
     }
 
     #[test]

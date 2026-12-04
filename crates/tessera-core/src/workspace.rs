@@ -27,6 +27,11 @@ pub enum DropSide {
     Edge(Direction),
     /// Center: into the stack of the target window.
     Stack,
+    /// Into the stack of the target window, directly before or after it
+    /// (dropped on its entry in the task bar).
+    StackBeside {
+        after: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,6 +330,9 @@ impl Workspace {
         let inserted = match target.beside {
             Some((other, DropSide::Edge(dir))) => zone.tree.insert_beside(id, other, dir),
             Some((other, DropSide::Stack)) => zone.tree.insert_stacked(id, other),
+            Some((other, DropSide::StackBeside { after })) => {
+                zone.tree.insert_stacked_beside(id, other, after)
+            }
             None => false,
         };
         if !inserted {
@@ -587,6 +595,38 @@ mod tests {
         assert_eq!(at(250, 10), DropSide::Edge(Direction::Up));
         assert_eq!(at(250, 590), DropSide::Edge(Direction::Down));
         assert_eq!(ws.drop_target(2000, 0, 9), None);
+    }
+
+    #[test]
+    fn insert_at_a_place_in_a_stack() {
+        let beside = |other, after| DropTarget {
+            zone: 1,
+            beside: Some((other, DropSide::StackBeside { after })),
+        };
+        let order = |ws: &Workspace| ws.zones()[1].tree.windows();
+        let mut ws = two_zones();
+        ws.set_zone_mode(1, ZoneMode::Stack, None);
+        for id in [1, 2, 3] {
+            ws.insert(id, Some(1), None);
+        }
+        assert_eq!(order(&ws), [1, 2, 3]);
+        // Within the stack: to the front and back again.
+        ws.insert_at(3, beside(1, false));
+        assert_eq!(order(&ws), [3, 1, 2]);
+        ws.insert_at(3, beside(2, true));
+        assert_eq!(order(&ws), [1, 2, 3]);
+        ws.insert_at(1, beside(2, true));
+        assert_eq!(order(&ws), [2, 1, 3]);
+        // A stack of two: what is left is a single window for a moment.
+        ws.remove(1);
+        ws.insert_at(2, beside(3, true));
+        assert_eq!(order(&ws), [3, 2]);
+        // From another zone.
+        ws.insert(7, Some(0), None);
+        ws.insert_at(7, beside(3, true));
+        assert_eq!(order(&ws), [3, 7, 2]);
+        assert_eq!(ws.zone_of(7), Some(1));
+        assert_eq!(ws.rect_of(7), ws.rect_of(3));
     }
 
     #[test]
