@@ -88,6 +88,11 @@ impl Matcher {
             && matches(&self.class, props.class)
             && matches(&self.title, props.title)
     }
+
+    /// Only the class: can a window of this class match at all?
+    pub(crate) fn class_matches(&self, class: &str) -> bool {
+        self.class.as_ref().is_none_or(|re| re.is_match(class))
+    }
 }
 
 #[derive(Debug, Clone)]

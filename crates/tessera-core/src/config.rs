@@ -11,6 +11,7 @@ use crate::action::Action;
 use crate::geometry::{Rect, scale_px};
 use crate::keys::KeyCombo;
 use crate::layout::{DEFAULT_LAYOUTS, Layouts};
+use crate::privacy::{Privacy, PrivacyConfig};
 use crate::rules::{RuleConfig, Rules};
 use crate::scratchpad::{ScratchpadConfig, Scratchpads};
 
@@ -27,6 +28,8 @@ pub struct Config {
     pub appearance: Appearance,
     pub taskbar: TaskBar,
     pub drag: Drag,
+    /// Windows hidden while the screen is shared.
+    pub privacy: PrivacyConfig,
     /// Key combination → action, e.g. `"win+alt+h" = "focus left"`.
     pub keybindings: BTreeMap<String, String>,
     pub rules: Vec<RuleConfig>,
@@ -47,6 +50,9 @@ pub struct General {
     /// Win+E opens a new tab in an existing File Explorer window instead of a
     /// new window (unless `win+e` is bound to something else).
     pub explorer_tabs: bool,
+    /// Arrange windows and show the task bar also on screens that are cast
+    /// via Miracast (extended). Off: Tessera leaves them alone.
+    pub miracast_screens: bool,
 }
 
 impl Default for General {
@@ -57,6 +63,7 @@ impl Default for General {
             float_fixed_size: true,
             restore_on_exit: true,
             explorer_tabs: false,
+            miracast_screens: false,
         }
     }
 }
@@ -138,10 +145,16 @@ pub struct TaskBar {
     /// Windows format picture for the date, e.g. `ddd d MMM`; empty hides it.
     pub date_format: String,
     /// Marks windows that ask for attention (their taskbar button flashes).
+    pub attention: bool,
     pub attention_color: Color,
     /// A live picture of the window appears while the pointer rests on its
     /// entry.
     pub preview: bool,
+    /// A close button at the right end of each window's entry.
+    pub close_buttons: bool,
+    /// Opened by a click on the date and time: a program, file or link, or
+    /// a Store app as `shell:AppsFolder\<AppID>`. Empty: nothing.
+    pub clock_command: String,
 }
 
 impl TaskBar {
@@ -156,8 +169,11 @@ impl Default for TaskBar {
             height: 30,
             time_format: "HH:mm".into(),
             date_format: "ddd d MMM".into(),
+            attention: true,
             attention_color: Color::rgb(0xe6, 0x61, 0x00),
             preview: true,
+            close_buttons: true,
+            clock_command: String::new(),
         }
     }
 }
@@ -253,6 +269,7 @@ pub struct LoadedConfig {
     pub bindings: Vec<(KeyCombo, Action)>,
     pub rules: Rules,
     pub scratchpads: Scratchpads,
+    pub privacy: Privacy,
     pub layouts: Layouts,
 }
 
@@ -332,6 +349,10 @@ impl LoadedConfig {
             errors.extend(e);
             Scratchpads::default()
         });
+        let privacy = Privacy::compile(&config.privacy).unwrap_or_else(|e| {
+            errors.extend(e);
+            Privacy::default()
+        });
         for (i, pad) in config.scratchpads.iter().enumerate() {
             let Some(key) = &pad.key else {
                 continue;
@@ -359,6 +380,7 @@ impl LoadedConfig {
             bindings: bindings.into_iter().map(|(c, (_, a))| (c, a)).collect(),
             rules,
             scratchpads,
+            privacy,
             layouts,
             config,
         })
@@ -470,7 +492,10 @@ date_format = \"\"
         assert_eq!(taskbar.time_format, "HH:mm");
         assert!(taskbar.date_format.is_empty());
         assert_eq!(taskbar.attention_color, Color::rgb(0xe6, 0x61, 0x00));
+        assert!(taskbar.attention);
         assert!(taskbar.preview);
+        let quiet = LoadedConfig::parse("[taskbar]\nattention = false\n");
+        assert!(!quiet.unwrap().config.taskbar.attention);
         let plain = LoadedConfig::parse("[taskbar]\npreview = false\n");
         assert!(!plain.unwrap().config.taskbar.preview);
         let colored = LoadedConfig::parse("[taskbar]\nattention_color = \"#ff0080\"\n");

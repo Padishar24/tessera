@@ -50,9 +50,13 @@ pub enum Action {
     Hint,
     /// Show or hide a scratchpad, 1-based position in `[[scratchpads]]`.
     ToggleScratchpad(u8),
+    /// Hide the private windows (`[[privacy.windows]]`) or show them again.
+    TogglePrivacy,
     OpenEditor,
     /// The window listing all shortcuts.
     OpenShortcuts,
+    /// The window with the general settings.
+    OpenSettings,
     /// New tab in the topmost File Explorer window, otherwise a new window.
     OpenExplorer,
     ReloadConfig,
@@ -109,9 +113,10 @@ impl Action {
             | Action::ToggleMonocle
             | Action::CycleLayout(_) => Group::StacksAndLayout,
             Action::SwitchDesktop(_) | Action::MoveToDesktop(_) => Group::Desktops,
-            Action::ToggleScratchpad(_) => Group::Scratchpads,
+            Action::ToggleScratchpad(_) | Action::TogglePrivacy => Group::Scratchpads,
             Action::OpenEditor
             | Action::OpenShortcuts
+            | Action::OpenSettings
             | Action::OpenExplorer
             | Action::ReloadConfig
             | Action::Quit => Group::Tessera,
@@ -140,8 +145,10 @@ impl Action {
             Action::MoveToDesktop(n) => format!("Move window to desktop {n}"),
             Action::Hint => "Window hints (letters on every window)".into(),
             Action::ToggleScratchpad(n) => format!("Scratchpad {n}"),
+            Action::TogglePrivacy => "Hide or show the private windows".into(),
             Action::OpenEditor => "Open the zone editor".into(),
             Action::OpenShortcuts => "Open the keyboard shortcuts".into(),
+            Action::OpenSettings => "Open the settings".into(),
             Action::OpenExplorer => "Open File Explorer".into(),
             Action::ReloadConfig => "Reload the configuration".into(),
             Action::Quit => "Exit Tessera".into(),
@@ -176,9 +183,11 @@ impl Action {
         all.extend(numbers.clone().map(Action::SwitchDesktop));
         all.extend(numbers.map(Action::MoveToDesktop));
         all.extend((1..=scratchpads).map(Action::ToggleScratchpad));
+        all.push(Action::TogglePrivacy);
         all.extend([
             Action::OpenEditor,
             Action::OpenShortcuts,
+            Action::OpenSettings,
             Action::OpenExplorer,
             Action::ReloadConfig,
             Action::Quit,
@@ -274,8 +283,10 @@ impl FromStr for Action {
             "move-to-desktop" => Ok(Action::MoveToDesktop(number()?)),
             "hint" => none(Action::Hint),
             "toggle-scratchpad" => Ok(Action::ToggleScratchpad(number()?)),
+            "toggle-privacy" => none(Action::TogglePrivacy),
             "open-editor" => none(Action::OpenEditor),
             "open-shortcuts" => none(Action::OpenShortcuts),
+            "open-settings" => none(Action::OpenSettings),
             "open-explorer" => none(Action::OpenExplorer),
             "reload-config" => none(Action::ReloadConfig),
             "quit" => none(Action::Quit),
@@ -324,8 +335,10 @@ impl fmt::Display for Action {
             Action::MoveToDesktop(n) => write!(f, "move-to-desktop {n}"),
             Action::Hint => f.write_str("hint"),
             Action::ToggleScratchpad(n) => write!(f, "toggle-scratchpad {n}"),
+            Action::TogglePrivacy => f.write_str("toggle-privacy"),
             Action::OpenEditor => f.write_str("open-editor"),
             Action::OpenShortcuts => f.write_str("open-shortcuts"),
+            Action::OpenSettings => f.write_str("open-settings"),
             Action::OpenExplorer => f.write_str("open-explorer"),
             Action::ReloadConfig => f.write_str("reload-config"),
             Action::Quit => f.write_str("quit"),
@@ -352,7 +365,9 @@ mod tests {
             "move-to-desktop 9",
             "hint",
             "toggle-scratchpad 2",
+            "toggle-privacy",
             "open-shortcuts",
+            "open-settings",
             "open-explorer",
             "quit",
         ] {

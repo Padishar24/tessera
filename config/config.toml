@@ -2,7 +2,8 @@
 #
 # Located at %APPDATA%\Tessera\config.toml (Store version: see
 # `tesserac paths`). After making changes, choose "Reload configuration"
-# in the tray menu (or press Win+Alt+Shift+C).
+# in the tray menu (or press Win+Alt+Shift+C). Most of the settings below
+# can also be changed in the tray menu under "Settings".
 # Check without restarting:  tesserac check-config
 
 [general]
@@ -17,6 +18,9 @@ restore_on_exit = true
 # ⚠ Win+E opens a new tab in the existing File Explorer window (restoring it
 # if minimized) instead of a new window. A binding for win+e below takes precedence.
 explorer_tabs = false
+# Tile windows and show the task bar also on a screen that is cast via
+# Miracast (Win+K, extended). Off: Tessera leaves it alone.
+miracast_screens = false
 
 [gaps]
 # Gaps in logical pixels.
@@ -52,14 +56,49 @@ time_format = "HH:mm"
 date_format = "ddd d MMM"
 # Marks windows that ask for attention (their button in the Windows taskbar
 # flashes), until they get the focus; on another desktop, its button gets a dot.
+# `attention = false` switches the marks off.
 attention_color = "#e66100"
 # A live picture of the window appears while the pointer rests on its entry.
 preview = true
+# A close button at the right end of each window's entry.
+close_buttons = true
+# Opened by a click on the date and time: a program, file or link, or a
+# Store app as shell:AppsFolder\<AppID> (PowerShell: Get-StartApps lists
+# them). Empty: nothing. E.g. the Calendar app of Microsoft 365:
+# clock_command = "shell:AppsFolder\\Microsoft.M365Companions_8wekyb3d8bbwe!Calendar"
+clock_command = ""
 
 [drag]
 # Key held while dragging a window to make zones appear:
 # "shift", "ctrl", "alt" or "always".
 modifier = "shift"
+
+# Private windows, hidden while the screen is shared (e.g. in Teams) and
+# back when it ends. Nothing is hidden until windows are listed below.
+[privacy]
+# Hide them automatically while the screen is shared, that is while an
+# indicator window (below) is shown. Otherwise only the action
+# toggle-privacy hides and shows them.
+auto = true
+# "desktop": moved to a virtual desktop of their own, so that their taskbar
+# buttons disappear as well; "minimize": minimized, their buttons stay.
+hide = "desktop"
+# Casting the screen via Miracast (Win+K) counts as sharing.
+miracast = true
+#
+# Indicator windows: a program shows them exactly while it shares the
+# screen. Patterns like in [[rules]], with class or title. Own entries
+# replace the default, the frame Teams draws around the shared screen:
+# [[privacy.indicators]]
+# exe = "ms-teams\\.exe"
+# class = "ScreenBorderWindow"
+#
+# The private windows, with patterns like in [[rules]]:
+# [[privacy.windows]]
+# exe = "OUTLOOK\\.EXE"
+#
+# [[privacy.windows]]
+# title = "Salary"           # any window whose title contains this
 
 # Shortcuts: "<modifier>+...+<key>" = "<action>"
 #
@@ -73,8 +112,9 @@ modifier = "shift"
 #          toggle-float, toggle-stack, cycle-stack <next|prev>,
 #          toggle-orientation, resize <grow|shrink>, toggle-monocle,
 #          cycle-layout <next|prev>, toggle-pause, switch-desktop <n>,
-#          move-to-desktop <n>, hint, toggle-scratchpad <n>, open-editor,
-#          open-shortcuts, open-explorer, reload-config, quit
+#          move-to-desktop <n>, hint, toggle-scratchpad <n>, toggle-privacy,
+#          open-editor, open-shortcuts, open-settings, open-explorer,
+#          reload-config, quit
 #
 # The tray menu "Keyboard shortcuts" lists all actions and lets you change
 # the shortcuts here; it keeps the comments in this file.

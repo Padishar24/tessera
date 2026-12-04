@@ -7,9 +7,9 @@ use tessera_core::geometry::Rect;
 use tessera_core::monitor_id::{MonitorKey, model_of};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -40,6 +40,12 @@ pub struct Monitor {
     pub work_area: Rect,
     pub dpi: u32,
     pub primary: bool,
+    /// Shown on a Miracast receiver, alone or duplicated on a screen of
+    /// its own: what is on it can be seen by others.
+    pub cast: bool,
+    /// Shown only on a Miracast receiver (extended, or "second screen
+    /// only").
+    pub cast_only: bool,
 }
 
 impl Monitor {
@@ -58,12 +64,34 @@ impl Monitor {
 }
 
 /// Stable identification of a monitor from the display config API.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TargetInfo {
     /// Device path, empty if unknown.
     path: String,
     name: String,
     model: Option<String>,
+    /// One of its targets is a Miracast receiver.
+    cast: bool,
+    /// All of its targets are.
+    cast_only: bool,
+}
+
+impl TargetInfo {
+    /// A source shown on two targets (duplicated): the identity of the
+    /// real monitor wins, so that it stays the same while a cast runs.
+    fn merge(self, other: TargetInfo) -> TargetInfo {
+        let (cast, cast_only) = (self.cast || other.cast, self.cast_only && other.cast_only);
+        let keep = if self.cast_only && !other.cast_only {
+            other
+        } else {
+            self
+        };
+        TargetInfo {
+            cast,
+            cast_only,
+            ..keep
+        }
+    }
 }
 
 /// All active monitors, the primary one first, then from left to right.
@@ -133,6 +161,7 @@ fn describe(handle: HMONITOR, names: &HashMap<String, TargetInfo>) -> Option<Mon
         target.name
     };
     let model = target.model.or_else(|| model_of(&id).map(str::to_owned));
+    let (cast, cast_only) = (target.cast, target.cast_only);
     Some(Monitor {
         handle,
         id,
@@ -143,11 +172,13 @@ fn describe(handle: HMONITOR, names: &HashMap<String, TargetInfo>) -> Option<Mon
         dpi,
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         device,
+        cast,
+        cast_only,
     })
 }
 
-/// GDI device name -> device path, display name and model via the display
-/// config API.
+/// GDI device name -> device path, display name, model and whether it is
+/// cast via the display config API.
 fn display_config_names() -> HashMap<String, TargetInfo> {
     let mut names = HashMap::new();
     let (mut path_count, mut mode_count) = (0u32, 0u32);
@@ -186,21 +217,36 @@ fn display_config_names() -> HashMap<String, TargetInfo> {
             target.header.adapterId = path.targetInfo.adapterId;
             target.header.id = path.targetInfo.id;
 
-            if DisplayConfigGetDeviceInfo(&mut source.header) != ERROR_SUCCESS.0 as i32
-                || DisplayConfigGetDeviceInfo(&mut target.header) != ERROR_SUCCESS.0 as i32
-            {
+            if DisplayConfigGetDeviceInfo(&mut source.header) != ERROR_SUCCESS.0 as i32 {
                 continue;
             }
-            let edid_valid = target.flags.Anonymous.value & EDID_IDS_VALID != 0;
-            names.insert(
-                wide_to_string(&source.viewGdiDeviceName),
+            // From the path itself: the name of a receiver that was just
+            // connected may not be known yet.
+            let miracast =
+                path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST;
+            let info = if DisplayConfigGetDeviceInfo(&mut target.header) == ERROR_SUCCESS.0 as i32 {
+                let edid_valid = target.flags.Anonymous.value & EDID_IDS_VALID != 0;
                 TargetInfo {
                     path: wide_to_string(&target.monitorDevicePath),
                     name: wide_to_string(&target.monitorFriendlyDeviceName),
                     model: edid_valid
                         .then(|| model_code(target.edidManufactureId, target.edidProductCodeId)),
-                },
-            );
+                    cast: miracast,
+                    cast_only: miracast,
+                }
+            } else {
+                TargetInfo {
+                    cast: miracast,
+                    cast_only: miracast,
+                    ..TargetInfo::default()
+                }
+            };
+            let gdi = wide_to_string(&source.viewGdiDeviceName);
+            let merged = match names.remove(&gdi) {
+                Some(known) => TargetInfo::merge(known, info),
+                None => info,
+            };
+            names.insert(gdi, merged);
         }
     }
     names
@@ -226,6 +272,35 @@ fn wide_to_string(buf: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(path: &str, miracast: bool) -> TargetInfo {
+        TargetInfo {
+            path: path.into(),
+            name: path.into(),
+            model: None,
+            cast: miracast,
+            cast_only: miracast,
+        }
+    }
+
+    #[test]
+    fn a_duplicated_cast_keeps_the_identity_of_the_real_monitor() {
+        let screen = target("laptop", false);
+        let receiver = target("receiver", true);
+        for merged in [
+            screen.clone().merge(receiver.clone()),
+            receiver.clone().merge(screen.clone()),
+        ] {
+            assert_eq!(merged.path, "laptop");
+            assert!(merged.cast);
+            assert!(!merged.cast_only);
+        }
+        // Extended: the receiver is a screen of its own.
+        assert!(receiver.cast_only);
+        // Two ordinary monitors duplicated: nothing is cast.
+        let merged = screen.clone().merge(target("projector", false));
+        assert_eq!((merged.path.as_str(), merged.cast), ("laptop", false));
+    }
 
     #[test]
     fn model_code_from_edid_ids() {

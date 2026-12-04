@@ -1,9 +1,11 @@
-//! Tessera's graphical zone editor and shortcuts window. They run as a
-//! separate process (`tessera editor`, `tessera shortcuts`) so that their
-//! event loop does not get in the way of the daemon's.
+//! Tessera's graphical zone editor, shortcuts window and settings window.
+//! They run as a separate process (`tessera editor`, `tessera shortcuts`,
+//! `tessera settings`) so that their event loop does not get in the way of
+//! the daemon's.
 
 mod app;
 pub mod config_store;
+mod settings;
 mod shortcuts;
 pub mod store;
 
@@ -149,4 +151,40 @@ pub fn run_shortcuts(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Res
         }),
     )
     .map_err(|e| anyhow::anyhow!("shortcuts window: {e}"))
+}
+
+/// Opens the settings window for `config_path`; if it is open already,
+/// brings it to the front.
+pub fn run_settings(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Result<()> {
+    let Some(_instance) = tessera_win::instance::SingleInstance::acquire("Tessera.Settings")?
+    else {
+        if let Some(window) = tessera_win::window::enumerate()
+            .into_iter()
+            .find(|w| w.title() == settings::TITLE)
+        {
+            position::focus(window);
+        }
+        return Ok(());
+    };
+    tracing::info!("settings window opened");
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(settings::TITLE)
+        .with_inner_size(egui::vec2(600.0, 720.0))
+        .with_min_inner_size(egui::vec2(480.0, 360.0));
+    let native = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Tessera settings",
+        native,
+        Box::new(move |_cc| {
+            Ok(Box::new(settings::SettingsApp::new(
+                config_path,
+                layouts_path,
+            )))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("settings window: {e}"))
 }

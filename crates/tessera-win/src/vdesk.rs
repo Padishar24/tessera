@@ -175,6 +175,17 @@ pub fn move_window(window: Window, index: usize) -> Result<String, String> {
     Ok(format!("{id:?}"))
 }
 
+/// Creates a desktop named `name` at the end and returns its GUID.
+pub fn create_named(name: &str) -> Result<String, String> {
+    let desktop = winvd::create_desktop().map_err(winvd_error)?;
+    // Only a label; Windows 10 knows no names.
+    let _ = desktop.set_name(name);
+    desktop
+        .get_id()
+        .map(|id| format!("{id:?}"))
+        .map_err(winvd_error)
+}
+
 /// Create a new desktop (for `tesserac`).
 pub fn create() -> Result<(), String> {
     winvd::create_desktop().map(|_| ()).map_err(winvd_error)

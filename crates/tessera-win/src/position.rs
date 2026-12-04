@@ -14,9 +14,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowRect, PostMessageW, SC_RESTORE,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE, WM_SYSCOMMAND,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+    ShowWindowAsync, WM_CLOSE, WM_SYSCOMMAND,
 };
 
 use crate::window::{Borders, Window};
@@ -126,6 +127,31 @@ pub fn minimize(window: Window) {
     // SAFETY: asynchronous message to the window.
     unsafe {
         let _ = ShowWindowAsync(window.0, SW_MINIMIZE);
+    }
+}
+
+/// Minimizes a window without activating another one: the window that
+/// has the focus keeps it, unless it is this one.
+pub fn minimize_quietly(window: Window) {
+    // SAFETY: plain query.
+    let foreground = unsafe { GetForegroundWindow() } == window.0;
+    let show = if foreground {
+        SW_MINIMIZE
+    } else {
+        SW_SHOWMINNOACTIVE
+    };
+    // SAFETY: asynchronous message to the window.
+    unsafe {
+        let _ = ShowWindowAsync(window.0, show);
+    }
+}
+
+/// Restores a minimized window without activating it: the window that
+/// has the focus keeps it.
+pub fn show_quietly(window: Window) {
+    // SAFETY: asynchronous message to the window.
+    unsafe {
+        let _ = ShowWindowAsync(window.0, SW_SHOWNOACTIVATE);
     }
 }
 

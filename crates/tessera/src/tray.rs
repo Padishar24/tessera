@@ -7,6 +7,7 @@ pub const OPEN_CONFIG: &str = "open-config";
 pub const RELOAD_CONFIG: &str = "reload-config";
 pub const OPEN_EDITOR: &str = "open-editor";
 pub const OPEN_SHORTCUTS: &str = "open-shortcuts";
+pub const OPEN_SETTINGS: &str = "open-settings";
 pub const OPEN_LOGS: &str = "open-logs";
 pub const AUTOSTART: &str = "autostart";
 pub const SAVE_SCENE: &str = "save-scene";
@@ -37,6 +38,7 @@ pub fn create(autostart: bool) -> anyhow::Result<Tray> {
         &PredefinedMenuItem::separator(),
         &scenes,
         &PredefinedMenuItem::separator(),
+        &MenuItem::with_id(MenuId::new(OPEN_SETTINGS), "Settings", true, None),
         &MenuItem::with_id(MenuId::new(OPEN_CONFIG), "Open configuration", true, None),
         &MenuItem::with_id(
             MenuId::new(RELOAD_CONFIG),

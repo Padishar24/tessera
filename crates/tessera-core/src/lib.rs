@@ -12,6 +12,7 @@ pub mod layout_edit;
 pub mod monitor_id;
 pub mod nav;
 pub mod parked;
+pub mod privacy;
 pub mod rules;
 pub mod scene;
 pub mod scratchpad;

@@ -1,5 +1,5 @@
-//! Changing the shortcuts in `config.toml` without touching comments or
-//! other settings.
+//! Changing the shortcuts and the general settings in `config.toml`
+//! without touching comments or other settings.
 
 use anyhow::{Context, bail};
 use tessera_core::action::Action;
@@ -64,6 +64,93 @@ pub fn bind(
         }
     }
     validated(text, doc, layouts)
+}
+
+/// The sections the settings window shows.
+const OPTION_SECTIONS: [&str; 6] = [
+    "general",
+    "gaps",
+    "appearance",
+    "taskbar",
+    "drag",
+    "privacy",
+];
+
+/// Writes the general settings that differ between `before` (as the file
+/// was read) and `after` (as edited) into `text`, the file as it is now:
+/// only those keys, each in its place and with its comments. Keys nobody
+/// touched are not written, also when the file leaves them out.
+pub fn set_options(
+    text: &str,
+    layouts: &str,
+    before: &Config,
+    after: &Config,
+) -> anyhow::Result<String> {
+    let mut doc = parse(text)?;
+    for (section, key, new) in option_changes(before, after)? {
+        let table = doc
+            .entry(section)
+            .or_insert(Item::Table(Table::new()))
+            .as_table_mut()
+            .with_context(|| format!("`{section}` must be a table"))?;
+        match table.get_mut(&key).and_then(Item::as_value_mut) {
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = new;
+                *old.decor_mut() = decor;
+            }
+            None => table[key.as_str()] = Item::Value(new),
+        }
+    }
+    validated(text, doc, layouts)
+}
+
+/// `section.key` of every general setting that differs, e.g. for the log.
+pub fn changed_options(before: &Config, after: &Config) -> Vec<String> {
+    option_changes(before, after)
+        .map(|changes| {
+            changes
+                .into_iter()
+                .map(|(section, key, _)| format!("{section}.{key}"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// (section, key, new value) of every general setting that changed.
+fn option_changes(
+    before: &Config,
+    after: &Config,
+) -> anyhow::Result<Vec<(&'static str, String, toml_edit::Value)>> {
+    let before = toml::Value::try_from(before)?;
+    let after = toml::Value::try_from(after)?;
+    let mut changes = Vec::new();
+    for section in OPTION_SECTIONS {
+        let (Some(old), Some(new)) = (
+            before.get(section).and_then(toml::Value::as_table),
+            after.get(section).and_then(toml::Value::as_table),
+        ) else {
+            continue;
+        };
+        for (key, value) in new {
+            if old.get(key) != Some(value) {
+                changes.push((section, key.clone(), edit_value(value)?));
+            }
+        }
+    }
+    Ok(changes)
+}
+
+fn edit_value(value: &toml::Value) -> anyhow::Result<toml_edit::Value> {
+    Ok(match value {
+        toml::Value::String(s) => s.as_str().into(),
+        toml::Value::Integer(i) => (*i).into(),
+        toml::Value::Boolean(b) => (*b).into(),
+        // An f32 such as 0.45 would otherwise be written as
+        // 0.44999998807907104.
+        toml::Value::Float(f) => ((f * 1000.0).round() / 1000.0).into(),
+        other => bail!("unexpected setting value `{other}`"),
+    })
 }
 
 /// Removes the binding at `source` (for `explorer_tabs`: turns it off).
@@ -367,6 +454,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn config_of(text: &str) -> Config {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn options_change_only_what_was_edited_and_keep_comments() {
+        let before = config_of(DEFAULT_CONFIG);
+        let mut after = before.clone();
+        after.general.auto_tile = false;
+        after.appearance.zone_opacity = 0.3;
+        after.taskbar.attention = false;
+        after.drag.modifier = tessera_core::config::DragModifier::Always;
+        let text = set_options(DEFAULT_CONFIG, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(config_of(&text), after);
+        // Apart from the key that was added, three lines changed.
+        let lines_without_new: Vec<&str> =
+            text.lines().filter(|l| *l != "attention = false").collect();
+        assert_eq!(lines_without_new.len(), DEFAULT_CONFIG.lines().count());
+        let changed: Vec<(&str, &str)> = DEFAULT_CONFIG
+            .lines()
+            .zip(lines_without_new)
+            .filter(|(a, b)| a != b)
+            .collect();
+        assert_eq!(
+            changed,
+            vec![
+                ("auto_tile = true", "auto_tile = false"),
+                ("zone_opacity = 0.45", "zone_opacity = 0.3"),
+                ("modifier = \"shift\"", "modifier = \"always\""),
+            ]
+        );
+        // The key the file did not have yet goes at the end of its section.
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| *l == "attention = false")
+            .unwrap();
+        assert_eq!(lines[at - 1], "clock_command = \"\"");
+        // Comments stay where they were.
+        assert!(text.contains("# Tile new windows automatically.\nauto_tile = false"));
+    }
+
+    #[test]
+    fn privacy_options_are_written_next_to_the_private_windows() {
+        let text = "[privacy]\nhide = \"desktop\"\n\n[[privacy.windows]]\nexe = 'OUTLOOK\\.EXE'\n";
+        let before = config_of(text);
+        let mut after = before.clone();
+        after.privacy.auto = false;
+        after.privacy.hide = tessera_core::privacy::HideMode::Minimize;
+        let saved = set_options(text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(config_of(&saved), after);
+        assert!(saved.starts_with("[privacy]\nhide = \"minimize\"\nauto = false\n"));
+        assert!(saved.ends_with("[[privacy.windows]]\nexe = 'OUTLOOK\\.EXE'\n"));
+        // Without a [privacy] header the section is made.
+        let text = "[[privacy.windows]]\ntitle = 'Salary'\n";
+        let before = config_of(text);
+        let mut after = before.clone();
+        after.privacy.auto = false;
+        let saved = set_options(text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(config_of(&saved), after);
+    }
+
+    #[test]
+    fn untouched_options_are_not_written() {
+        // `attention` is missing and stays missing: older versions of
+        // Tessera reject keys they do not know.
+        let before = config_of(DEFAULT_CONFIG);
+        let text = set_options(DEFAULT_CONFIG, DEFAULT_LAYOUTS, &before, &before).unwrap();
+        assert_eq!(text, DEFAULT_CONFIG);
+        // A color in capitals is the same color.
+        let upper = DEFAULT_CONFIG.replace("#62a0ea", "#62A0EA");
+        let before = config_of(&upper);
+        let mut after = before.clone();
+        after.gaps.inner = 4;
+        let text = set_options(&upper, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert!(text.contains("active_border_color = \"#62A0EA\""));
+        assert!(text.contains("inner = 4\n"));
+    }
+
+    #[test]
+    fn options_go_into_missing_sections_and_are_validated() {
+        let before = config_of("");
+        let mut after = before.clone();
+        after.gaps.outer = 0;
+        let text = set_options("", DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(config_of(&text).gaps.outer, 0);
+        assert!(text.contains("[gaps]"));
+        let mut unknown = before.clone();
+        unknown.general.default_layout = "nowhere".into();
+        assert!(set_options("", DEFAULT_LAYOUTS, &before, &unknown).is_err());
+        // Changes made in the file since it was read stay.
+        let elsewhere = "[gaps]\ninner = 20\n";
+        let text = set_options(elsewhere, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(
+            config_of(&text).gaps,
+            tessera_core::config::Gaps {
+                inner: 20,
+                outer: 0
+            }
+        );
+    }
+
+    #[test]
+    fn options_keep_the_line_endings_of_the_file() {
+        let windows = DEFAULT_CONFIG.replace("\r\n", "\n").replace('\n', "\r\n");
+        let before = config_of(&windows);
+        let mut after = before.clone();
+        after.taskbar.preview = false;
+        after.taskbar.attention = false;
+        let text = set_options(&windows, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert!(
+            !text.replace("\r\n", "").contains('\n'),
+            "mixed line endings"
+        );
+        assert!(text.contains("preview = false\r\n"));
+        assert!(text.contains("clock_command = \"\"\r\nattention = false\r\n"));
     }
 
     #[test]

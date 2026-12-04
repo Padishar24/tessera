@@ -97,13 +97,19 @@ pub struct Bar {
     /// Area of the bar in screen coordinates.
     pub rect: Rect,
     pub dpi: u32,
-    /// Number of desktop buttons (see [`desktop_buttons`]); 0 shows no
-    /// desktop selector.
-    pub desktops: usize,
+    /// The desktop buttons from left to right, each the 0-based index of
+    /// its desktop (see [`desktop_order`]; the number of desktops stands
+    /// for one that a click creates). Empty: no desktop selector.
+    pub desktops: Vec<usize>,
     /// 0-based.
     pub current_desktop: Option<usize>,
     /// Desktops (0-based) with a window that asks for attention.
     pub attention_desktops: Vec<usize>,
+    /// The desktop the private windows are hidden on (0-based): a lock
+    /// instead of its number.
+    pub private_desktop: Option<usize>,
+    /// The desktop without windows that is offered to move on to: fainter.
+    pub spare_desktop: Option<usize>,
     /// From left to right, not overlapping.
     pub segments: Vec<Segment>,
     /// Date and time as shown; empty for none.
@@ -112,6 +118,8 @@ pub struct Bar {
     pub highlight: Color,
     /// Marks what asks for attention.
     pub attention: Color,
+    /// A close button at the right end of each entry that is wide enough.
+    pub close_buttons: bool,
     /// A window is being dragged by its entry.
     pub drag: Option<DragMark>,
 }
@@ -158,7 +166,23 @@ pub enum BarHit {
     /// Button of the n-th desktop (0-based).
     Desktop(usize),
     Task(Window),
+    /// The close button on the entry of a window.
+    Close(Window),
+    /// The date and time.
+    Clock,
 }
+
+/// Square close button at the right end of an entry. Entries too narrow to
+/// keep some room for the icon and title next to it get none
+/// (middle-click still closes them).
+fn close_rect(entry: Rect) -> Option<Rect> {
+    let size = entry.height;
+    (entry.width >= 3 * size).then(|| Rect::new(entry.right() - size, entry.y, size, size))
+}
+
+/// Marks the desktop of the hidden private windows, in the task bar and in
+/// its name.
+pub const PRIVATE_SYMBOL: &str = "\u{1F512}";
 
 /// Number of desktop buttons: one for every desktop up to the last one
 /// that holds windows and one more to move on to, which may not exist yet.
@@ -174,6 +198,39 @@ pub fn desktop_buttons(existing: usize, current: Option<usize>, last_used: Optio
     let used = last_used.map_or(1, |i| i + 2);
     let current = current.map_or(0, |i| i + 1);
     used.max(current).min(existing + 1)
+}
+
+/// The desktop buttons from left to right (0-based desktop indices) and
+/// the spare one among them, the desktop without windows to move on to.
+/// The private desktop, if there is one, comes last; the others are
+/// numbered and counted as in [`desktop_buttons`] without it. A button
+/// for a desktop that does not exist yet stands for `existing`, the index
+/// a new desktop gets.
+pub fn desktop_order(
+    existing: usize,
+    private: Option<usize>,
+    current: Option<usize>,
+    last_used: Option<usize>,
+) -> (Vec<usize>, Option<usize>) {
+    let private = private.filter(|p| *p < existing);
+    let regular: Vec<usize> = (0..existing).filter(|i| Some(*i) != private).collect();
+    let position =
+        |desktop: Option<usize>| desktop.and_then(|d| regular.iter().position(|r| *r == d));
+    let (current, last_used) = (position(current), position(last_used));
+    let count = desktop_buttons(regular.len(), current, last_used);
+    let mut order: Vec<usize> = (0..count)
+        .map(|k| regular.get(k).copied().unwrap_or(existing))
+        .collect();
+    let spare = count
+        .checked_sub(1)
+        .filter(|k| last_used.is_none_or(|used| *k > used) && Some(*k) != current)
+        .map(|k| order[k]);
+    if let Some(private) = private
+        && !order.is_empty()
+    {
+        order.push(private);
+    }
+    (order, spare)
 }
 
 /// Joins horizontal spans (left, right) that overlap, e.g. those of zones
@@ -232,12 +289,12 @@ impl Bar {
 
         let mut left = r.x + gap;
         let desktop_width = height.max(px(24));
-        let mut desktops = Vec::with_capacity(self.desktops);
-        for _ in 0..self.desktops {
+        let mut desktops = Vec::with_capacity(self.desktops.len());
+        for _ in &self.desktops {
             desktops.push(Rect::new(left, top, desktop_width, height));
             left += desktop_width + px(2);
         }
-        if self.desktops > 0 {
+        if !self.desktops.is_empty() {
             left += gap;
         }
 
@@ -307,10 +364,20 @@ impl Regions {
     fn hit(&self, bar: &Bar, x: i32) -> Option<BarHit> {
         let within = |r: &Rect| (r.x..r.right()).contains(&x);
         if let Some(i) = self.desktops.iter().position(within) {
-            return Some(BarHit::Desktop(i));
+            return bar.desktops.get(i).map(|d| BarHit::Desktop(*d));
+        }
+        if self.clock.as_ref().is_some_and(within) {
+            return Some(BarHit::Clock);
         }
         let i = self.tasks.iter().position(within)?;
-        bar.tasks().nth(i).map(|t| BarHit::Task(t.window))
+        let task = bar.tasks().nth(i)?;
+        let on_close = bar.close_buttons
+            && close_rect(self.tasks[i]).is_some_and(|c| (c.x..c.right()).contains(&x));
+        Some(if on_close {
+            BarHit::Close(task.window)
+        } else {
+            BarHit::Task(task.window)
+        })
     }
 
     /// What a dragged window is over at `x` in screen coordinates. The gap
@@ -322,7 +389,7 @@ impl Regions {
             .iter()
             .position(|r| (r.x..r.right()).contains(&x))
         {
-            return Some(Spot::Desktop(i));
+            return bar.desktops.get(i).map(|d| Spot::Desktop(*d));
         }
         let gap = scale_px(2, bar.dpi);
         let entry = bar
@@ -557,16 +624,24 @@ impl TaskBar {
             // Opaque background: fully transparent pixels would be click-through.
             p.fill(bar.rect, bar.background, 0.94, 0.0)?;
 
-            for (i, rect) in regions.desktops.iter().enumerate() {
+            for (&i, rect) in bar.desktops.iter().zip(&regions.desktops) {
                 let current = bar.current_desktop == Some(i);
                 let (format, alpha) = if current {
                     p.fill(*rect, bar.highlight, 0.95, radius)?;
                     (&centered_bold, 1.0)
+                } else if bar.spare_desktop == Some(i) {
+                    p.fill(*rect, white, 0.03, radius)?;
+                    (&centered, 0.35)
                 } else {
                     p.fill(*rect, white, 0.08, radius)?;
                     (&centered, 0.7)
                 };
-                p.text(&(i + 1).to_string(), *rect, format, white, alpha)?;
+                let label = if bar.private_desktop == Some(i) {
+                    PRIVATE_SYMBOL.to_owned()
+                } else {
+                    (i + 1).to_string()
+                };
+                p.text(&label, *rect, format, white, alpha)?;
                 if bar.attention_desktops.contains(&i) {
                     let size = scale_px(7, bar.dpi);
                     let dot = Rect::new(rect.right() - size, rect.y, size, size);
@@ -602,8 +677,9 @@ impl TaskBar {
                 let icon = icons
                     .get(&(task.window, icon_size))
                     .and_then(Option::as_ref);
+                let close = close_rect(rect).filter(|_| bar.close_buttons);
                 let mut text_left = rect.x + padding;
-                let text_right = rect.right() - padding;
+                let text_right = close.map_or(rect.right() - padding, |c| c.x);
                 if let Some(bitmap) = icon {
                     // Too narrow for a title: just the icon, centered.
                     let x = if rect.width < icon_size + 2 * padding + 3 * icon_gap {
@@ -620,6 +696,28 @@ impl TaskBar {
                 if text_right > text_left {
                     let text = Rect::new(text_left, rect.y, text_right - text_left, rect.height);
                     p.text(&task.title, text, format, white, alpha)?;
+                }
+                if let Some(c) = close {
+                    // A small "x" in the middle of the button, as on tabs.
+                    let (cx, cy) = c.center();
+                    let (cx, cy) = (cx as f32, cy as f32);
+                    let arm = 4.0 * scale;
+                    let width = (1.5 * scale).max(1.0);
+                    let alpha = alpha * 0.85;
+                    p.line(
+                        (cx - arm, cy - arm),
+                        (cx + arm, cy + arm),
+                        white,
+                        alpha,
+                        width,
+                    )?;
+                    p.line(
+                        (cx - arm, cy + arm),
+                        (cx + arm, cy - arm),
+                        white,
+                        alpha,
+                        width,
+                    )?;
                 }
             }
 
@@ -638,7 +736,8 @@ impl TaskBar {
                 let frame = 2.0 * scale.max(1.0);
                 match drag.target {
                     Some(DropMark::Desktop(i)) => {
-                        if let Some(r) = regions.desktops.get(i) {
+                        let button = bar.desktops.iter().position(|d| *d == i);
+                        if let Some(r) = button.and_then(|b| regions.desktops.get(b)) {
                             p.stroke(*r, white, 0.95, frame, radius)?;
                         }
                     }
@@ -919,14 +1018,17 @@ mod tests {
         Bar {
             rect: Rect::new(1000, 0, 1200, 30),
             dpi: 96,
-            desktops,
+            desktops: (0..desktops).collect(),
             current_desktop: Some(0),
             attention_desktops: Vec::new(),
+            private_desktop: None,
+            spare_desktop: None,
             segments,
             clock: "12:00".into(),
             background: Color::rgb(0, 0, 0),
             highlight: Color::rgb(0, 0, 0),
             attention: Color::rgb(0, 0, 0),
+            close_buttons: false,
             drag: None,
         }
     }
@@ -952,6 +1054,42 @@ mod tests {
         // Desktops cannot be read.
         assert_eq!(desktop_buttons(0, None, None), 0);
         assert_eq!(desktop_buttons(3, None, None), 1);
+    }
+
+    #[test]
+    fn the_private_desktop_comes_last_and_the_spare_one_is_marked() {
+        // Desktops 1 and 2 in use, the private one created as the 4th.
+        assert_eq!(
+            desktop_order(4, Some(3), Some(0), Some(1)),
+            (vec![0, 1, 2, 3], Some(2))
+        );
+        // All others in use: the button for a new desktop stands for
+        // index 4, the private desktop stays last.
+        assert_eq!(
+            desktop_order(4, Some(3), Some(0), Some(2)),
+            (vec![0, 1, 2, 4, 3], Some(4))
+        );
+        // A desktop created after the private one: shown before it.
+        assert_eq!(
+            desktop_order(5, Some(2), Some(0), Some(3)),
+            (vec![0, 1, 3, 4, 2], Some(4))
+        );
+        // On the private desktop: no regular button is current.
+        assert_eq!(
+            desktop_order(4, Some(3), Some(3), Some(1)),
+            (vec![0, 1, 2, 3], Some(2))
+        );
+        // An empty current desktop at the end is not the spare one.
+        assert_eq!(
+            desktop_order(3, None, Some(2), Some(0)),
+            (vec![0, 1, 2], None)
+        );
+        // Without a private desktop as before.
+        assert_eq!(
+            desktop_order(3, None, Some(0), Some(0)),
+            (vec![0, 1], Some(1))
+        );
+        assert_eq!(desktop_order(0, None, None, None), (vec![], None));
     }
 
     #[test]
@@ -1121,9 +1259,31 @@ mod tests {
         assert_eq!(r.hit(&b, 1040), Some(BarHit::Desktop(1)));
         assert_eq!(r.hit(&b, r.tasks[0].x), Some(BarHit::Task(window(1))));
         assert_eq!(r.hit(&b, 1608), Some(BarHit::Task(window(2))));
-        // Gaps, the clock and the free room hit nothing.
+        assert_eq!(r.hit(&b, r.clock.unwrap().x + 5), Some(BarHit::Clock));
+        // Gaps and the free room hit nothing.
         assert_eq!(r.hit(&b, 1000), None);
-        assert_eq!(r.hit(&b, r.clock.unwrap().x + 5), None);
         assert_eq!(r.hit(&b, r.tasks[0].right() + 50), None);
+    }
+
+    #[test]
+    fn close_buttons_sit_at_the_right_end_of_wide_entries() {
+        let mut b = bar(0, vec![segment(1008, 2192, vec![task(1, false)])]);
+        b.close_buttons = true;
+        let r = b.regions(60);
+        let entry = r.tasks[0];
+        assert_eq!(r.hit(&b, entry.right() - 2), Some(BarHit::Close(window(1))));
+        assert_eq!(
+            r.hit(&b, entry.right() - entry.height - 1),
+            Some(BarHit::Task(window(1)))
+        );
+        // Switched off: the whole entry is the window.
+        b.close_buttons = false;
+        assert_eq!(r.hit(&b, entry.right() - 2), Some(BarHit::Task(window(1))));
+        // Too narrow for one.
+        assert_eq!(close_rect(Rect::new(0, 0, 60, 24)), None);
+        assert_eq!(
+            close_rect(Rect::new(0, 0, 72, 24)),
+            Some(Rect::new(48, 0, 24, 24))
+        );
     }
 }

@@ -14,6 +14,7 @@ use tessera_core::keys::Modifiers;
 use tessera_core::monitor_id::{MonitorKey, match_monitors, model_of};
 use tessera_core::nav;
 use tessera_core::parked::Parked;
+use tessera_core::privacy::{self, HideMode};
 use tessera_core::rules::{RuleEffect, WindowProps};
 use tessera_core::scene::{Scene as SavedScene, SceneMonitor, SceneWindow};
 use tessera_core::scratchpad::expand_env;
@@ -37,7 +38,7 @@ use tessera_win::taskbar::{
     self, Bar, BarHit, DragMark, DropMark, Segment, Spot, Task, TaskBar, TaskState,
 };
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
-use tessera_win::window::{Cloak, Window};
+use tessera_win::window::{self, Cloak, Window};
 
 /// Step size for `resize grow/shrink`.
 const RESIZE_STEP: f32 = 0.05;
@@ -68,6 +69,15 @@ const DESKTOP_FOCUS_MS: u32 = 150;
 /// of its window appears.
 const HOVER_TIMER: usize = 7;
 const HOVER_MS: u32 = 450;
+/// After the screen sharing ended, the private windows come back after this
+/// delay: a program may end its indicator window and show it again, e.g.
+/// when another screen is picked.
+const PRIVACY_TIMER: usize = 8;
+const PRIVACY_RESTORE_MS: u32 = 2500;
+/// While the screen is shared: checks that the indicator windows are still
+/// there, in case their end was missed.
+const INDICATOR_TIMER: usize = 9;
+const INDICATOR_CHECK_MS: u32 = 5000;
 
 /// Entries of the menu of a task bar entry; desktops and monitors are
 /// numbered from their base.
@@ -208,6 +218,28 @@ struct Tracked {
     drift: Option<Drift>,
 }
 
+/// Where a hidden private window was, so that it returns there.
+#[derive(Debug, Clone)]
+struct PrivatePlace {
+    key: WsKey,
+    zone: usize,
+    stack: Option<SavedStack>,
+}
+
+/// The private windows are hidden.
+struct PrivateSession {
+    mode: HideMode,
+    /// The settings it was started with; another mode or other windows end
+    /// it.
+    settings: (HideMode, Vec<privacy::WindowPattern>),
+    /// GUID of the desktop the windows went to (desktop mode).
+    desktop: Option<String>,
+    /// The desktop that was current when it started.
+    home: String,
+    /// The hidden windows and the desktop each one was on.
+    hidden: HashMap<Window, String>,
+}
+
 /// A tab bar and the windows of the stack it currently sits above.
 struct BarSlot {
     bar: TabBar,
@@ -274,6 +306,30 @@ pub struct Wm {
     /// Model of every monitor seen in this run, by identifier: a monitor
     /// that is gone is recognized by it when it returns on another port.
     monitor_models: HashMap<String, String>,
+    /// Windows that show that the screen is shared, with their program and
+    /// class for the log.
+    indicators: HashMap<Window, String>,
+    /// A screen is cast via Miracast.
+    casting: bool,
+    /// The screen counted as shared at the last look, see
+    /// [`Wm::sharing_changed`].
+    shared: bool,
+    /// Screens cast via Miracast that Tessera leaves alone
+    /// (`general.miracast_screens`).
+    cast_monitors: Vec<Monitor>,
+    /// Windows on those screens, left where they are; tiled again when
+    /// they come back to another screen.
+    cast_windows: HashSet<Window>,
+    /// The private windows are hidden, see [`Wm::update_privacy`].
+    privacy: Option<PrivateSession>,
+    /// Hidden by hand (`toggle-privacy`).
+    privacy_manual: bool,
+    /// Shown by hand while the screen is shared: they stay until it ends.
+    privacy_suppressed: bool,
+    /// Places of hidden windows, used when they are tiled again on their
+    /// own desktop.
+    private_places: HashMap<Window, PrivatePlace>,
+    private_stacks: RestoredStacks<WsKey>,
     /// GUID of the current desktop, tracked via the desktop events and
     /// queried again on every [`Wm::refresh_monitors`] (also after
     /// standby).
@@ -343,6 +399,16 @@ impl Wm {
             restored_stacks: RestoredStacks::default(),
             parked: Parked::default(),
             monitor_models: HashMap::new(),
+            indicators: HashMap::new(),
+            casting: false,
+            shared: false,
+            cast_monitors: Vec::new(),
+            cast_windows: HashSet::new(),
+            privacy: None,
+            privacy_manual: false,
+            privacy_suppressed: false,
+            private_places: HashMap::new(),
+            private_stacks: RestoredStacks::default(),
             desktop_cache: vdesk::current_desktop().unwrap_or_default(),
             desktop_notices,
             drifting: HashSet::new(),
@@ -390,6 +456,19 @@ impl Wm {
     // ----- Events -------------------------------------------------------------
 
     pub fn on_window_event(&mut self, kind: WindowEvent, window: Window) {
+        match kind {
+            WindowEvent::Shown => self.check_indicator(window),
+            // Not `Cloaked`: a desktop switch does not end the sharing.
+            WindowEvent::Hidden | WindowEvent::Destroyed => self.drop_indicator(window),
+            // Indicators matched by title: the title may come later, or go.
+            WindowEvent::TitleChanged if self.indicators.contains_key(&window) => {
+                if self.indicator_label(window).is_none() {
+                    self.drop_indicator(window);
+                }
+            }
+            WindowEvent::TitleChanged => self.check_indicator(window),
+            _ => {}
+        }
         let known = self.windows.contains_key(&window);
         self.handle_window_event(kind, window);
         // Moves are frequent and only matter to the task bars when a
@@ -430,6 +509,17 @@ impl Wm {
                         self.refresh_bars();
                     }
                     self.claim_on_title_change(window);
+                    // E.g. a document with a private name was opened.
+                    if self.privacy.is_some()
+                        && !self.is_hidden_private(window)
+                        && self
+                            .windows
+                            .get(&window)
+                            .is_some_and(|t| self.config.privacy.is_private(props(t)))
+                    {
+                        let place = self.place_of(window);
+                        self.hide_private(window, place);
+                    }
                 }
             }
             WindowEvent::MoveSizeStart => self.on_drag_start(window),
@@ -463,6 +553,15 @@ impl Wm {
                     .cloned()
                     .collect();
                 self.parked.forget_desktop(&removed);
+                if let Some(session) = &self.privacy
+                    && session.desktop.as_deref() == Some(removed.as_str())
+                {
+                    tracing::warn!(
+                        "The desktop of the private windows was removed, they are visible again"
+                    );
+                    self.privacy = None;
+                    self.privacy_suppressed = true;
+                }
                 self.with_batched_apply(|wm| {
                     for key in orphans {
                         let ws = wm.workspaces.remove(&key).expect("exists");
@@ -692,6 +791,9 @@ impl Wm {
     /// flashes). The task bars mark it until it gets the focus; what tells
     /// that the flashing has stopped cannot be told from a title change.
     pub fn on_attention(&mut self, window: Window) {
+        if !self.config.config.taskbar.attention {
+            return;
+        }
         let listed = self
             .windows
             .get(&window)
@@ -714,9 +816,18 @@ impl Wm {
         match (slot.bar.hit_at(x), button) {
             (Some(BarHit::Task(window)), MouseButton::Left) => self.activate(window),
             (Some(BarHit::Task(window)), MouseButton::Right) => self.taskbar_menu(bar, window),
-            (Some(BarHit::Task(window)), MouseButton::Middle) => {
+            (Some(BarHit::Close(window)), MouseButton::Left | MouseButton::Middle)
+            | (Some(BarHit::Task(window)), MouseButton::Middle) => {
                 tracing::debug!(hwnd = window.id(), "Closing window from the task bar");
                 position::close(window);
+            }
+            (Some(BarHit::Clock), MouseButton::Left) => {
+                let command = self.config.config.taskbar.clock_command.trim();
+                if !command.is_empty()
+                    && let Err(e) = tessera_win::shell::open(command)
+                {
+                    tracing::warn!("taskbar.clock_command {command}: {e:#}");
+                }
             }
             (Some(BarHit::Desktop(index)), MouseButton::Left) => {
                 // `switch_to` creates missing desktops. The button after
@@ -954,7 +1065,7 @@ impl Wm {
                 .and_then(|s| s.bar.hit_at(x))
         });
         let target = match hit {
-            Some(BarHit::Task(window)) => Some((bar, window)),
+            Some(BarHit::Task(window) | BarHit::Close(window)) => Some((bar, window)),
             _ => None,
         };
         if target == self.hover {
@@ -980,6 +1091,9 @@ impl Wm {
         let Some((bar, window)) = self.hover else {
             return;
         };
+        if self.is_hidden_private(window) {
+            return self.hide_preview();
+        }
         let place = self.taskbars.iter().find(|s| s.id == bar).and_then(|slot| {
             let monitor = self.monitors.iter().find(|m| m.id == slot.monitor)?;
             Some((slot.bar.task_rect(window)?, monitor.rect, monitor.dpi))
@@ -1225,6 +1339,23 @@ impl Wm {
                 self.taskbars_dirty = true;
             }
             HOVER_TIMER => self.show_preview(),
+            INDICATOR_TIMER => {
+                let gone: Vec<Window> = self
+                    .indicators
+                    .keys()
+                    .copied()
+                    .filter(|w| !w.exists() || !w.is_visible())
+                    .collect();
+                for window in gone {
+                    self.drop_indicator(window);
+                }
+            }
+            PRIVACY_TIMER => {
+                self.timers.kill(PRIVACY_TIMER);
+                if !self.wants_privacy() {
+                    self.end_privacy();
+                }
+            }
             DESKTOP_FOCUS_TIMER => {
                 self.timers.kill(DESKTOP_FOCUS_TIMER);
                 self.focus_on_desktop();
@@ -1243,7 +1374,7 @@ impl Wm {
     /// changed) and rearrange everything. Returns whether a monitor was
     /// connected or disconnected (not at the first call).
     pub fn refresh_monitors(&mut self) -> bool {
-        let mut monitors = monitor::enumerate();
+        let (mut monitors, cast) = self.read_monitors();
         let ids = |list: &[Monitor]| {
             let mut ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
             ids.sort_unstable();
@@ -1259,7 +1390,7 @@ impl Wm {
         };
         self.dock_taskbars(&monitors);
         self.reserve_strips(&mut monitors);
-        if monitors != self.monitors {
+        if monitors != self.monitors || cast != self.cast_monitors {
             for m in &monitors {
                 tracing::info!(
                     id = m.id,
@@ -1269,11 +1400,34 @@ impl Wm {
                     work_area = ?m.work_area,
                     dpi = m.dpi,
                     primary = m.primary,
+                    cast = m.cast,
                     "Monitor"
+                );
+            }
+            for m in &cast {
+                tracing::info!(
+                    id = m.id,
+                    rect = ?m.rect,
+                    "Miracast screen, left alone (general.miracast_screens)"
                 );
             }
             self.monitors = monitors;
         }
+        // A screen that is left alone from now on keeps its windows where
+        // they are, instead of moving them like those of a monitor that is
+        // gone.
+        let left_alone: Vec<WsKey> = self
+            .workspaces
+            .keys()
+            .filter(|key| cast.iter().any(|m| m.id == key.0))
+            .cloned()
+            .collect();
+        for key in left_alone {
+            let ws = self.workspaces.remove(&key).expect("exists");
+            self.cast_windows
+                .extend(ws.windows().into_iter().map(Window::from_id));
+        }
+        self.cast_monitors = cast;
         // Opportunity to sync the cached desktop: a desktop switch whose
         // event got lost (standby, Explorer restart) would otherwise go
         // unnoticed until the next switch.
@@ -1287,8 +1441,61 @@ impl Wm {
         self.with_batched_apply(|wm| {
             wm.unpark(&fresh);
             wm.relayout_workspaces();
+            // Back from a screen that is left alone (or that is gone).
+            let back: Vec<Window> = wm
+                .cast_windows
+                .iter()
+                .copied()
+                .filter(|w| !wm.on_cast_screen(*w))
+                .collect();
+            for window in back {
+                wm.cast_windows.remove(&window);
+                wm.tile_if_tiled(window);
+            }
         });
+        let casting = self
+            .monitors
+            .iter()
+            .chain(&self.cast_monitors)
+            .any(|m| m.cast);
+        if casting != self.casting {
+            tracing::info!(casting, "Miracast");
+            self.casting = casting;
+            self.sharing_changed();
+        }
         connections_changed
+    }
+
+    /// The monitors Tessera arranges and the Miracast screens it leaves
+    /// alone. All of them are arranged if all are cast ("second screen
+    /// only"), or if `general.miracast_screens` says so.
+    fn read_monitors(&self) -> (Vec<Monitor>, Vec<Monitor>) {
+        let monitors = monitor::enumerate();
+        if self.config.config.general.miracast_screens || monitors.iter().all(|m| m.cast_only) {
+            return (monitors, Vec::new());
+        }
+        monitors.into_iter().partition(|m| !m.cast_only)
+    }
+
+    /// Is the window on a Miracast screen that Tessera leaves alone?
+    fn on_cast_screen(&self, window: Window) -> bool {
+        if self.cast_monitors.is_empty() {
+            return false;
+        }
+        let handle = monitor::handle_for_window(window);
+        self.cast_monitors.iter().any(|m| m.handle == handle)
+    }
+
+    /// Tiles a window that should be tiled but is not, e.g. back from a
+    /// Miracast screen.
+    fn tile_if_tiled(&mut self, window: Window) {
+        let tile = self
+            .windows
+            .get(&window)
+            .is_some_and(|t| t.mode == Mode::Tiled && !t.minimized);
+        if tile && self.workspace_of(window).is_none() && window.cloak() == Cloak::None {
+            self.tile(window, None);
+        }
     }
 
     /// Monitors that are still connected but have a new identifier (device
@@ -1370,8 +1577,31 @@ impl Wm {
     /// After reloading the configuration: apply rules, gaps and layouts.
     pub fn config_changed(&mut self) {
         self.end_hints();
-        // The pictures may have been switched off.
+        // The pictures and the attention marks may have been switched off.
         self.hide_preview();
+        if !self.config.config.taskbar.attention && !self.attention.is_empty() {
+            self.attention.clear();
+            self.taskbars_dirty = true;
+        }
+        // Other windows or another way of hiding them: shown and hidden
+        // anew. Other programs or `auto`: decided anew.
+        let settings = &self.config.config.privacy;
+        if self
+            .privacy
+            .as_ref()
+            .is_some_and(|s| s.settings != (settings.hide, settings.windows.clone()))
+        {
+            self.end_privacy();
+        }
+        if self
+            .monitors
+            .iter()
+            .chain(&self.cast_monitors)
+            .any(|m| m.cast_only)
+        {
+            self.refresh_monitors();
+        }
+        self.scan_indicators();
         let ignored: Vec<Window> = self
             .windows
             .iter_mut()
@@ -1425,6 +1655,7 @@ impl Wm {
 
     /// On exit: reset tiled windows to their original state.
     pub fn shutdown(&mut self) {
+        self.end_privacy();
         self.end_hints();
         self.hide_zones();
         for slot in &mut self.bars {
@@ -1520,9 +1751,15 @@ impl Wm {
         );
         tracing::debug!(hwnd = window.id(), title = tracked.title, "window title");
         let tile = tracked.mode == Mode::Tiled && !tracked.minimized;
+        let private = self.privacy.is_some() && self.config.privacy.is_private(props(&tracked));
         self.windows.insert(window, tracked);
         if tile {
             self.tile(window, None);
+        }
+        // Opened while the private windows are hidden.
+        if private {
+            let place = self.place_of(window);
+            self.hide_private(window, place);
         }
     }
 
@@ -1538,6 +1775,11 @@ impl Wm {
         self.attention.remove(&window);
         self.desktop_focus.retain(|_, w| *w != window);
         self.parked.forget_window(window.id());
+        if let Some(session) = &mut self.privacy {
+            session.hidden.remove(&window);
+        }
+        self.private_places.remove(&window);
+        self.cast_windows.remove(&window);
         if self.hover.is_some_and(|(_, w)| w == window) {
             self.hide_preview();
         }
@@ -1560,6 +1802,10 @@ impl Wm {
 
     /// Inserts a window into its workspace (or into `target`).
     fn tile(&mut self, window: Window, target: Option<(WsKey, Option<WindowId>)>) {
+        if target.is_none() && self.on_cast_screen(window) {
+            self.cast_windows.insert(window);
+            return;
+        }
         let Some(tracked) = self.windows.get_mut(&window) else {
             return;
         };
@@ -1588,9 +1834,26 @@ impl Wm {
             (None, Some((monitor, _))) => ((monitor.clone(), self.key_for_window(window).1), None),
             (None, None) => (self.key_for_window(window), None),
         };
+        // Back from hiding on its own desktop: to its old place.
+        let back = self
+            .private_places
+            .get(&window)
+            .filter(|p| p.key.1 == key.1)
+            .cloned();
+        if back.is_some() {
+            self.private_places.remove(&window);
+        }
+        let (key, next_to) = match &back {
+            Some(p) if self.area_for(&p.key.0).is_some() => (p.key.clone(), None),
+            _ => (key, next_to),
+        };
         // Without a rule: the place from the last run, if the window was there.
         let saved_monitor = self.saved_monitor(&key.0, &key.1);
-        let given = rule_zone.or(pending.map(|(_, zone)| zone));
+        let given = back
+            .as_ref()
+            .map(|p| p.zone)
+            .or(rule_zone)
+            .or(pending.map(|(_, zone)| zone));
         let saved = match given {
             Some(_) => None,
             None => {
@@ -1606,21 +1869,32 @@ impl Wm {
         let ws = self.workspaces.get_mut(&key).expect("just created");
         // Back into the stack it was in, next to the members that returned
         // before it and are still in that zone.
-        let restored = saved.is_some() || self.adopting;
-        let place = saved
-            .and_then(|s| s.stack.map(|stack| (s.zone, stack)))
-            .filter(|(zone, _)| *zone < ws.zones().len())
-            .and_then(|(zone, stack)| {
+        let restored = saved.is_some() || self.adopting || back.is_some();
+        let back_stack = back
+            .and_then(|b| b.stack.map(|stack| (b.zone, stack)))
+            .filter(|(zone, _)| *zone < ws.zones().len());
+        let place = match back_stack {
+            // With the others that were hidden, the one in front as before.
+            Some((zone, stack)) => {
                 let there = |member| ws.zone_of(member) == Some(zone);
-                self.restored_stacks
+                self.private_stacks
                     .join(key.clone(), zone, stack, id, there)
-            })
-            // Later on, e.g. restored from the task bar, the window was
-            // asked for: it stays in front of its stack.
-            .map(|place| StackPlace {
-                front: place.front.filter(|_| self.adopting),
-                ..place
-            });
+            }
+            None => saved
+                .and_then(|s| s.stack.map(|stack| (s.zone, stack)))
+                .filter(|(zone, _)| *zone < ws.zones().len())
+                .and_then(|(zone, stack)| {
+                    let there = |member| ws.zone_of(member) == Some(zone);
+                    self.restored_stacks
+                        .join(key.clone(), zone, stack, id, there)
+                })
+                // Later on, e.g. restored from the task bar, the window was
+                // asked for: it stays in front of its stack.
+                .map(|place| StackPlace {
+                    front: place.front.filter(|_| self.adopting),
+                    ..place
+                }),
+        };
         if restored {
             // Also what was opened while Tessera was not running: nobody
             // put it into the stack that happens to come before it.
@@ -1937,6 +2211,7 @@ impl Wm {
     /// Released with the zone key held: insert into a zone or next to/onto a
     /// window. Floating windows get tiled in the process.
     fn drop_into(&mut self, window: Window, before: Rect, key: &WsKey, target: DropTarget) {
+        self.cast_windows.remove(&window);
         self.mark_tiled(window, before);
         if let Some(old) = self.workspace_of(window)
             && old != *key
@@ -1950,10 +2225,24 @@ impl Wm {
     /// Released without the zone key: tiled windows swap with the window
     /// under the pointer, change monitors or snap back.
     fn drop_without_zones(&mut self, window: Window) {
+        let (x, y) = position::cursor_pos();
+        // Onto a Miracast screen that is left alone: it stays there.
+        if self
+            .cast_monitors
+            .iter()
+            .any(|m| m.rect.contains_point(x, y))
+        {
+            self.untile(window);
+            self.cast_windows.insert(window);
+            return;
+        }
         let Some(key) = self.workspace_of(window) else {
+            // Back from there.
+            if self.cast_windows.remove(&window) {
+                self.tile_if_tiled(window);
+            }
             return;
         };
-        let (x, y) = position::cursor_pos();
         let target_key = self
             .monitors
             .iter()
@@ -2081,8 +2370,10 @@ impl Wm {
             Action::MoveToDesktop(n) => self.move_to_desktop(usize::from(n) - 1),
             Action::Hint => self.start_hints(),
             Action::ToggleScratchpad(n) => self.toggle_scratchpad(usize::from(n) - 1),
+            Action::TogglePrivacy => self.toggle_privacy(),
             Action::OpenEditor
             | Action::OpenShortcuts
+            | Action::OpenSettings
             | Action::OpenExplorer
             | Action::ReloadConfig
             | Action::Quit => {
@@ -2736,9 +3027,9 @@ impl Wm {
     /// Do the monitors still look as they did at the last
     /// [`Wm::refresh_monitors`]?
     pub fn monitors_unchanged(&self) -> bool {
-        let mut monitors = monitor::enumerate();
+        let (mut monitors, cast) = self.read_monitors();
         self.reserve_strips(&mut monitors);
-        monitors == self.monitors
+        monitors == self.monitors && cast == self.cast_monitors
     }
 
     /// Are some monitors still missing their device path (see
@@ -3271,10 +3562,16 @@ impl Wm {
         .join("  ");
         let untiled = self.untiled_tasks(focused);
         let current_desktop = self.desktop_ids.iter().position(|id| *id == desktop);
-        let desktops = taskbar::desktop_buttons(
+        let private_desktop = self
+            .privacy
+            .as_ref()
+            .and_then(|s| s.desktop.as_ref())
+            .and_then(|id| self.desktop_ids.iter().position(|d| d == id));
+        let (desktops, spare_desktop) = taskbar::desktop_order(
             self.desktop_ids.len(),
+            private_desktop,
             current_desktop,
-            self.last_desktop_in_use(),
+            self.last_desktop_in_use(private_desktop),
         );
         // On the current desktop the window itself is marked.
         let mut attention_desktops: Vec<usize> = self
@@ -3329,14 +3626,17 @@ impl Wm {
                 let bar = Bar {
                     rect,
                     dpi: monitor.dpi,
-                    desktops,
+                    desktops: desktops.clone(),
                     current_desktop,
                     attention_desktops: attention_desktops.clone(),
+                    private_desktop,
+                    spare_desktop,
                     segments,
                     clock: clock.clone(),
                     background: config.appearance.zone_color,
                     highlight: config.appearance.zone_highlight_color,
                     attention: config.taskbar.attention_color,
+                    close_buttons: config.taskbar.close_buttons,
                     drag: self.bar_drag.as_ref().map(|drag| DragMark {
                         window: drag.window,
                         target: drag
@@ -3357,9 +3657,15 @@ impl Wm {
 
     /// Index of the last desktop that holds windows: tiled ones (also on
     /// other desktops, the workspaces know them), floating and minimized
-    /// ones. Scratchpads do not count, they are not listed either.
-    fn last_desktop_in_use(&self) -> Option<usize> {
-        let index = |id: &str| self.desktop_ids.iter().position(|d| d == id);
+    /// ones. Scratchpads do not count, they are not listed either, and
+    /// neither does the desktop `skip` (the private one).
+    fn last_desktop_in_use(&self, skip: Option<usize>) -> Option<usize> {
+        let index = |id: &str| {
+            self.desktop_ids
+                .iter()
+                .position(|d| d == id)
+                .filter(|i| Some(*i) != skip)
+        };
         let tiled = self
             .workspaces
             .iter()
@@ -3414,6 +3720,8 @@ impl Wm {
                     && self.workspace_of(**window).is_none()
                     // Windows on other desktops are hidden by the shell.
                     && window.cloak() == Cloak::None
+                    // Their titles would be on the shared screen.
+                    && !self.is_hidden_private(**window)
             })
             .filter_map(|(&window, tracked)| {
                 let minimized = tracked.minimized || window.is_minimized();
@@ -3522,6 +3830,348 @@ impl Wm {
                 }
             }
         });
+    }
+
+    // ----- Private windows ------------------------------------------------------
+
+    /// Looks for indicator windows among all windows: at the start and
+    /// after the configuration changed.
+    pub fn scan_indicators(&mut self) {
+        self.indicators.clear();
+        for window in window::enumerate() {
+            if let Some(label) = self.indicator_label(window) {
+                self.indicators.insert(window, label);
+            }
+        }
+        self.sharing_changed();
+    }
+
+    /// The program and class of `window` if it shows that the screen is
+    /// shared. Titles stay out of the log.
+    fn indicator_label(&self, window: Window) -> Option<String> {
+        let privacy = &self.config.privacy;
+        if !window.is_visible() || !window.is_top_level() {
+            return None;
+        }
+        let class = window.class();
+        if !privacy.may_indicate(&class) {
+            return None;
+        }
+        let exe = window.exe();
+        let title = window.title();
+        privacy
+            .is_indicator(WindowProps {
+                exe: &exe,
+                class: &class,
+                title: &title,
+            })
+            .then(|| format!("{exe} {class}"))
+    }
+
+    fn check_indicator(&mut self, window: Window) {
+        if self.indicators.contains_key(&window) {
+            return;
+        }
+        if let Some(label) = self.indicator_label(window) {
+            self.indicators.insert(window, label);
+            self.sharing_changed();
+        }
+    }
+
+    fn drop_indicator(&mut self, window: Window) {
+        if self.indicators.remove(&window).is_some() {
+            self.sharing_changed();
+        }
+    }
+
+    /// Is the screen shared: an indicator window is shown, or the screen
+    /// is cast via Miracast (if that counts)?
+    fn is_shared(&self) -> bool {
+        !self.indicators.is_empty() || (self.casting && self.config.privacy.miracast)
+    }
+
+    /// An indicator window, the casting or the configuration changed.
+    fn sharing_changed(&mut self) {
+        let shared = self.is_shared();
+        if shared && !self.shared {
+            let mut by: Vec<&str> = self.indicators.values().map(String::as_str).collect();
+            if self.casting && self.config.privacy.miracast {
+                by.push("Miracast");
+            }
+            by.sort_unstable();
+            by.dedup();
+            tracing::info!(?by, "Screen sharing started");
+        } else if !shared && self.shared {
+            tracing::info!("Screen sharing ended");
+            self.privacy_suppressed = false;
+        }
+        self.shared = shared;
+        // Only windows can disappear unnoticed.
+        if self.indicators.is_empty() {
+            self.timers.kill(INDICATOR_TIMER);
+        } else {
+            self.timers.set(INDICATOR_TIMER, INDICATOR_CHECK_MS);
+        }
+        self.update_privacy(false);
+    }
+
+    fn wants_privacy(&self) -> bool {
+        self.config.privacy.has_windows()
+            && (self.privacy_manual
+                || (self.config.privacy.auto && self.is_shared() && !self.privacy_suppressed))
+    }
+
+    /// Hides or shows the private windows as asked for. Hiding happens at
+    /// once; when the sharing ends they come back after
+    /// [`PRIVACY_RESTORE_MS`], unless `now`.
+    fn update_privacy(&mut self, now: bool) {
+        match (self.wants_privacy(), self.privacy.is_some()) {
+            (true, false) => {
+                self.timers.kill(PRIVACY_TIMER);
+                self.start_privacy();
+            }
+            (true, true) => self.timers.kill(PRIVACY_TIMER),
+            (false, true) if now => self.end_privacy(),
+            (false, true) => self.timers.set(PRIVACY_TIMER, PRIVACY_RESTORE_MS),
+            (false, false) => {}
+        }
+    }
+
+    /// Hides the private windows, or shows them again (also while the
+    /// screen is shared: then they stay until it ends).
+    fn toggle_privacy(&mut self) -> Result<(), String> {
+        if self.privacy.is_some() {
+            self.privacy_manual = false;
+            self.privacy_suppressed = self.is_shared();
+        } else if self.config.privacy.has_windows() {
+            self.privacy_manual = true;
+            self.privacy_suppressed = false;
+        } else {
+            return Err("no private windows are configured ([[privacy.windows]])".into());
+        }
+        self.update_privacy(true);
+        Ok(())
+    }
+
+    fn is_hidden_private(&self, window: Window) -> bool {
+        self.privacy
+            .as_ref()
+            .is_some_and(|s| s.hidden.contains_key(&window))
+    }
+
+    fn start_privacy(&mut self) {
+        let settings = &self.config.config.privacy;
+        let mut mode = settings.hide;
+        if mode == HideMode::Desktop && !self.desktop_control {
+            mode = HideMode::Minimize;
+        }
+        self.private_places.clear();
+        self.private_stacks = RestoredStacks::default();
+        self.privacy = Some(PrivateSession {
+            mode,
+            settings: (settings.hide, settings.windows.clone()),
+            desktop: None,
+            home: self.current_desktop(),
+            hidden: HashMap::new(),
+        });
+        self.hide_preview();
+        // All places first: hiding one window changes the stack it was in.
+        let windows: Vec<(Window, Option<PrivatePlace>)> = self
+            .windows
+            .iter()
+            .filter(|(_, tracked)| self.config.privacy.is_private(props(tracked)))
+            .map(|(window, _)| (*window, self.place_of(*window)))
+            .collect();
+        // The other windows of their stacks stay: the hidden ones come back
+        // to them.
+        let private: HashSet<_> = windows.iter().map(|(window, _)| window.id()).collect();
+        let mut stacks = HashSet::new();
+        for place in windows.iter().filter_map(|(_, place)| place.as_ref()) {
+            let Some(stack) = place.stack else {
+                continue;
+            };
+            if !stacks.insert((place.key.clone(), place.zone, stack.group)) {
+                continue;
+            }
+            let Some((members, active)) = self.workspaces[&place.key].zones()[place.zone]
+                .tree
+                .stacks()
+                .get(stack.group)
+                .map(|(members, active)| (members.to_vec(), *active))
+            else {
+                continue;
+            };
+            for (index, id) in members.into_iter().enumerate() {
+                if !private.contains(&id) {
+                    let member = SavedStack {
+                        group: stack.group,
+                        index,
+                        active: index == active,
+                    };
+                    self.private_stacks
+                        .join(place.key.clone(), place.zone, member, id, |_| true);
+                }
+            }
+        }
+        let hidden = self.with_batched_apply(|wm| {
+            windows
+                .into_iter()
+                .filter(|(window, place)| wm.hide_private(*window, place.clone()))
+                .count()
+        });
+        tracing::info!(windows = hidden, ?mode, "Private windows hidden");
+        self.taskbars_dirty = true;
+    }
+
+    /// Zone and stack of a tiled window.
+    fn place_of(&self, window: Window) -> Option<PrivatePlace> {
+        let key = self.workspace_of(window)?;
+        let ws = &self.workspaces[&key];
+        let id = window.id();
+        let zone = ws.zone_of(id)?;
+        let stack = ws.zones()[zone].tree.stacks().iter().enumerate().find_map(
+            |(group, (windows, active))| {
+                let index = windows.iter().position(|w| *w == id)?;
+                Some(SavedStack {
+                    group,
+                    index,
+                    active: index == *active,
+                })
+            },
+        );
+        Some(PrivatePlace { key, zone, stack })
+    }
+
+    /// Hides one private window; `false` if it is not hidden (e.g. a
+    /// scratchpad, minimized already, or running as administrator).
+    fn hide_private(&mut self, window: Window, place: Option<PrivatePlace>) -> bool {
+        let Some(session) = &self.privacy else {
+            return false;
+        };
+        let mode = session.mode;
+        if session.hidden.contains_key(&window) {
+            return false;
+        }
+        let Some(tracked) = self.windows.get(&window) else {
+            return false;
+        };
+        if tracked.mode == Mode::Scratchpad || !window.can_be_moved() {
+            return false;
+        }
+        let minimized = tracked.minimized || window.is_minimized();
+        let desktop = self
+            .workspace_of(window)
+            .map(|key| key.1)
+            .or_else(|| {
+                self.desktops
+                    .as_ref()
+                    .and_then(|d| d.window_desktop(window))
+            })
+            .unwrap_or_else(|| self.current_desktop());
+        match mode {
+            // Minimized windows stay as they are.
+            HideMode::Minimize if minimized => return false,
+            HideMode::Minimize => position::minimize_quietly(window),
+            HideMode::Desktop => {
+                let Some(index) = self.private_desktop_index() else {
+                    return false;
+                };
+                if let Err(e) = self.send_to_desktop(window, index) {
+                    tracing::warn!(hwnd = window.id(), "Private window not hidden: {e}");
+                    return false;
+                }
+            }
+        }
+        if let Some(place) = place {
+            self.private_places.insert(window, place);
+        }
+        if let Some(session) = &mut self.privacy {
+            session.hidden.insert(window, desktop);
+        }
+        true
+    }
+
+    /// Index of the desktop for the private windows; created when the
+    /// first one goes there.
+    fn private_desktop_index(&mut self) -> Option<usize> {
+        let wanted = self.privacy.as_ref()?.desktop.clone();
+        if let Some(id) = wanted
+            && let Ok(ids) = vdesk::desktop_ids()
+            && let Some(index) = ids.iter().position(|d| *d == id)
+        {
+            return Some(index);
+        }
+        let name = format!("{} Private (Tessera)", taskbar::PRIVATE_SYMBOL);
+        let id = vdesk::create_named(&name)
+            .inspect_err(|e| tracing::warn!("No desktop for the private windows: {e}"))
+            .ok()?;
+        let index = vdesk::desktop_ids().ok()?.iter().position(|d| *d == id)?;
+        self.privacy.as_mut()?.desktop = Some(id);
+        self.read_desktops();
+        Some(index)
+    }
+
+    /// Brings the hidden windows back, to their desktops and places, and
+    /// removes the desktop they were on. Windows that were brought back by
+    /// hand in the meantime stay where they are now.
+    pub fn end_privacy(&mut self) {
+        self.timers.kill(PRIVACY_TIMER);
+        let Some(session) = self.privacy.take() else {
+            return;
+        };
+        let shown = self.with_batched_apply(|wm| {
+            let mut shown = 0;
+            for (&window, desktop) in &session.hidden {
+                if !wm.windows.contains_key(&window) {
+                    wm.private_places.remove(&window);
+                    continue;
+                }
+                match session.mode {
+                    // Tiled again on `MinimizeEnd`, at its place.
+                    HideMode::Minimize if window.is_minimized() => {
+                        position::show_quietly(window);
+                        shown += 1;
+                    }
+                    HideMode::Minimize => {
+                        wm.private_places.remove(&window);
+                    }
+                    HideMode::Desktop => {
+                        let there = wm.desktops.as_ref().and_then(|d| d.window_desktop(window));
+                        if there.is_none() || there != session.desktop {
+                            wm.private_places.remove(&window);
+                            continue;
+                        }
+                        let ids = vdesk::desktop_ids().unwrap_or_default();
+                        let index = ids
+                            .iter()
+                            .position(|d| d == desktop)
+                            .or_else(|| ids.iter().position(|d| *d == session.home))
+                            .unwrap_or(0);
+                        match wm.send_to_desktop(window, index) {
+                            Ok(()) => shown += 1,
+                            Err(e) => tracing::warn!(hwnd = window.id(), "{e}"),
+                        }
+                    }
+                }
+            }
+            shown
+        });
+        if let Some(id) = &session.desktop
+            && let Ok(ids) = vdesk::desktop_ids()
+            && let Some(index) = ids.iter().position(|d| d == id)
+        {
+            let fallback = ids
+                .iter()
+                .position(|d| *d == session.home)
+                .filter(|f| *f != index)
+                .unwrap_or(usize::from(index == 0));
+            if let Err(e) = vdesk::remove(index, fallback) {
+                tracing::warn!("The desktop of the private windows stays: {e}");
+            }
+            self.read_desktops();
+        }
+        tracing::info!(windows = shown, "Private windows back");
+        self.taskbars_dirty = true;
     }
 
     /// Brings back the workspaces of monitors that are connected again, on

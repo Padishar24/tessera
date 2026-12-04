@@ -38,6 +38,8 @@ enum Command {
     },
     /// Show and edit the keyboard shortcuts.
     Shortcuts,
+    /// Change the general settings.
+    Settings,
 }
 
 fn main() -> ExitCode {
@@ -63,6 +65,7 @@ fn main() -> ExitCode {
         None => "tessera",
         Some(Command::Editor { .. }) => "editor",
         Some(Command::Shortcuts) => "shortcuts",
+        Some(Command::Settings) => "settings",
     };
     let _log_guard = match logging::init(&args.log_level, prefix) {
         Ok(guard) => Some(guard),
@@ -80,6 +83,7 @@ fn main() -> ExitCode {
         None => daemon::run(args.config),
         Some(Command::Editor { monitor, layout }) => run_editor(args.config, monitor, layout),
         Some(Command::Shortcuts) => run_shortcuts(args.config),
+        Some(Command::Settings) => run_settings(args.config),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -121,4 +125,13 @@ fn run_shortcuts(config: Option<PathBuf>) -> anyhow::Result<()> {
     };
     let layouts_path = paths::layouts_file_for(&config_path);
     tessera_editor::run_shortcuts(config_path, layouts_path)
+}
+
+fn run_settings(config: Option<PathBuf>) -> anyhow::Result<()> {
+    let config_path = match config {
+        Some(path) => path,
+        None => paths::ensure_config()?,
+    };
+    let layouts_path = paths::layouts_file_for(&config_path);
+    tessera_editor::run_settings(config_path, layouts_path)
 }

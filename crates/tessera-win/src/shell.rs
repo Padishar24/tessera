@@ -25,6 +25,21 @@ pub fn open_path(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Opens a program, file, folder or link (also `shell:AppsFolder\<AppID>`
+/// for Store apps) as the Run dialog would.
+pub fn open(target: &str) -> anyhow::Result<()> {
+    let target = HSTRING::from(target);
+    // SAFETY: valid, null-terminated strings.
+    let result = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
+    // Per the docs, values <= 32 indicate an error.
+    anyhow::ensure!(
+        result.0 as usize > 32,
+        "cannot be opened (error {})",
+        result.0 as usize
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum MessageKind {
     Info,

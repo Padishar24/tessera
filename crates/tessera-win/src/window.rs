@@ -352,6 +352,12 @@ impl Window {
         borders.shrink(outer)
     }
 
+    /// Not a child of another window (owned windows count as top-level).
+    pub fn is_top_level(self) -> bool {
+        // SAFETY: pure query.
+        unsafe { GetAncestor(self.0, GA_ROOT) == self.0 }
+    }
+
     /// Checks whether the window is a normal, manageable app window.
     /// `Err` contains the reason for logs.
     pub fn manageable(self) -> Result<(), &'static str> {

@@ -222,6 +222,8 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     let state = daemon.load_state();
     daemon.wm.restore_state(state);
     daemon.wm.adopt_existing(window::enumerate());
+    // The screen may be shared already.
+    daemon.wm.scan_indicators();
     daemon.clean_scenes();
     daemon.refresh_scene_menu();
 
@@ -241,6 +243,9 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     daemon.wm.flush_taskbars();
     msgloop::run(|| daemon.process_events());
 
+    // Hidden private windows back to their desktops first: the state
+    // knows nothing of the desktop they were on.
+    daemon.wm.end_privacy();
     daemon.save_state();
     daemon.wm.shutdown();
     MenuEvent::set_event_handler(None);
@@ -540,6 +545,7 @@ impl Daemon {
             }
             tray::OPEN_EDITOR => self.open_editor(),
             tray::OPEN_SHORTCUTS => self.open_shortcuts(),
+            tray::OPEN_SETTINGS => self.open_settings(),
             tray::OPEN_LOGS => open(&paths::log_dir()),
             tray::AUTOSTART => self.toggle_autostart(),
             tray::SAVE_SCENE => {
@@ -612,6 +618,10 @@ impl Daemon {
             }
             Action::OpenShortcuts => {
                 self.open_shortcuts();
+                Ok(())
+            }
+            Action::OpenSettings => {
+                self.open_settings();
                 Ok(())
             }
             Action::OpenExplorer => {
@@ -717,6 +727,10 @@ The previous configuration remains active."
 
     fn open_shortcuts(&mut self) {
         self.start_window("Shortcuts window", &["shortcuts".to_owned()]);
+    }
+
+    fn open_settings(&mut self) {
+        self.start_window("Settings window", &["settings".to_owned()]);
     }
 
     /// Starts `tessera.exe` with the same configuration and `args`, e.g.

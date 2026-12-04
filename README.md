@@ -92,6 +92,11 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   nested split (`split`), or as free rectangles in percent (`canvas`).
 - Both files are **reloaded automatically** when you save them. If there is an error, the
   previous configuration stays active and a message appears.
+- **Tray menu → Settings** (or `tessera settings`, action `open-settings`) changes the general
+  options in a window: tiling, default layout, gaps, colors, the task bar and the drag key.
+  Each change is written to `config.toml` right away, only that key, with your comments kept;
+  Tessera applies it at once. Shortcuts have their own window (below), layouts the zone
+  editor; rules and scratchpads stay in the file.
 - When a monitor is disconnected (undocking, standby), its windows move to the primary
   monitor. When it is connected again, they return to it, into their zones and stacks, on
   every virtual desktop. This memory lasts as long as Tessera runs.
@@ -146,6 +151,63 @@ hide_on_focus_loss = false   # hide it as soon as another window gets the focus
 - Instead of `key`, any shortcut can use the action `toggle-scratchpad <n>` (the *n*-th
   `[[scratchpads]]` entry).
 
+### Private windows during screen sharing
+
+Windows you do not want others to see, e.g. your mail, can be hidden while you share your
+screen and come back when the sharing ends:
+
+```toml
+[privacy]
+auto = true                  # hide them while the screen is shared
+hide = "desktop"             # or "minimize"
+
+[[privacy.windows]]
+exe = "OUTLOOK\\.EXE"        # patterns like in [[rules]]
+
+[[privacy.windows]]
+title = "Salary"             # any window whose title contains this
+```
+
+- **How sharing is detected.** Windows has no notice for it, but the sharing programs show it:
+  while Teams shares the screen, it draws a frame around it, a window of its own. Tessera
+  watches for such *indicator windows*; while one is shown, the private windows are hidden.
+  The default indicator is that frame of Teams (`ms-teams.exe`, class `ScreenBorderWindow`).
+  Other programs can be added under `[[privacy.indicators]]` with patterns like in `[[rules]]`
+  (`exe`, and `class` or `title`), e.g. for a sharing bar a program shows; own entries replace
+  the default, so list Teams again if you use it. The log notes `Screen sharing started` with
+  the program and class of the indicator.
+- **Casting via Miracast** (Win+K, "Connect to a wireless display") counts as sharing too, in
+  every mode (duplicate, extend, second screen only): Windows reports the receiver as a display
+  connected via Miracast. `miracast = false` under `[privacy]` turns that off.
+- **`hide = "desktop"`** (default) moves the windows to a virtual desktop of their own, named
+  "🔒 Private (Tessera)" (Tessera's task bar shows it as 🔒), so that their taskbar buttons
+  disappear as well; afterwards each one
+  returns to its desktop and its zone, and the extra desktop is removed. **`hide = "minimize"`**
+  minimizes them instead: their taskbar buttons stay visible, with their titles. Without
+  control over the virtual desktops, Tessera minimizes.
+- Private windows opened during the sharing are hidden right away, as are windows whose title
+  starts to match (e.g. a document is opened). The windows come back 2.5 seconds after the
+  sharing ended (a program may end and start its indicator again, e.g. when you pick another
+  screen).
+- **`toggle-privacy`** hides and shows the private windows by hand, also as a shortcut or via
+  `tesserac msg toggle-privacy`. Shown by hand during the sharing, they stay visible until it
+  ends. With `auto = false` this is the only way to hide them.
+- The settings window (tray menu → Settings) switches `auto`, `hide` and `miracast`; the
+  windows and indicators are set in `config.toml`.
+
+**Limits.** Hiding is a precaution, not a guarantee:
+
+- Only sharing that shows an indicator window is detected. By default that is Teams sharing a
+  whole screen (tested with the new Teams); sharing a single window and other programs are
+  not covered unless you add their indicators. Otherwise use `toggle-privacy` before you
+  share.
+- The sharing has already started when Tessera hides the windows: the first frames may still
+  show them. Hide them by hand before sharing if that matters.
+- Windows running as administrator, scratchpads and windows that a rule ignores
+  (`ignore = true`) are not hidden.
+- Which windows were hidden is not kept across a restart of Tessera; a Tessera that is quit
+  during the sharing brings them back first.
+
 ### Scenes
 
 A scene is a named snapshot of the arrangement on all monitors of the current desktop: the
@@ -172,6 +234,16 @@ save the full paths of the programs, which starting them needs. Scenes are store
 `scenes.toml` next to `config.toml`, where you can also switch `auto` on or off, and `launch`
 off.
 
+### Miracast screens
+
+A screen that is cast via Miracast (Win+K, "Connect to a wireless display") and extends the
+desktop is left alone by default: no tiling and no task bar there, windows you move onto it
+stay where you put them. Dragged back to another monitor, or when the cast ends, they are tiled
+again. `miracast_screens = true` under `[general]` (or the settings window) arranges such a
+screen like any other. In "duplicate" mode there is no screen of its own; if the cast is the
+only screen ("second screen only"), Tessera arranges it. Other ways of presenting (an HDMI
+cable to a projector, Chromecast, AirPlay) are not recognized as casting.
+
 ### File Explorer tabs
 
 With `explorer_tabs = true` under `[general]` (off by default), `Win+E` opens a new tab in the
@@ -187,9 +259,9 @@ edge:
 
 | Part | Shows | Click |
 |---|---|---|
-| Desktops | One button for each virtual desktop up to the last one that holds windows, and one more; the current one highlighted | Switches to that desktop; the extra button creates the desktop if it does not exist yet |
-| Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); middle-click closes it; right-click opens its menu |
-| Clock | Date and time | – |
+| Desktops | One button for each virtual desktop up to the last one that holds windows, and one more, shown fainter; the current one highlighted; the desktop of hidden private windows last, as 🔒 | Switches to that desktop; the extra button creates the desktop if it does not exist yet |
+| Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); the × at its right end or a middle-click closes it; right-click opens its menu |
+| Clock | Date and time | Opens `clock_command`, e.g. a calendar app |
 
 The windows are **aligned to the zones**: the part of the bar above a zone lists the windows
 of that zone, followed by floating and minimized windows that are over it. Only the room taken
@@ -213,7 +285,8 @@ pointer from entry to entry. `preview = false` switches it off.
 **Attention.** A window that asks for attention (its button in the Windows taskbar flashes,
 e.g. for a new chat message) is marked in `attention_color` until it gets the focus. If it is
 on another desktop, the button of that desktop gets a dot. Applications that only show a
-notification or a badge on their taskbar icon cannot be seen this way.
+notification or a badge on their taskbar icon cannot be seen this way. `attention = false`
+switches the marks off.
 
 **Drag and drop.** Windows can be moved by dragging their entry along the task bar, also onto
 the task bar of another monitor. The zones appear and show where the window would land:
@@ -233,8 +306,15 @@ The bar registers with Windows as an app bar, so its strip is taken off the work
 maximized windows and floating windows all start below it. A full-screen application covers
 it. `height` sets its height in logical pixels; `time_format` and `date_format` are Windows
 format pictures (`HH:mm:ss`, `h:mm tt`, `dddd d MMMM yyyy`, ...) and `""` hides that part;
-`attention_color` is the color of the attention mark, `preview` switches the window pictures
-on or off.
+`attention` switches the attention marks on or off and `attention_color` sets their color,
+`preview` switches the window pictures on or off. `clock_command` is opened by a click on the
+date and time: a program, file or link, or a Store app as `shell:AppsFolder\<AppID>`
+(`Get-StartApps` in PowerShell lists the IDs), e.g. the Calendar app of Microsoft 365:
+
+```toml
+[taskbar]
+clock_command = "shell:AppsFolder\\Microsoft.M365Companions_8wekyb3d8bbwe!Calendar"
+```
 Scratchpads are not listed. The desktop buttons need the desktop interface described under
 [Limitations](#limitations).
 
