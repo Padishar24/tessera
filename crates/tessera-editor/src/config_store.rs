@@ -494,7 +494,8 @@ mod tests {
             .position(|l| *l == "attention = false")
             .unwrap();
         assert_eq!(lines[at - 1], "clock_command = \"\"");
-        // Comments stay where they were.
+        // Comments stay where they were. (CI checks the files out with CRLF.)
+        let text = text.replace("\r\n", "\n");
         assert!(text.contains("# Tile new windows automatically.\nauto_tile = false"));
     }
 
@@ -532,7 +533,7 @@ mod tests {
         after.gaps.inner = 4;
         let text = set_options(&upper, DEFAULT_LAYOUTS, &before, &after).unwrap();
         assert!(text.contains("active_border_color = \"#62A0EA\""));
-        assert!(text.contains("inner = 4\n"));
+        assert!(text.lines().any(|l| l == "inner = 4"));
     }
 
     #[test]
