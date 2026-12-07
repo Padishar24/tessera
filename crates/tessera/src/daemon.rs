@@ -25,7 +25,7 @@ use tray_icon::menu::{MenuEvent, MenuId};
 use crate::paths::{self, load_config};
 use crate::tray;
 use crate::watch::{self, ConfigWatcher};
-use crate::wm::Wm;
+use crate::wm::{MonitorsRefreshed, Wm};
 
 const INSTANCE_NAME: &str = "Tessera.Daemon";
 const TITLE: &str = "Tessera";
@@ -41,7 +41,8 @@ const SAVE_INTERVAL_MS: u32 = 30_000;
 const HOOK_TIMER: usize = 102;
 const HOOK_INTERVAL_MS: u32 = 5 * 60_000;
 /// Timer: apply the automatic scene once the monitors have settled after
-/// connecting or disconnecting one (docking can report several changes).
+/// connecting or disconnecting one (docking can report several changes);
+/// see [`SceneTrigger`].
 const SCENE_TIMER: usize = 103;
 const SCENE_DELAY_MS: u32 = 2_000;
 /// Timer: read the monitors again while some still lack their device path
@@ -55,6 +56,11 @@ const MONITOR_RETRIES: u32 = 15;
 /// it (docking a bar is followed by dozens of such notifications).
 const TASKBAR_TIMER: usize = 105;
 const TASKBAR_DELAY_MS: u32 = 150;
+/// Timer: read the monitors once Windows has stopped reporting display
+/// changes for a moment. Docking, closing the lid and waking up send
+/// several in a row, some for states that only last an instant.
+const DISPLAY_TIMER: usize = 106;
+const DISPLAY_SETTLE_MS: u32 = 500;
 /// First lines of `scenes.toml`.
 const SCENES_HEADER: &str = "\
 # Tessera - saved scenes
@@ -62,7 +68,8 @@ const SCENES_HEADER: &str = "\
 # Written by Tessera when a scene is saved (tray menu or
 # `tesserac scene save <name>`); comments in this file are not kept.
 # Per scene you can change:
-#   auto   = true   apply it whenever exactly its monitors are connected
+#   auto   = true   apply it when exactly its monitors get connected; not
+#                   when windows return to a monitor that comes back
 #   launch = true   when applying, start programs that have no window yet;
 #                   needs the program paths, which are only saved with
 #                   `tesserac scene save <name> --launch`
@@ -99,6 +106,62 @@ struct Daemon {
     tray: tray::Tray,
     /// Attempts so far to get the device paths of all monitors.
     monitor_retries: u32,
+    /// Windows reported a display change; [`DISPLAY_TIMER`] reads the
+    /// monitors once it is over.
+    displays_changing: bool,
+    scene: SceneTrigger,
+}
+
+/// When the automatic scene of a monitor setup is applied: once after a
+/// monitor was connected or disconnected, as soon as all monitors are
+/// identified. Not if windows went back to a monitor that came back: they
+/// are where they were on it, and the scene would only move them again.
+/// A monitor that merely gets a new identifier (the laptop panel while the
+/// lid is closed) is no change of the setup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SceneTrigger {
+    pending: bool,
+    windows_returned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneStep {
+    /// Nothing changed since the last time.
+    Nothing,
+    /// Some monitors are not identified yet: ask again later.
+    Wait,
+    /// Windows went back to their monitors instead.
+    Skip,
+    Apply,
+}
+
+impl SceneTrigger {
+    /// The monitors were read. `true`: (re)start the delay.
+    fn refreshed(&mut self, refreshed: MonitorsRefreshed) -> bool {
+        self.pending |= refreshed.connections_changed;
+        if self.pending {
+            self.windows_returned |= refreshed.windows_returned;
+        }
+        refreshed.connections_changed
+    }
+
+    /// The delay is over. `identifying`: monitors still lack their device
+    /// path, and Tessera is still waiting for it.
+    fn due(&mut self, identifying: bool) -> SceneStep {
+        if !self.pending {
+            return SceneStep::Nothing;
+        }
+        if identifying {
+            return SceneStep::Wait;
+        }
+        let returned = self.windows_returned;
+        *self = Self::default();
+        if returned {
+            SceneStep::Skip
+        } else {
+            SceneStep::Apply
+        }
+    }
 }
 
 pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
@@ -153,9 +216,12 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         }
     };
 
-    let window = MessageWindow::new()?;
+    let mut window = MessageWindow::new()?;
     if !window.watch_shell() {
         tracing::warn!("The shell reports no windows asking for attention");
+    }
+    if !window.watch_power() {
+        tracing::warn!("Windows reports no waking up from standby");
     }
     let waker = window.waker();
     let (tx, app_events) = mpsc::channel();
@@ -217,6 +283,8 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         capturing: false,
         tray,
         monitor_retries: 0,
+        displays_changing: false,
+        scene: SceneTrigger::default(),
     };
     daemon.apply_bindings();
     let state = daemon.load_state();
@@ -315,7 +383,8 @@ impl Daemon {
         for event in events::drain() {
             match event {
                 Event::Window(kind, window) => self.wm.on_window_event(kind, window),
-                Event::DisplayChanged | Event::WorkAreaChanged => self.on_monitors_changed(),
+                Event::DisplayChanged | Event::WorkAreaChanged => self.on_displays_changing(),
+                Event::Timer(DISPLAY_TIMER) => self.on_monitors_changed(),
                 Event::Timer(RELOAD_TIMER) => self.on_config_file_changed(),
                 Event::Timer(SAVE_TIMER) => self.save_state(),
                 Event::Timer(HOOK_TIMER) => self.hotkeys.reinstall(),
@@ -325,10 +394,12 @@ impl Daemon {
                     self.timers.kill(TASKBAR_TIMER);
                     self.refresh_monitors();
                 }
-                Event::Resumed => {
-                    tracing::info!("Resumed from standby");
+                Event::Awake(wake) => {
+                    tracing::info!(?wake, "Awake again");
                     self.hotkeys.reinstall();
-                    self.on_monitors_changed();
+                    // Read the monitors once they have settled: windows that
+                    // Windows moved meanwhile go back onto their tiles.
+                    self.on_displays_changing();
                 }
                 Event::Timer(id) => self.wm.on_timer(id),
                 Event::TabClicked { bar, x, middle } => self.wm.on_tab_clicked(bar, x, middle),
@@ -363,7 +434,17 @@ impl Daemon {
         }
     }
 
+    /// Windows reports a change of the displays: read the monitors once it
+    /// is over.
+    fn on_displays_changing(&mut self) {
+        self.displays_changing = true;
+        self.wm.displays_settling();
+        self.timers.set(DISPLAY_TIMER, DISPLAY_SETTLE_MS);
+    }
+
     fn on_monitors_changed(&mut self) {
+        self.timers.kill(DISPLAY_TIMER);
+        self.displays_changing = false;
         self.monitor_retries = 0;
         self.refresh_monitors();
     }
@@ -384,7 +465,12 @@ impl Daemon {
     }
 
     fn refresh_monitors(&mut self) {
-        if self.wm.refresh_monitors() {
+        // A display change is still going on: `DISPLAY_TIMER` reads the
+        // monitors once it is over, not in between.
+        if self.displays_changing {
+            return;
+        }
+        if self.scene.refreshed(self.wm.refresh_monitors()) {
             self.timers.set(SCENE_TIMER, SCENE_DELAY_MS);
         }
         if !self.wm.monitor_ids_provisional() {
@@ -401,6 +487,22 @@ impl Daemon {
     /// one.
     fn apply_auto_scene(&mut self) {
         self.timers.kill(SCENE_TIMER);
+        let identifying = self.displays_changing
+            || (self.wm.monitor_ids_provisional() && self.monitor_retries < MONITOR_RETRIES);
+        match self.scene.due(identifying) {
+            SceneStep::Nothing => return,
+            SceneStep::Wait => {
+                self.timers.set(SCENE_TIMER, MONITOR_RETRY_MS);
+                return;
+            }
+            SceneStep::Skip => {
+                tracing::info!(
+                    "Windows went back to their monitors, the automatic scene is not applied"
+                );
+                return;
+            }
+            SceneStep::Apply => {}
+        }
         let scenes = match self.load_scenes() {
             Ok(scenes) => scenes,
             Err(e) => {
@@ -451,7 +553,7 @@ impl Daemon {
     fn write_scenes(&mut self, scenes: &Scenes) -> anyhow::Result<()> {
         let path = paths::scenes_file_for(&self.config_path);
         let text = format!("{SCENES_HEADER}\n{}", scenes.to_toml());
-        std::fs::write(&path, text).with_context(|| path.display().to_string())?;
+        paths::write_atomically(&path, &text).with_context(|| path.display().to_string())?;
         self.refresh_scene_menu();
         Ok(())
     }
@@ -688,7 +790,7 @@ The previous configuration remains active."
             return;
         }
         let path = paths::state_file_for(&self.config_path);
-        match std::fs::write(&path, &text) {
+        match paths::write_atomically(&path, &text) {
             Ok(()) => self.saved_state = text,
             Err(e) => tracing::warn!("{} not writable: {e}", path.display()),
         }
@@ -769,5 +871,54 @@ fn report_error(path: &Path, error: &anyhow::Error, consequence: &str) {
 fn open(path: &Path) {
     if let Err(e) = shell::open_path(path) {
         tracing::error!("Could not open {}: {e:#}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONNECTED: MonitorsRefreshed = MonitorsRefreshed {
+        connections_changed: true,
+        windows_returned: false,
+    };
+    const RETURNED: MonitorsRefreshed = MonitorsRefreshed {
+        connections_changed: true,
+        windows_returned: true,
+    };
+    const RENAMED: MonitorsRefreshed = MonitorsRefreshed {
+        connections_changed: false,
+        windows_returned: false,
+    };
+
+    #[test]
+    fn a_new_monitor_setup_gets_its_scene_once_identified() {
+        let mut trigger = SceneTrigger::default();
+        assert!(trigger.refreshed(CONNECTED));
+        assert_eq!(trigger.due(true), SceneStep::Wait);
+        // The device paths arrive: the same monitors, new identifiers.
+        assert!(!trigger.refreshed(RENAMED));
+        assert_eq!(trigger.due(false), SceneStep::Apply);
+        assert_eq!(trigger.due(false), SceneStep::Nothing);
+    }
+
+    #[test]
+    fn a_new_identifier_alone_applies_no_scene() {
+        let mut trigger = SceneTrigger::default();
+        assert!(!trigger.refreshed(RENAMED));
+        assert_eq!(trigger.due(false), SceneStep::Nothing);
+    }
+
+    #[test]
+    fn windows_that_went_back_are_not_moved_by_the_scene() {
+        let mut trigger = SceneTrigger::default();
+        // Docking: the monitors arrive one after the other, the windows of
+        // one of them return.
+        assert!(trigger.refreshed(RETURNED));
+        assert!(trigger.refreshed(CONNECTED));
+        assert_eq!(trigger.due(false), SceneStep::Skip);
+        // The next change of the setup is judged on its own.
+        assert!(trigger.refreshed(CONNECTED));
+        assert_eq!(trigger.due(false), SceneStep::Apply);
     }
 }

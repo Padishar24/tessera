@@ -59,6 +59,23 @@ pub fn state_file_for(config: &Path) -> PathBuf {
     config.with_file_name("state.json")
 }
 
+/// Writes `content` to `path` via a temporary file next to it: a crash or
+/// a power cut leaves the old file or the new one, never half of one.
+pub fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    let written = fs::File::create(&temp).and_then(|mut file| {
+        io::Write::write_all(&mut file, content.as_bytes())?;
+        file.sync_all()
+    });
+    written
+        .and_then(|()| fs::rename(&temp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+}
+
 /// `scenes.toml` (saved scenes) lives next to `config.toml`.
 pub fn scenes_file_for(config: &Path) -> PathBuf {
     config.with_file_name("scenes.toml")
@@ -155,4 +172,29 @@ pub fn load_config(path: &Path) -> anyhow::Result<LoadedConfig> {
         DEFAULT_LAYOUTS.to_owned()
     };
     Ok(LoadedConfig::parse_with_layouts(&text, &layouts)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomically_replaces_the_file_and_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("tessera-atomic-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        fs::write(&file, "old and longer").unwrap();
+        write_atomically(&file, "new").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["state.json"]);
+        // Also where there was no file yet.
+        let fresh = dir.join("scenes.toml");
+        write_atomically(&fresh, "x").unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "x");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

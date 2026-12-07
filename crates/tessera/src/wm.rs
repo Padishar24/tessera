@@ -56,6 +56,11 @@ const DRIFT_DELAY_MS: u32 = 200;
 /// If an application moves itself again after every correction, there
 /// would otherwise be an endless back and forth.
 const MAX_DRIFT_CORRECTIONS: u8 = 3;
+/// A window that stayed on its tile for this long has its corrections
+/// forgotten: what moves it later (Windows after standby, a keyboard snap)
+/// is something new. An application that moves itself after every
+/// correction never stays that long.
+const DRIFT_CALM: Duration = Duration::from_secs(5);
 /// Timer: window hints disappear if nothing is typed for this long.
 const HINT_TIMER: usize = 4;
 const HINT_MS: u32 = 8_000;
@@ -153,6 +158,8 @@ struct Drift {
     corrections: u8,
     /// The window was on `target` after the last correction.
     reached: bool,
+    /// Since when the window has been on `target` without straying.
+    calm_since: Option<Instant>,
 }
 
 impl Drift {
@@ -168,6 +175,22 @@ impl Drift {
         }
     }
 
+    /// The window is off `target` (again). If it had stayed on it for
+    /// [`DRIFT_CALM`] before, the earlier corrections no longer count. One
+    /// that stays off it (no correction allowed) gets no new ones that way.
+    fn strayed(drift: &mut Option<Drift>, target: Rect, now: Instant) {
+        if let Some(d) = drift
+            && d.target == target
+        {
+            if d.calm_since
+                .is_some_and(|since| now.duration_since(since) >= DRIFT_CALM)
+            {
+                d.corrections = 0;
+            }
+            d.calm_since = None;
+        }
+    }
+
     /// History after another correction to `target`.
     fn corrected(drift: Option<Drift>, target: Rect) -> Drift {
         let corrections = match drift {
@@ -178,15 +201,17 @@ impl Drift {
             target,
             corrections,
             reached: false,
+            calm_since: None,
         }
     }
 
     /// The window is on `target` (again).
-    fn arrived(drift: &mut Option<Drift>, target: Rect) {
+    fn arrived(drift: &mut Option<Drift>, target: Rect, now: Instant) {
         if let Some(d) = drift
             && d.target == target
         {
             d.reached = true;
+            d.calm_since.get_or_insert(now);
         }
     }
 }
@@ -216,6 +241,27 @@ struct Tracked {
     /// Corrections after foreign moves (see [`Drift`]); cleared on
     /// insertion.
     drift: Option<Drift>,
+    /// Where the window was tiled before it was minimized.
+    slot: Option<Slot>,
+}
+
+/// The workspace and zone a minimized window left; the zone remembers the
+/// rest (see [`Workspace::take_out`]).
+#[derive(Debug, Clone)]
+struct Slot {
+    key: WsKey,
+    zone: usize,
+}
+
+/// What [`Wm::refresh_monitors`] found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MonitorsRefreshed {
+    /// A monitor was connected or disconnected. Not: a monitor merely got
+    /// a new identifier.
+    pub connections_changed: bool,
+    /// Windows of the current desktop went back to a monitor that is
+    /// connected again, into the arrangement they had there.
+    pub windows_returned: bool,
 }
 
 /// Where a hidden private window was, so that it returns there.
@@ -340,6 +386,9 @@ pub struct Wm {
     /// Tiled windows that are off their tile and are measured again after
     /// [`DRIFT_DELAY_MS`].
     drifting: HashSet<Window>,
+    /// The monitor setup is changing and has not been read yet (see
+    /// [`Wm::displays_settling`]): windows off their tiles are left alone.
+    settling: bool,
     /// During a batch phase: what gets arranged at the end (see
     /// [`Wm::with_batched_apply`]).
     batch: Option<Batch>,
@@ -412,6 +461,7 @@ impl Wm {
             desktop_cache: vdesk::current_desktop().unwrap_or_default(),
             desktop_notices,
             drifting: HashSet::new(),
+            settling: false,
             batch: None,
             hints: None,
             hint_overlay: HintOverlay::new(),
@@ -593,51 +643,75 @@ impl Wm {
     /// Current state for saving. Workspaces that were not created in this
     /// run (e.g. disconnected monitor) are kept.
     pub fn saved_state(&self) -> SavedState {
-        let mut workspaces: Vec<SavedWorkspace> =
-            self.workspaces
+        // A monitor whose EDID is known but whose device path is not yet
+        // (right after docking, the laptop panel while the lid is closed)
+        // only has a stand-in name, under which nothing is ever looked up:
+        // its workspace is saved under the identifier it was saved under
+        // before, if that is clear, and otherwise not until the path is
+        // known.
+        let stand_in = |monitor: &str| {
+            self.monitors
                 .iter()
-                .map(|((monitor, desktop), ws)| SavedWorkspace {
-                    monitor: monitor.clone(),
-                    desktop: desktop.clone(),
-                    layout: ws.layout.clone(),
-                    paused: ws.paused,
-                    zones: ws.zones().iter().map(|z| z.mode).collect(),
-                    windows: ws
-                        .zones()
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(zone, z)| {
-                            let stacks = z.tree.stacks();
-                            z.tree.windows().into_iter().filter_map(move |id| {
-                                let tracked = self.windows.get(&Window::from_id(id))?;
-                                let stack = stacks.iter().enumerate().find_map(
-                                    |(group, (windows, active))| {
+                .any(|m| m.id == monitor && !m.has_device_path() && m.model.is_some())
+        };
+        let saved_as = |monitor: &String, desktop: &str| {
+            if !stand_in(monitor) {
+                return Some(monitor.clone());
+            }
+            let real = self.saved_monitor(monitor, desktop);
+            model_of(&real).is_some().then_some(real)
+        };
+        let mut workspaces: Vec<SavedWorkspace> = self
+            .workspaces
+            .iter()
+            .filter_map(|((monitor, desktop), ws)| Some((saved_as(monitor, desktop)?, desktop, ws)))
+            .map(|(monitor, desktop, ws)| SavedWorkspace {
+                monitor,
+                desktop: desktop.clone(),
+                layout: ws.layout.clone(),
+                paused: ws.paused,
+                zones: ws.zones().iter().map(|z| z.mode).collect(),
+                windows: ws
+                    .zones()
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(zone, z)| {
+                        let stacks = z.tree.stacks();
+                        z.tree.windows().into_iter().filter_map(move |id| {
+                            let tracked = self.windows.get(&Window::from_id(id))?;
+                            let stack =
+                                stacks
+                                    .iter()
+                                    .enumerate()
+                                    .find_map(|(group, (windows, active))| {
                                         let index = windows.iter().position(|w| *w == id)?;
                                         Some(SavedStack {
                                             group,
                                             index,
                                             active: index == *active,
                                         })
-                                    },
-                                );
-                                Some(SavedWindow {
-                                    exe: tracked.exe.clone(),
-                                    class: tracked.class.clone(),
-                                    title: tracked.title.clone(),
-                                    zone,
-                                    stack,
-                                })
+                                    });
+                            Some(SavedWindow {
+                                exe: tracked.exe.clone(),
+                                class: tracked.class.clone(),
+                                title: tracked.title.clone(),
+                                zone,
+                                stack,
                             })
                         })
-                        .collect(),
-                })
-                .collect();
+                    })
+                    .collect(),
+            })
+            .collect();
         let untouched = self.saved.workspaces.iter().filter(|s| {
+            let written = |w: &SavedWorkspace| w.monitor == s.monitor && w.desktop == s.desktop;
             !self
                 .workspaces
                 .contains_key(&(s.monitor.clone(), s.desktop.clone()))
+                && !workspaces.iter().any(written)
         });
-        workspaces.extend(untouched.cloned());
+        let untouched: Vec<SavedWorkspace> = untouched.cloned().collect();
+        workspaces.extend(untouched);
         workspaces.sort_by(|a, b| (&a.monitor, &a.desktop).cmp(&(&b.monitor, &b.desktop)));
         SavedState { workspaces }
     }
@@ -684,11 +758,16 @@ impl Wm {
         };
         let tracked = self.windows.get_mut(&window).expect("managed");
         if window.rect() == target {
-            Drift::arrived(&mut tracked.drift, target);
-        } else if Drift::allows(tracked.drift, target) {
-            // Debounce: every further deviation restarts the timer.
-            self.drifting.insert(window);
-            self.timers.set(DRIFT_TIMER, DRIFT_DELAY_MS);
+            Drift::arrived(&mut tracked.drift, target, Instant::now());
+        } else if !self.settling {
+            // (While the monitor setup is changing, the tiles are about to
+            // change too; all windows are placed when the monitors are read.)
+            Drift::strayed(&mut tracked.drift, target, Instant::now());
+            if Drift::allows(tracked.drift, target) {
+                // Debounce: every further deviation restarts the timer.
+                self.drifting.insert(window);
+                self.timers.set(DRIFT_TIMER, DRIFT_DELAY_MS);
+            }
         }
     }
 
@@ -716,6 +795,11 @@ impl Wm {
     /// tile, as far as [`Drift::allows`] permits.
     fn correct_drift(&mut self) {
         self.timers.kill(DRIFT_TIMER);
+        if self.settling {
+            // Not onto tiles of a monitor setup that is changing.
+            self.drifting.clear();
+            return;
+        }
         for window in std::mem::take(&mut self.drifting) {
             let Some(target) = self.drift_target_of(window) else {
                 continue;
@@ -723,7 +807,7 @@ impl Wm {
             let tracked = self.windows.get_mut(&window).expect("managed");
             let rect = window.rect();
             if rect == target {
-                Drift::arrived(&mut tracked.drift, target);
+                Drift::arrived(&mut tracked.drift, target, Instant::now());
                 continue;
             }
             if !Drift::allows(tracked.drift, target) {
@@ -1373,20 +1457,22 @@ impl Wm {
     /// Re-read the monitors (connected, disconnected, taskbar moved, scaling
     /// changed) and rearrange everything. Returns whether a monitor was
     /// connected or disconnected (not at the first call).
-    pub fn refresh_monitors(&mut self) -> bool {
+    pub fn refresh_monitors(&mut self) -> MonitorsRefreshed {
+        self.settling = false;
         let (mut monitors, cast) = self.read_monitors();
         let ids = |list: &[Monitor]| {
             let mut ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
             ids.sort_unstable();
             ids
         };
-        let connections_changed =
-            !self.monitors.is_empty() && ids(&monitors) != ids(&self.monitors);
-        // Monitors that were just connected.
-        let fresh = if connections_changed {
+        let ids_changed = !self.monitors.is_empty() && ids(&monitors) != ids(&self.monitors);
+        // Monitors that were just connected, and whether one came or went
+        // at all: the same monitors under new identifiers (the laptop panel
+        // while the lid is closed) are no change of the setup.
+        let (fresh, connections_changed) = if ids_changed {
             self.follow_monitor_ids(&monitors)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
         self.dock_taskbars(&monitors);
         self.reserve_strips(&mut monitors);
@@ -1438,8 +1524,9 @@ impl Wm {
                 self.monitor_models.insert(m.id.clone(), model.clone());
             }
         }
+        let mut windows_returned = false;
         self.with_batched_apply(|wm| {
-            wm.unpark(&fresh);
+            windows_returned = wm.unpark(&fresh);
             wm.relayout_workspaces();
             // Back from a screen that is left alone (or that is gone).
             let back: Vec<Window> = wm
@@ -1463,7 +1550,17 @@ impl Wm {
             self.casting = casting;
             self.sharing_changed();
         }
-        connections_changed
+        MonitorsRefreshed {
+            connections_changed,
+            windows_returned,
+        }
+    }
+
+    /// The monitor setup is changing; [`Wm::refresh_monitors`] follows once
+    /// it has settled. Until then, windows that Windows moves around are
+    /// not put back on tiles that are about to change.
+    pub fn displays_settling(&mut self) {
+        self.settling = true;
     }
 
     /// The monitors Tessera arranges and the Miracast screens it leaves
@@ -1503,23 +1600,12 @@ impl Wm {
     /// port) keep their workspaces: they are renamed instead of being
     /// treated as removed, which would pile their windows onto the primary
     /// monitor. Returns the identifiers of the monitors that were not there
-    /// before.
-    fn follow_monitor_ids(&mut self, monitors: &[Monitor]) -> Vec<String> {
+    /// before, and whether a monitor was connected or disconnected at all.
+    fn follow_monitor_ids(&mut self, monitors: &[Monitor]) -> (Vec<String>, bool) {
         let old: Vec<MonitorKey<'_>> = self.monitors.iter().map(Monitor::key).collect();
         let new: Vec<MonitorKey<'_>> = monitors.iter().map(Monitor::key).collect();
-        let mut matched = match_monitors(&old, &new);
-        // Without a usable model (EDID not readable yet), a monitor whose
-        // device path appears or disappears is still recognized by its GDI
-        // name.
-        for (i, o) in self.monitors.iter().enumerate() {
-            if matched[i].is_some() {
-                continue;
-            }
-            let free = |j: usize| !matched.contains(&Some(j));
-            matched[i] = monitors.iter().enumerate().position(|(j, n)| {
-                free(j) && n.device == o.device && (!o.has_device_path() || !n.has_device_path())
-            });
-        }
+        let matched = pair_monitors(&self.monitors, monitors);
+        let connections_changed = came_or_went(&matched, monitors.len());
         let fresh: Vec<String> = monitors
             .iter()
             .enumerate()
@@ -1569,9 +1655,16 @@ impl Wm {
                     pending.monitor.clone_from(&to);
                 }
             }
+            for tracked in self.windows.values_mut() {
+                if let Some(slot) = &mut tracked.slot
+                    && slot.key.0 == from
+                {
+                    slot.key.0.clone_from(&to);
+                }
+            }
             self.parked.monitor_renamed(&from, &to);
         }
-        fresh
+        (fresh, connections_changed)
     }
 
     /// After reloading the configuration: apply rules, gaps and layouts.
@@ -1706,6 +1799,7 @@ impl Wm {
             maximized: window.is_maximized(),
             original: None,
             drift: None,
+            slot: None,
         };
         tracked.rule = self.config.rules.find(props(&tracked));
         if let Some(index) = self.config.scratchpads.find(props(&tracked))
@@ -1810,6 +1904,10 @@ impl Wm {
             return;
         };
         tracked.drift = None;
+        // The place it left when it was minimized; only on its own way
+        // back, not when it is sent somewhere.
+        let targeted = target.is_some();
+        let slot = tracked.slot.take().filter(|_| !targeted);
         let first_time = tracked.original.is_none();
         if first_time {
             // Rect in the restored state: on `MinimizeEnd` the window is still
@@ -1847,24 +1945,47 @@ impl Wm {
             Some(p) if self.area_for(&p.key.0).is_some() => (p.key.clone(), None),
             _ => (key, next_to),
         };
+        let maximized = window.is_maximized();
+        let id = window.id();
+        // Restored from being minimized, still on its monitor and desktop:
+        // back to its tile. If its zone was rearranged in the meantime, at
+        // least into that zone.
+        let slot_zone = slot
+            .filter(|slot| back.is_none() && slot.key == key)
+            .map(|slot| slot.zone);
+        if let Some(zone) = slot_zone {
+            self.workspace_mut(&key);
+            let ws = self.workspaces.get_mut(&key).expect("just created");
+            if ws.put_back(id, zone) {
+                self.apply(&key);
+                if maximized {
+                    self.unmaximize_inserted(window);
+                }
+                return;
+            }
+        }
         // Without a rule: the place from the last run, if the window was there.
         let saved_monitor = self.saved_monitor(&key.0, &key.1);
         let given = back
             .as_ref()
             .map(|p| p.zone)
+            .or(slot_zone)
             .or(rule_zone)
             .or(pending.map(|(_, zone)| zone));
         let saved = match given {
             Some(_) => None,
-            None => {
+            // Only for a window that is tiled for the first time, where it
+            // stands. One that returns (restored, moved by the user, from a
+            // monitor that is gone) would use up the place saved for
+            // another window of its program.
+            None if first_time && !targeted => {
                 let tracked = &self.windows[&window];
                 self.saved
                     .take_window(&saved_monitor, &key.1, props(tracked))
             }
+            None => None,
         };
         let zone = given.or(saved.as_ref().map(|s| s.zone));
-        let maximized = window.is_maximized();
-        let id = window.id();
         self.workspace_mut(&key);
         let ws = self.workspaces.get_mut(&key).expect("just created");
         // Back into the stack it was in, next to the members that returned
@@ -1903,17 +2024,21 @@ impl Wm {
             ws.insert(id, zone, next_to);
         }
         self.apply(&key);
-        // `apply` leaves maximized windows alone; on insertion, however, the
-        // maximization is lifted (in a batch phase only at its end).
         if maximized {
-            match &mut self.batch {
-                Some(batch) => {
-                    if !batch.unmaximize.contains(&window) {
-                        batch.unmaximize.push(window);
-                    }
+            self.unmaximize_inserted(window);
+        }
+    }
+
+    /// `apply` leaves maximized windows alone; on insertion, however, the
+    /// maximization is lifted (in a batch phase only at its end).
+    fn unmaximize_inserted(&mut self, window: Window) {
+        match &mut self.batch {
+            Some(batch) => {
+                if !batch.unmaximize.contains(&window) {
+                    batch.unmaximize.push(window);
                 }
-                None => self.unmaximize_into_tile(window),
             }
+            None => self.unmaximize_into_tile(window),
         }
     }
 
@@ -1965,7 +2090,16 @@ impl Wm {
             return;
         }
         if minimized {
-            self.untile(window);
+            // Out of the tree, but its zone remembers the place: the window
+            // returns to it when it is restored (see `tile`).
+            if let Some(key) = self.workspace_of(window) {
+                let ws = self.workspaces.get_mut(&key).expect("exists");
+                let zone = ws.take_out(window.id());
+                self.apply(&key);
+                if let Some(tracked) = self.windows.get_mut(&window) {
+                    tracked.slot = zone.map(|zone| Slot { key, zone });
+                }
+            }
         } else {
             self.tile(window, None);
         }
@@ -4178,10 +4312,11 @@ impl Wm {
     /// every desktop: the windows that are still tiled there return from
     /// wherever they went in the meantime, into their zones, splits and
     /// stacks. `fresh` are the monitors that were just connected. The
-    /// caller arranges the workspaces afterwards.
-    fn unpark(&mut self, fresh: &[String]) {
+    /// caller arranges the workspaces afterwards. `true` if windows of the
+    /// current desktop returned.
+    fn unpark(&mut self, fresh: &[String]) -> bool {
         if self.parked.is_empty() {
-            return;
+            return false;
         }
         let returning = {
             let live = self.monitor_keys();
@@ -4193,16 +4328,21 @@ impl Wm {
             self.parked.returning(&live, &fresh)
         };
         if returning.is_empty() {
-            return;
+            return false;
         }
+        let current = self.current_desktop();
+        let mut returned = false;
         let mut parked = std::mem::take(&mut self.parked);
         for (from, to) in returning {
             let workspaces = parked.take(&from, |desktop, id| self.returns_to(&to, desktop, id));
             for (desktop, workspace) in workspaces {
-                self.unpark_workspace((to.clone(), desktop), workspace);
+                let here = desktop == current;
+                let windows = self.unpark_workspace((to.clone(), desktop), workspace);
+                returned |= here && windows;
             }
         }
         self.parked = parked;
+        returned
     }
 
     /// Does a window of a parked workspace of `desktop` go back to
@@ -4219,9 +4359,10 @@ impl Wm {
     }
 
     /// Puts a parked workspace back as `key` and takes its windows out of
-    /// the workspaces they were moved to.
-    fn unpark_workspace(&mut self, key: WsKey, workspace: Workspace) {
+    /// the workspaces they were moved to. `false` if it had no windows.
+    fn unpark_workspace(&mut self, key: WsKey, workspace: Workspace) -> bool {
         let ids = workspace.windows();
+        let any = !ids.is_empty();
         if !ids.is_empty() {
             tracing::info!(
                 monitor = key.0,
@@ -4254,6 +4395,7 @@ impl Wm {
             }
         }
         self.apply(&key);
+        any
     }
 
     /// Zones of the layout `layout` (or of the default layout if it no
@@ -4602,6 +4744,36 @@ fn restore(window: Window, original: Original) {
     }
 }
 
+/// Which monitor of `new` is each one of `old`? By identifier, otherwise by
+/// an unambiguous model (see [`match_monitors`]). Without a usable model
+/// (EDID not readable yet), a monitor whose device path appears or
+/// disappears is still recognized by its GDI name - unless both models are
+/// known and differ: then another monitor has taken over the name.
+fn pair_monitors(old: &[Monitor], new: &[Monitor]) -> Vec<Option<usize>> {
+    let old_keys: Vec<MonitorKey<'_>> = old.iter().map(Monitor::key).collect();
+    let new_keys: Vec<MonitorKey<'_>> = new.iter().map(Monitor::key).collect();
+    let mut matched = match_monitors(&old_keys, &new_keys);
+    for (i, o) in old.iter().enumerate() {
+        if matched[i].is_some() {
+            continue;
+        }
+        let free = |j: usize| !matched.contains(&Some(j));
+        matched[i] = new.iter().enumerate().position(|(j, n)| {
+            free(j)
+                && n.device == o.device
+                && (!o.has_device_path() || !n.has_device_path())
+                && !matches!((&o.model, &n.model), (Some(a), Some(b)) if a != b)
+        });
+    }
+    matched
+}
+
+/// Was a monitor connected or disconnected? `matched` pairs the former
+/// monitors with the `new_count` current ones (see [`pair_monitors`]).
+fn came_or_went(matched: &[Option<usize>], new_count: usize) -> bool {
+    matched.iter().any(Option::is_none) || matched.iter().flatten().count() < new_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4613,28 +4785,139 @@ mod tests {
     /// correction: it used to be reset endlessly every 200 ms.
     #[test]
     fn drift_corrections_are_limited_per_target() {
+        let mut now = Instant::now();
         let mut drift = None;
         for _ in 0..MAX_DRIFT_CORRECTIONS {
+            Drift::strayed(&mut drift, TILE, now);
             assert!(Drift::allows(drift, TILE));
             drift = Some(Drift::corrected(drift, TILE));
-            Drift::arrived(&mut drift, TILE);
+            now += Duration::from_millis(50);
+            Drift::arrived(&mut drift, TILE, now);
+            now += Duration::from_millis(300);
         }
+        Drift::strayed(&mut drift, TILE, now);
         assert!(!Drift::allows(drift, TILE));
+        // It stays where it moved itself, then moves on: still no
+        // correction, however long that goes on.
+        now += DRIFT_CALM * 2;
+        Drift::strayed(&mut drift, TILE, now);
+        assert!(!Drift::allows(drift, TILE));
+        for _ in 0..100 {
+            now += Duration::from_secs(1);
+            Drift::strayed(&mut drift, TILE, now);
+            assert!(!Drift::allows(drift, TILE));
+        }
         // A new target (e.g. after a layout change) starts a new count.
         assert!(Drift::allows(drift, OTHER));
         assert_eq!(Drift::corrected(drift, OTHER).corrections, 1);
     }
 
+    /// Windows moves tiled windows around after standby, again and again
+    /// over a day: each time is something new.
+    #[test]
+    fn drift_corrections_are_forgotten_once_the_window_stayed_put() {
+        let mut now = Instant::now();
+        let mut drift = None;
+        for _ in 0..MAX_DRIFT_CORRECTIONS {
+            Drift::strayed(&mut drift, TILE, now);
+            drift = Some(Drift::corrected(drift, TILE));
+            Drift::arrived(&mut drift, TILE, now);
+        }
+        assert!(!Drift::allows(drift, TILE));
+        // Still on its tile a while later; later reports of that do not
+        // restart the calm.
+        Drift::arrived(&mut drift, TILE, now + DRIFT_CALM / 2);
+        now += DRIFT_CALM;
+        Drift::strayed(&mut drift, TILE, now);
+        assert!(Drift::allows(drift, TILE));
+        assert_eq!(Drift::corrected(drift, TILE).corrections, 1);
+        // Not if it never arrived: its tile is out of reach.
+        let mut drift = Some(Drift::corrected(None, TILE));
+        Drift::strayed(&mut drift, TILE, now + DRIFT_CALM * 10);
+        assert!(!Drift::allows(drift, TILE));
+    }
+
     #[test]
     fn drift_not_repeated_when_target_unreachable() {
+        let now = Instant::now();
         // Minimum size or similar: the window does not arrive after the correction.
         let drift = Some(Drift::corrected(None, TILE));
         assert!(!Drift::allows(drift, TILE));
         // Arrival at a different target does not count.
         let mut drift = drift;
-        Drift::arrived(&mut drift, OTHER);
+        Drift::arrived(&mut drift, OTHER, now);
         assert!(!Drift::allows(drift, TILE));
-        Drift::arrived(&mut drift, TILE);
+        Drift::arrived(&mut drift, TILE, now);
         assert!(Drift::allows(drift, TILE));
+    }
+
+    const PANEL_PATH: &str =
+        r"\\?\DISPLAY#BOE0B44#4&3157e5c&2&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    const WIDE_PATH: &str =
+        r"\\?\DISPLAY#DELD12C#4&3157e5c&2&UID8263#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+
+    fn monitor(id: &str, device: &str, model: Option<&str>) -> Monitor {
+        Monitor {
+            handle: Default::default(),
+            id: id.into(),
+            name: id.into(),
+            model: model.map(Into::into),
+            device: device.into(),
+            rect: TILE,
+            work_area: TILE,
+            dpi: 96,
+            primary: false,
+            cast: false,
+            cast_only: false,
+        }
+    }
+
+    /// What the log shows on closing the lid of the laptop: the panel loses
+    /// its device path for a while and gets it back. Both are no change of
+    /// the monitor setup.
+    #[test]
+    fn a_new_identifier_is_no_new_monitor() {
+        let path = monitor(PANEL_PATH, r"\\.\DISPLAY1", Some("BOE0B44"));
+        let stand_in = monitor(r"\\.\DISPLAY1", r"\\.\DISPLAY1", Some("BOE0B44"));
+        // The EDID could not be read either.
+        let unknown = monitor(r"\\.\DISPLAY1", r"\\.\DISPLAY1", None);
+        for (old, new) in [
+            (&path, &stand_in),
+            (&stand_in, &path),
+            (&path, &unknown),
+            (&unknown, &path),
+        ] {
+            let old = std::slice::from_ref(old);
+            let new = std::slice::from_ref(new);
+            let matched = pair_monitors(old, new);
+            assert_eq!(matched, vec![Some(0)]);
+            assert!(!came_or_went(&matched, new.len()));
+        }
+    }
+
+    #[test]
+    fn docking_and_undocking_change_the_setup() {
+        let panel = monitor(PANEL_PATH, r"\\.\DISPLAY1", Some("BOE0B44"));
+        let wide = monitor(r"\\.\DISPLAY2", r"\\.\DISPLAY2", Some("DELD12C"));
+        let docked = [panel.clone(), wide];
+        let undocked = [panel];
+        let matched = pair_monitors(&undocked, &docked);
+        assert!(came_or_went(&matched, docked.len()));
+        let matched = pair_monitors(&docked, &undocked);
+        assert!(came_or_went(&matched, undocked.len()));
+    }
+
+    /// Another monitor took over the GDI name of one that is gone.
+    #[test]
+    fn a_gdi_name_does_not_pair_monitors_of_different_models() {
+        let narrow = monitor(r"\\.\DISPLAY2", r"\\.\DISPLAY2", Some("DELA07B"));
+        let wide = monitor(WIDE_PATH, r"\\.\DISPLAY2", Some("DELD12C"));
+        let matched = pair_monitors(std::slice::from_ref(&narrow), std::slice::from_ref(&wide));
+        assert_eq!(matched, vec![None]);
+        assert!(came_or_went(&matched, 1));
+        // The same model under its device path is the same monitor.
+        let same = monitor(r"\\.\DISPLAY2", r"\\.\DISPLAY2", Some("DELD12C"));
+        let matched = pair_monitors(std::slice::from_ref(&same), std::slice::from_ref(&wide));
+        assert_eq!(matched, vec![Some(0)]);
     }
 }

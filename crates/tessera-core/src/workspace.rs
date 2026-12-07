@@ -13,6 +13,21 @@ pub struct Zone {
     pub tree: Tree,
     /// How new windows are arranged in this zone.
     pub mode: ZoneMode,
+    /// The tree as it was before windows were taken out for a while (see
+    /// [`Workspace::take_out`]).
+    remembered: Option<Tree>,
+}
+
+impl Zone {
+    /// Is the tree what is left of the remembered one, i.e. only windows
+    /// were taken out since?
+    fn remains_of_remembered(&self) -> bool {
+        self.remembered.as_ref().is_some_and(|memory| {
+            memory
+                .pruned(|w| self.tree.contains(w))
+                .same_arrangement(&self.tree)
+        })
+    }
 }
 
 /// Where a dragged window lands.
@@ -58,6 +73,7 @@ impl Workspace {
                     rect: *rect,
                     tree: Tree::default(),
                     mode: ZoneMode::Auto,
+                    remembered: None,
                 })
                 .collect(),
             gap,
@@ -96,6 +112,7 @@ impl Workspace {
                 rect: *rect,
                 tree: Tree::default(),
                 mode: ZoneMode::Auto,
+                remembered: None,
             })
             .collect();
         let (m, n) = (windows.len(), self.zones.len());
@@ -115,17 +132,22 @@ impl Workspace {
         if let Some(zone) = self.zones.get_mut(zone) {
             zone.mode = mode;
             zone.tree.rebuild(mode, focus, zone.rect, gap);
+            zone.remembered = None;
         }
     }
 
     /// Applies saved zone modes if the zone count matches (the
-    /// layout may have changed since).
+    /// layout may have changed since). A zone that has its mode already
+    /// is left as it is: rearranging it would reset its splits and the
+    /// front window of its stack.
     pub fn restore_modes(&mut self, modes: &[ZoneMode]) {
         if modes.len() != self.zones.len() {
             return;
         }
         for (index, mode) in modes.iter().enumerate() {
-            self.set_zone_mode(index, *mode, None);
+            if self.zones[index].mode != *mode {
+                self.set_zone_mode(index, *mode, None);
+            }
         }
     }
 
@@ -237,6 +259,55 @@ impl Workspace {
             self.last_focus = None;
         }
         self.zones.iter_mut().any(|z| z.tree.remove(id))
+    }
+
+    /// Takes a window out for a while (it was minimized) and returns its
+    /// zone. The zone remembers its arrangement, so that
+    /// [`put_back`](Self::put_back) finds the window's place again - also
+    /// when several windows leave and return in any order (Win+D).
+    pub fn take_out(&mut self, id: WindowId) -> Option<usize> {
+        let index = self.zone_of(id)?;
+        let zone = &mut self.zones[index];
+        // An older memory stays as long as the zone still is what is left
+        // of it; otherwise the zone was rearranged and is remembered anew.
+        if !zone.remains_of_remembered() {
+            zone.remembered = Some(zone.tree.clone());
+        }
+        self.remove(id);
+        Some(index)
+    }
+
+    /// Puts a window back where [`take_out`](Self::take_out) took it from
+    /// in `zone`: same splits, shares and stack, and visible. `false`
+    /// (nothing is inserted) if the zone was rearranged in the meantime;
+    /// the caller then inserts the window like a new one.
+    pub fn put_back(&mut self, id: WindowId, zone: usize) -> bool {
+        if self.contains(id) {
+            return false;
+        }
+        let Some(zone) = self.zones.get_mut(zone) else {
+            return false;
+        };
+        if !zone.remains_of_remembered() {
+            zone.remembered = None;
+            return false;
+        }
+        if !zone.remembered.as_ref().is_some_and(|m| m.contains(id)) {
+            return false;
+        }
+        let memory = zone.remembered.take().expect("checked above");
+        let mut tree = memory.pruned(|w| w == id || zone.tree.contains(w));
+        // What is in front of the stacks now stays there.
+        for (windows, active) in zone.tree.stacks() {
+            tree.activate(windows[active]);
+        }
+        tree.reveal(id);
+        // Others are still out: keep the memory for them.
+        if tree.windows().len() < memory.windows().len() {
+            zone.remembered = Some(memory);
+        }
+        zone.tree = tree;
+        true
     }
 
     /// Moves a (contained or new) window into zone `zone`.
@@ -576,6 +647,125 @@ mod tests {
         assert_eq!(fresh.zones()[1].mode, ZoneMode::Auto);
         fresh.restore_modes(&[ZoneMode::Columns, ZoneMode::Stack]);
         assert_eq!(fresh.zones()[1].mode, ZoneMode::Stack);
+    }
+
+    /// An automatic scene applies the modes its zones have anyway.
+    #[test]
+    fn restore_modes_leaves_zones_with_that_mode_alone() {
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(0), Some(1));
+        ws.with_tree(1, |t, _, _| {
+            t.resize(1, 0.2);
+        });
+        ws.set_zone_mode(1, ZoneMode::Stack, None);
+        for id in [3, 4, 5] {
+            ws.insert(id, Some(1), None);
+        }
+        ws.with_tree(3, |t, _, _| {
+            t.activate(3);
+        });
+        let before = ws.clone();
+        ws.restore_modes(&[ZoneMode::Auto, ZoneMode::Stack]);
+        assert_eq!(ws, before);
+        // Another mode still rearranges the zone.
+        ws.restore_modes(&[ZoneMode::Auto, ZoneMode::Rows]);
+        assert_eq!(ws.zones()[1].mode, ZoneMode::Rows);
+        assert!(ws.zones()[1].tree.stacks().is_empty());
+        assert_eq!(ws.zones()[0], before.zones()[0]);
+    }
+
+    /// Win+D minimizes all windows of a zone and restores them in an order
+    /// of its own.
+    #[test]
+    fn windows_taken_out_return_to_their_places_in_any_order() {
+        let mut ws = Workspace::single(AREA, 10);
+        ws.insert(1, None, None);
+        ws.insert(2, None, Some(1));
+        ws.insert(3, None, Some(2));
+        ws.with_tree(1, |t, _, _| {
+            t.resize(1, 0.2);
+        });
+        ws.with_tree(3, |t, _, _| {
+            t.resize(3, 0.1);
+        });
+        let before = ws.clone();
+        for id in [1, 2, 3] {
+            assert_eq!(ws.take_out(id), Some(0));
+        }
+        assert!(ws.is_empty());
+        for id in [2, 3, 1] {
+            assert!(ws.put_back(id, 0), "window {id}");
+        }
+        assert_eq!(ws, before);
+        // A single one as well, and a second time.
+        for _ in 0..2 {
+            assert_eq!(ws.take_out(2), Some(0));
+            assert_ne!(ws, before);
+            assert!(ws.put_back(2, 0));
+            assert_eq!(ws, before);
+        }
+    }
+
+    #[test]
+    fn a_window_put_back_is_in_front_of_its_stack() {
+        let mut ws = Workspace::single(AREA, 10);
+        ws.set_zone_mode(0, ZoneMode::Stack, None);
+        for id in [1, 2, 3] {
+            ws.insert(id, None, None);
+        }
+        // 3 is in front. 1 leaves and returns: to its old position, and it
+        // is the one that was asked for.
+        assert_eq!(ws.take_out(1), Some(0));
+        assert!(ws.put_back(1, 0));
+        let stacks = ws.zones()[0].tree.stacks();
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].0, [1, 2, 3]);
+        assert_eq!(stacks[0].1, 0);
+        // The front window of the stack as it is now stays in front when
+        // another window returns beside it.
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.insert_at(
+            2,
+            DropTarget {
+                zone: 0,
+                beside: Some((1, DropSide::Stack)),
+            },
+        );
+        ws.insert_at(
+            3,
+            DropTarget {
+                zone: 0,
+                beside: Some((1, DropSide::Edge(Direction::Down))),
+            },
+        );
+        assert_eq!(ws.take_out(3), Some(0));
+        ws.with_tree(1, |t, _, _| {
+            t.activate(1);
+        });
+        assert!(ws.put_back(3, 0));
+        let stacks = ws.zones()[0].tree.stacks();
+        assert_eq!(stacks[0].0[stacks[0].1], 1);
+        assert!(ws.contains(3));
+    }
+
+    #[test]
+    fn put_back_gives_up_when_the_zone_was_rearranged() {
+        let mut ws = Workspace::single(AREA, 10);
+        ws.insert(1, None, None);
+        ws.insert(2, None, Some(1));
+        assert_eq!(ws.take_out(2), Some(0));
+        // Another window took its room in the meantime.
+        ws.insert(3, None, Some(1));
+        let rearranged = ws.clone();
+        assert!(!ws.put_back(2, 0));
+        assert!(!ws.contains(2));
+        assert_eq!(ws.zones()[0].tree, rearranged.zones()[0].tree);
+        // Never taken out, or a zone that does not exist.
+        assert!(!ws.put_back(9, 0));
+        assert!(!ws.put_back(2, 5));
+        assert_eq!(ws.take_out(9), None);
     }
 
     #[test]

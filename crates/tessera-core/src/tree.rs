@@ -623,18 +623,29 @@ impl Tree {
         self.monocle = None;
         match self.root.take() {
             None => self.root = Some(Node::Window(id)),
-            // Flat split in the desired direction: append, equal size.
+            // Flat split in the desired direction: append. The new window
+            // gets an equal share; the others keep their proportions, so
+            // that widths set by hand survive (and come back exactly when
+            // the window leaves again).
             Some(Node::Split {
                 orientation: o,
                 mut children,
-                ..
+                mut ratios,
             }) if o == orientation => {
                 children.push(Node::Window(id));
                 let n = children.len();
+                let share = 1.0 / n as f32;
+                if ratios.iter().all(|r| (r - ratios[0]).abs() < 1e-6) {
+                    ratios = vec![share; n];
+                } else {
+                    ratios.iter_mut().for_each(|r| *r *= 1.0 - share);
+                    ratios.push(share);
+                    keep_min(&mut ratios);
+                }
                 self.root = Some(Node::Split {
                     orientation,
                     children,
-                    ratios: vec![1.0 / n as f32; n],
+                    ratios,
                 });
             }
             Some(other) => {
@@ -687,6 +698,61 @@ impl Tree {
                 });
             }
         }
+    }
+
+    /// The tree without the windows `keep` rejects.
+    pub fn pruned(&self, keep: impl Fn(WindowId) -> bool) -> Tree {
+        let mut tree = self.clone();
+        for id in self.windows() {
+            if !keep(id) {
+                tree.remove(id);
+            }
+        }
+        tree
+    }
+
+    /// Are the same windows arranged in the same way? Shares may differ by
+    /// rounding (the order in which windows were removed); which window of
+    /// a stack is in front and monocle do not count.
+    pub fn same_arrangement(&self, other: &Tree) -> bool {
+        fn alike(a: &Node, b: &Node) -> bool {
+            match (a, b) {
+                (Node::Window(a), Node::Window(b)) => a == b,
+                (Node::Stack { windows: a, .. }, Node::Stack { windows: b, .. }) => a == b,
+                (
+                    Node::Split {
+                        orientation: oa,
+                        children: ca,
+                        ratios: ra,
+                    },
+                    Node::Split {
+                        orientation: ob,
+                        children: cb,
+                        ratios: rb,
+                    },
+                ) => {
+                    oa == ob
+                        && ca.len() == cb.len()
+                        && ra.iter().zip(rb).all(|(a, b)| (a - b).abs() < 1e-3)
+                        && ca.iter().zip(cb).all(|(a, b)| alike(a, b))
+                }
+                _ => false,
+            }
+        }
+        match (&self.root, &other.root) {
+            (None, None) => true,
+            (Some(a), Some(b)) => alike(a, b),
+            _ => false,
+        }
+    }
+
+    /// Makes `id` visible: in front of its stack, and no other window in
+    /// monocle.
+    pub fn reveal(&mut self, id: WindowId) {
+        if self.monocle.is_some_and(|m| m != id) {
+            self.monocle = None;
+        }
+        self.activate(id);
     }
 
     pub fn toggle_monocle(&mut self, id: WindowId) -> bool {
@@ -811,6 +877,30 @@ fn normalize(ratios: &mut [f32]) {
     let sum: f32 = ratios.iter().sum();
     if sum > 0.0 {
         ratios.iter_mut().for_each(|r| *r /= sum);
+    }
+}
+
+/// Raises shares below the minimum of their split (see [`min_ratio`]) at
+/// the expense of the larger ones; the sum stays the same.
+fn keep_min(ratios: &mut [f32]) {
+    let n = ratios.len();
+    let min = min_ratio(n);
+    let missing: f32 = ratios.iter().map(|r| (min - r).max(0.0)).sum();
+    if missing <= 0.0 {
+        return;
+    }
+    let spare: f32 = ratios.iter().map(|r| (r - min).max(0.0)).sum();
+    if spare < missing {
+        // Not possible with shares that sum up to 1.
+        ratios.fill(1.0 / n as f32);
+        return;
+    }
+    for r in ratios.iter_mut() {
+        if *r < min {
+            *r = min;
+        } else {
+            *r -= (*r - min) * missing / spare;
+        }
     }
 }
 
@@ -1312,6 +1402,72 @@ mod tests {
                 (2, Rect::new(0, 305, 1000, 295))
             ]
         );
+    }
+
+    /// A window that only passes through (e.g. from a monitor that was
+    /// disconnected for a while) leaves the columns as they were.
+    #[test]
+    fn columns_keep_their_shares_when_a_window_joins_and_leaves() {
+        let mut t = Tree::default();
+        for id in 1..=3 {
+            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP);
+        }
+        assert!(t.resize(1, 0.2));
+        let before = ratios(&t);
+        t.insert_in_mode(4, ZoneMode::Columns, None, AREA, GAP);
+        let joined = ratios(&t);
+        assert!((joined[3] - 0.25).abs() < 1e-6, "{joined:?}");
+        assert!((joined[0] / joined[1] - before[0] / before[1]).abs() < 1e-4);
+        assert!((joined.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        t.remove(4);
+        for (after, before) in ratios(&t).iter().zip(&before) {
+            assert!((after - before).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_joining_column_leaves_no_share_below_the_minimum() {
+        let mut t = Tree {
+            root: Some(Node::Split {
+                orientation: Orientation::Horizontal,
+                children: vec![Node::Window(1), Node::Window(2)],
+                ratios: vec![0.1, 0.9],
+            }),
+            monocle: None,
+        };
+        t.insert_in_mode(3, ZoneMode::Columns, None, AREA, GAP);
+        let r = ratios(&t);
+        assert!(r.iter().all(|r| *r >= MIN_RATIO - 1e-6), "{r:?}");
+        assert!((r.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(r[1] > r[2] && r[2] > r[0], "{r:?}");
+    }
+
+    #[test]
+    fn pruned_trees_compare_by_arrangement() {
+        let mut t = Tree::default();
+        for id in 1..=4 {
+            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP);
+        }
+        t.resize(1, 0.15);
+        t.resize(3, 0.05);
+        // Removing in another order rounds differently at most.
+        let (mut a, mut b) = (t.clone(), t.clone());
+        a.remove(1);
+        a.remove(4);
+        b.remove(4);
+        b.remove(1);
+        assert!(a.same_arrangement(&b));
+        assert!(a.same_arrangement(&t.pruned(|id| id == 2 || id == 3)));
+        // Other windows, another order or other shares: not the same.
+        assert!(!a.same_arrangement(&t));
+        let mut swapped = a.clone();
+        swapped.swap(2, 3);
+        assert!(!a.same_arrangement(&swapped));
+        let mut resized = a.clone();
+        resized.resize(2, 0.1);
+        assert!(!a.same_arrangement(&resized));
+        assert!(Tree::default().same_arrangement(&Tree::default()));
+        assert!(!Tree::default().same_arrangement(&a));
     }
 
     #[test]

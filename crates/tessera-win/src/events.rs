@@ -38,6 +38,19 @@ pub enum WindowEvent {
     Uncloaked,
 }
 
+/// What tells that the computer is awake again (see
+/// [`MessageWindow::watch_power`](crate::msgloop::MessageWindow::watch_power)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    /// Resumed from sleep or hibernation.
+    Resumed,
+    /// The display was switched on again; with Modern Standby the only
+    /// sign of waking up.
+    DisplayOn,
+    /// The lid was opened.
+    LidOpened,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Window(WindowEvent, Window),
@@ -47,8 +60,8 @@ pub enum Event {
     WorkAreaChanged,
     /// A timer set via [`Timers`](crate::msgloop::Timers) has elapsed.
     Timer(usize),
-    /// The computer has resumed from sleep/hibernation.
-    Resumed,
+    /// The computer is awake again; the displays may still be changing.
+    Awake(Wake),
     /// Click on a [`TabBar`](crate::tabbar::TabBar); `x` relative to the bar,
     /// `middle` for the middle mouse button (closes the tab).
     TabClicked {

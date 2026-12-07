@@ -99,7 +99,11 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   editor; rules and scratchpads stay in the file.
 - When a monitor is disconnected (undocking, standby), its windows move to the primary
   monitor. When it is connected again, they return to it, into their zones and stacks, on
-  every virtual desktop. This memory lasts as long as Tessera runs.
+  every virtual desktop; an automatic scene (see below) is then not applied over them. This
+  memory lasts as long as Tessera runs. A monitor that only shows up under another name for a
+  while, like the laptop panel while the lid is closed, counts as connected all along.
+- A tiled window that you minimize returns to its place when you restore it: same zone, same
+  split and size, same position in its stack, unless that zone was rearranged in the meantime.
 - `state.json` remembers the layout and pause state per monitor and desktop, the mode of each
   zone, and each window's zone and stack. After a restart, windows land back in their zones,
   and stacks form again with their windows in the same order and the same one in front.
@@ -215,8 +219,9 @@ layout and zone modes of each monitor and which program sits in which zone. Appl
 restores the layouts and moves the tiled windows of those programs back into their zones.
 
 - **Tray menu → Scenes → Save for this monitor setup** saves a scene named after the connected
-  monitors that is applied **automatically** whenever exactly these monitors are connected
-  again, e.g. when you dock or undock a laptop.
+  monitors that is applied **automatically** when exactly these monitors get connected
+  again, e.g. when you dock or undock a laptop. Not when the windows of a monitor that comes
+  back return to their places on it: that arrangement is the more recent one.
 - **Tray menu → Scenes → *name*** applies a scene.
 - From the command line:
 
