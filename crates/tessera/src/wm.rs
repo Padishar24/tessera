@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tessera_core::action::{Action, Cycle, Direction, Resize};
-use tessera_core::config::{LoadedConfig, Memory, MonitorConfig};
+use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
@@ -29,16 +29,19 @@ use tessera_core::workspace::Zone;
 use tessera_core::workspace::{DropSide, DropTarget, Workspace};
 use tessera_win::clock;
 use tessera_win::events::{MouseButton, WindowEvent};
+use tessera_win::health;
 use tessera_win::hints::{Hint, HintOverlay, HintStyle};
 use tessera_win::menu::Item as MenuItem;
 use tessera_win::monitor::{self, Monitor};
 use tessera_win::msgloop::Timers;
 use tessera_win::overlay::{Scene, Style, ZoneOverlay};
 use tessera_win::position;
+use tessera_win::power::{self, PowerAction};
 use tessera_win::preview::Preview;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
 use tessera_win::taskbar::{
-    self, Bar, BarHit, DragMark, DropMark, Segment, Spot, Task, TaskBar, TaskState,
+    self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, Spot, Task, TaskBar,
+    TaskState,
 };
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{self, Cloak, Window};
@@ -90,6 +93,10 @@ const INDICATOR_CHECK_MS: u32 = 5000;
 /// read (see [`Wm::on_minimize`]), but no longer than this.
 const RESTORE_TIMER: usize = 10;
 const RESTORE_FALLBACK_MS: u32 = 3000;
+/// Timer: the indicators of the task bars (battery, processor, memory) are
+/// read again.
+const STATUS_TIMER: usize = 11;
+const STATUS_MS: u32 = 2000;
 /// A monitor setup is remembered once it has lasted this long: when the
 /// monitors of a dock come or go one after the other, the setups in between
 /// last only a moment.
@@ -101,6 +108,9 @@ const MENU_CLOSE: u32 = 1;
 const MENU_FLOAT: u32 = 2;
 const MENU_DESKTOP: u32 = 100;
 const MENU_MONITOR: u32 = 200;
+/// Entries of the power menu: the index of the action in
+/// [`PowerAction::ALL`] from this base.
+const MENU_POWER: u32 = 300;
 /// A window that appears this long after its scratchpad's program was
 /// started is shown right away.
 const SCRATCHPAD_LAUNCH_WAIT: Duration = Duration::from_secs(30);
@@ -436,6 +446,9 @@ pub struct Wm {
     /// Something the task bars show may have changed; they are redrawn by
     /// [`Wm::flush_taskbars`].
     taskbars_dirty: bool,
+    /// The indicators the task bars show, read by [`Wm::read_status`].
+    status: Vec<(Indicator, BarPosition)>,
+    cpu_meter: health::CpuMeter,
     /// GUIDs of the virtual desktops in order, for the desktop selector;
     /// kept up to date like `desktop_cache`.
     desktop_ids: Vec<String>,
@@ -508,6 +521,8 @@ impl Wm {
             taskbars: Vec::new(),
             next_taskbar: 0,
             taskbars_dirty: false,
+            status: Vec::new(),
+            cpu_meter: health::CpuMeter::default(),
             desktop_ids: Vec::new(),
             attention: HashSet::new(),
             desktop_focus: HashMap::new(),
@@ -1253,6 +1268,16 @@ impl Wm {
                     tracing::warn!("taskbar.clock_command {command}: {e:#}");
                 }
             }
+            (Some(BarHit::Power), MouseButton::Left) => self.power_menu(bar),
+            (Some(BarHit::Indicator(kind)), MouseButton::Left) => {
+                let target = match kind {
+                    IndicatorKind::Battery => "ms-settings:powersleep",
+                    IndicatorKind::Cpu | IndicatorKind::Memory => "taskmgr.exe",
+                };
+                if let Err(e) = tessera_win::shell::open(target) {
+                    tracing::warn!("{target}: {e:#}");
+                }
+            }
             (Some(BarHit::Desktop(index)), MouseButton::Left) => {
                 // `switch_to` creates missing desktops. The button after
                 // the last desktop is there for that; a button that is out
@@ -1762,6 +1787,7 @@ impl Wm {
                 self.arm_clock();
                 self.taskbars_dirty = true;
             }
+            STATUS_TIMER => self.read_status(),
             HOVER_TIMER => self.show_preview(),
             INDICATOR_TIMER => {
                 let gone: Vec<Window> = self
@@ -2160,6 +2186,7 @@ impl Wm {
         // Gives their strips back to Windows.
         self.taskbars.clear();
         self.timers.kill(CLOCK_TIMER);
+        self.timers.kill(STATUS_TIMER);
         if let Some(old) = self.border.take() {
             position::set_border_color(old, None);
         }
@@ -4074,6 +4101,7 @@ impl Wm {
             // Dropping a bar gives its strip back to Windows.
             self.taskbars.clear();
             self.timers.kill(CLOCK_TIMER);
+            self.arm_status();
             return;
         }
         self.taskbars
@@ -4105,6 +4133,7 @@ impl Wm {
             }
         }
         self.arm_clock();
+        self.arm_status();
         self.taskbars_dirty = true;
     }
 
@@ -4160,6 +4189,104 @@ impl Wm {
             let seconds = config.time_format.contains('s');
             self.timers
                 .set(CLOCK_TIMER, clock::ms_until_change(seconds));
+        }
+    }
+
+    /// Reads the indicators right away and then every [`STATUS_MS`] while
+    /// a task bar shows any; otherwise stops.
+    fn arm_status(&mut self) {
+        let config = &self.config.config.taskbar;
+        let shown = [config.battery, config.cpu, config.memory]
+            .iter()
+            .any(|at| *at != BarPosition::Off);
+        if self.taskbars.is_empty() || !shown {
+            self.timers.kill(STATUS_TIMER);
+            self.status.clear();
+            self.cpu_meter.reset();
+            return;
+        }
+        self.read_status();
+        self.timers.set(STATUS_TIMER, STATUS_MS);
+    }
+
+    /// Reads battery, processor load and memory, as far as they are shown,
+    /// each with its place. The processor load is known from the second
+    /// reading on.
+    fn read_status(&mut self) {
+        let config = &self.config.config.taskbar;
+        let off = BarPosition::Off;
+        let mut status = Vec::new();
+        if config.battery != off
+            && let Some(battery) = health::battery()
+        {
+            status.push((Indicator::Battery(battery), config.battery));
+        }
+        if config.cpu != off {
+            if let Some(load) = self.cpu_meter.sample() {
+                status.push((Indicator::Cpu(load), config.cpu));
+            }
+        } else {
+            self.cpu_meter.reset();
+        }
+        if config.memory != off
+            && let Some(used) = health::memory()
+        {
+            status.push((Indicator::Memory(used), config.memory));
+        }
+        if status != self.status {
+            self.status = status;
+            self.taskbars_dirty = true;
+        }
+    }
+
+    /// The power menu of the power button of a task bar: lock, sign out,
+    /// sleep, hibernate, restart, shut down. Only carried out once chosen
+    /// from the menu.
+    fn power_menu(&mut self, bar: usize) {
+        let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
+            return;
+        };
+        let mut items = Vec::new();
+        for action in PowerAction::ALL
+            .into_iter()
+            .filter(|a| power::available(*a))
+        {
+            if action.starts_group() && !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
+            items.push(MenuItem::entry(
+                MENU_POWER + action.index() as u32,
+                action.label(),
+            ));
+        }
+        let previous = position::foreground();
+        // Below the button, else at the pointer.
+        let (x, y) = match (slot.bar.power_rect(), slot.bar.strip()) {
+            (Some(button), Some(strip)) => (button.x, strip.bottom()),
+            _ => position::cursor_pos(),
+        };
+        let chosen = slot.bar.menu(x, y, &items);
+        let hwnd = slot.bar.hwnd();
+        let action = chosen
+            .and_then(|id| id.checked_sub(MENU_POWER))
+            .and_then(|i| PowerAction::at(i as usize));
+        // The task bar took the focus for its menu.
+        let previous = previous.filter(|w| {
+            w.exists() && !w.is_minimized() && w.cloak() == Cloak::None && !self.is_off_desktop(*w)
+        });
+        match previous {
+            Some(window) => {
+                position::focus(window);
+            }
+            None if position::foreground().is_some_and(is_own_window) => {
+                position::focus_shell();
+            }
+            None => {}
+        }
+        if let Some(action) = action
+            && let Err(e) = power::perform(action, hwnd)
+        {
+            tracing::warn!("{e:#}");
         }
     }
 
@@ -4258,6 +4385,9 @@ impl Wm {
                     spare_desktop,
                     segments,
                     clock: clock.clone(),
+                    status: self.status.clone(),
+                    power_button: config.taskbar.power_button,
+                    percentages: config.taskbar.percentages,
                     background: config.appearance.zone_color,
                     highlight: config.appearance.zone_highlight_color,
                     attention: config.taskbar.attention_color,

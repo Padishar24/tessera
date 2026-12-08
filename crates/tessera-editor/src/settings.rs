@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use eframe::egui::{self, Color32};
 use tessera_core::config::{
-    AutoApply, Color, Config, Displays, DragModifier, Memory, MonitorConfig, TaskBar,
+    AutoApply, BarPosition, Color, Config, Displays, DragModifier, Memory, MonitorConfig, TaskBar,
 };
 use tessera_core::geometry::Rect;
 use tessera_core::ipc::{Request, Response};
@@ -432,6 +432,54 @@ impl SettingsApp {
                     if format_field(ui, &mut self.clock_command) {
                         c.taskbar.clock_command = self.clock_command.trim().to_owned();
                     }
+                },
+            );
+            let placed = " Right: next to the clock. Left: at the left edge, before the \
+                          desktop buttons.";
+            row_if(
+                ui,
+                on,
+                "Battery",
+                &format!(
+                    "The charge of the battery, only if the computer has one. A click \
+                     opens the power settings.{placed}"
+                ),
+                |ui| position(ui, "taskbar_battery", &mut c.taskbar.battery),
+            );
+            row_if(
+                ui,
+                on,
+                "CPU",
+                &format!("The processor load. A click opens the Task Manager.{placed}"),
+                |ui| position(ui, "taskbar_cpu", &mut c.taskbar.cpu),
+            );
+            row_if(
+                ui,
+                on,
+                "Memory",
+                &format!("The memory in use. A click opens the Task Manager.{placed}"),
+                |ui| position(ui, "taskbar_memory", &mut c.taskbar.memory),
+            );
+            row_if(
+                ui,
+                on,
+                "Power button",
+                "A button that opens a menu to lock, sign out, sleep, restart or shut \
+                 down the computer. Right: in the corner after the clock. Left: at the \
+                 left edge.",
+                |ui| position(ui, "taskbar_power", &mut c.taskbar.power_button),
+            );
+            let readings = [c.taskbar.battery, c.taskbar.cpu, c.taskbar.memory]
+                .iter()
+                .any(|at| *at != BarPosition::Off);
+            row_if(
+                ui,
+                on && readings,
+                "Percentages",
+                "The readings as numbers. Off: as a picture only, the battery's fill \
+                 and a gauge for processor and memory.",
+                |ui| {
+                    ui.checkbox(&mut c.taskbar.percentages, "");
                 },
             );
         });
@@ -930,6 +978,23 @@ fn auto_apply_label(when: AutoApply) -> &'static str {
         AutoApply::NewSetup => "only for new combinations",
         AutoApply::Never => "never",
     }
+}
+
+/// Choice of where an item of the task bar sits: right, left or nowhere.
+fn position(ui: &mut egui::Ui, id: &str, value: &mut BarPosition) {
+    let label = |at: BarPosition| match at {
+        BarPosition::Right => "Right",
+        BarPosition::Left => "Left",
+        BarPosition::Off => "Off",
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label(*value))
+        .width(120.0)
+        .show_ui(ui, |ui| {
+            for at in [BarPosition::Right, BarPosition::Left, BarPosition::Off] {
+                ui.selectable_value(value, at, label(at));
+            }
+        });
 }
 
 fn modifier_label(modifier: DragModifier) -> &'static str {

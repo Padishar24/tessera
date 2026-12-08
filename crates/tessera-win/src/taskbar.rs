@@ -14,7 +14,7 @@ use std::mem::size_of;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use tessera_core::config::Color;
+use tessera_core::config::{BarPosition, Color};
 use tessera_core::geometry::{Rect, scale_px};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::events::{self, Event, MouseButton};
+use crate::health::Battery;
 use crate::icon;
 use crate::layered::{LayeredWindow, Options};
 use crate::menu;
@@ -114,6 +115,13 @@ pub struct Bar {
     pub segments: Vec<Segment>,
     /// Date and time as shown; empty for none.
     pub clock: String,
+    /// The indicators in order, each with the end of the bar it sits at
+    /// (`Off`: left out).
+    pub status: Vec<(Indicator, BarPosition)>,
+    /// Where the button that opens the power menu sits.
+    pub power_button: BarPosition,
+    /// Readings in percent; otherwise as a picture only.
+    pub percentages: bool,
     pub background: Color,
     pub highlight: Color,
     /// Marks what asks for attention.
@@ -123,6 +131,81 @@ pub struct Bar {
     /// A window is being dragged by its entry.
     pub drag: Option<DragMark>,
 }
+
+/// A reading shown in the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Indicator {
+    Battery(Battery),
+    /// Processor load in percent.
+    Cpu(u8),
+    /// Memory in use in percent.
+    Memory(u8),
+}
+
+/// What an [`Indicator`] shows, without the reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorKind {
+    Battery,
+    Cpu,
+    Memory,
+}
+
+impl Indicator {
+    pub fn kind(self) -> IndicatorKind {
+        match self {
+            Self::Battery(_) => IndicatorKind::Battery,
+            Self::Cpu(_) => IndicatorKind::Cpu,
+            Self::Memory(_) => IndicatorKind::Memory,
+        }
+    }
+
+    /// The label before the reading (none for the battery, which has a
+    /// symbol) and the reading, e.g. `CPU` and `7%`.
+    fn text(self) -> (&'static str, String) {
+        match self {
+            Self::Battery(b) => ("", format!("{}%", b.percent)),
+            Self::Cpu(p) => ("CPU ", format!("{p}%")),
+            Self::Memory(p) => ("RAM ", format!("{p}%")),
+        }
+    }
+
+    /// High enough to be marked.
+    fn alarming(self) -> bool {
+        match self {
+            Self::Battery(b) => !b.plugged && b.percent <= 15,
+            Self::Cpu(p) | Self::Memory(p) => p >= 90,
+        }
+    }
+}
+
+/// The widest reading: the room an indicator keeps, so that the bar does
+/// not shift as the reading changes.
+const WIDEST_READING: &str = "100%";
+
+/// Size of the battery symbol at 96 dpi: body, terminal and the lightning
+/// bolt shown while plugged in (its room is kept also without it).
+const BATTERY_BODY: (u32, u32) = (20, 11);
+const BATTERY_TERMINAL: (u32, u32) = (2, 5);
+const BOLT_WIDTH: u32 = 8;
+
+/// Room at both ends of an indicator.
+fn status_padding(dpi: u32) -> i32 {
+    scale_px(6, dpi)
+}
+
+/// Width of the battery symbol with the room for the bolt (and the gap
+/// before the reading, if there is one).
+fn battery_width(dpi: u32, reading: bool) -> i32 {
+    let gap = if reading { 3 } else { 0 };
+    scale_px(
+        BATTERY_BODY.0 + BATTERY_TERMINAL.0 + 3 + BOLT_WIDTH + gap,
+        dpi,
+    )
+}
+
+/// Size of the gauge of processor and memory without percentages, at 96
+/// dpi.
+const GAUGE: (u32, u32) = (28, 6);
 
 /// How a bar shows a drag: the entry of the dragged window steps back and
 /// the place it would go to is marked.
@@ -170,6 +253,9 @@ pub enum BarHit {
     Close(Window),
     /// The date and time.
     Clock,
+    Indicator(IndicatorKind),
+    /// The power button.
+    Power,
 }
 
 /// Square close button at the right end of an entry. Entries too narrow to
@@ -262,6 +348,10 @@ struct Regions {
     /// no room.
     tasks: Vec<Rect>,
     clock: Option<Rect>,
+    /// One per indicator in the order of [`Bar::status`]; `None` if there
+    /// is no room.
+    indicators: Vec<Option<Rect>>,
+    power: Option<Rect>,
     /// The room the tasks share, between desktops and clock.
     room: Rect,
 }
@@ -274,20 +364,52 @@ impl Bar {
 
     /// Lays the bar out: desktops at the left, the clock at the right (given
     /// the width of its text) and in between the tasks, each segment at its
-    /// place as far as it lies between the two.
+    /// place as far as it lies between the two. The power button and the
+    /// indicators (given the width of each) go to the outer end of their
+    /// side: before the desktops or after the clock. What does not fit is
+    /// left out.
     ///
     /// Within a segment the windows of a stack are stretched over all the
     /// room, like the tabs above a stack; other windows keep a moderate
     /// width and line up from the left.
-    fn regions(&self, clock_width: i32) -> Regions {
+    fn regions(&self, clock_width: i32, status_widths: &[i32]) -> Regions {
         let px = |v: u32| scale_px(v, self.dpi);
         let r = self.rect;
         let inset = px(3);
         let gap = px(4);
         let padding = px(10);
         let (top, height) = (r.y + inset, r.height - 2 * inset);
+        let button = height.max(px(24));
 
         let mut left = r.x + gap;
+        let mut right = r.right() - gap;
+        let mut power = None;
+        let mut indicators = vec![None; self.status.len()];
+        // (index, width) of the indicators at one end, in order.
+        let widths = |side: BarPosition| {
+            status_widths
+                .iter()
+                .zip(&self.status)
+                .enumerate()
+                .filter(move |(_, (_, (_, at)))| *at == side)
+                .map(|(i, (w, _))| (i, w + 2 * status_padding(self.dpi)))
+        };
+        if self.power_button == BarPosition::Left && left + button <= right {
+            power = Some(Rect::new(left, top, button, height));
+            left += button + gap;
+        }
+        let start = left;
+        // The last ones go first.
+        for (i, width) in widths(BarPosition::Left) {
+            if left + width > right {
+                break;
+            }
+            indicators[i] = Some(Rect::new(left, top, width, height));
+            left += width;
+        }
+        if left > start {
+            left += gap;
+        }
         let desktop_width = height.max(px(24));
         let mut desktops = Vec::with_capacity(self.desktops.len());
         for _ in &self.desktops {
@@ -298,8 +420,13 @@ impl Bar {
             left += gap;
         }
 
+        if self.power_button == BarPosition::Right && right - button >= left {
+            let rect = Rect::new(right - button, top, button, height);
+            power = Some(rect);
+            right = rect.x - gap;
+        }
+
         // At the right edge; left out if it does not fit.
-        let mut right = r.right() - gap;
         let clock = Rect::new(
             right - clock_width - 2 * padding,
             top,
@@ -309,6 +436,19 @@ impl Bar {
         let clock = (clock_width > 0 && clock.x >= left).then_some(clock);
         if let Some(clock) = clock {
             right = clock.x - gap;
+        }
+        // From the clock to the left; the leftmost ones go first.
+        let end = right;
+        let at_right: Vec<(usize, i32)> = widths(BarPosition::Right).collect();
+        for &(i, width) in at_right.iter().rev() {
+            if right - width < left {
+                break;
+            }
+            right -= width;
+            indicators[i] = Some(Rect::new(right, top, width, height));
+        }
+        if right < end {
+            right -= gap;
         }
 
         // Room of each segment between desktops and clock. The windows of a
@@ -353,6 +493,8 @@ impl Bar {
             desktops,
             tasks,
             clock,
+            indicators,
+            power,
             room: Rect::new(left, top, (right - left).max(0), height),
         }
     }
@@ -368,6 +510,16 @@ impl Regions {
         }
         if self.clock.as_ref().is_some_and(within) {
             return Some(BarHit::Clock);
+        }
+        if self.power.as_ref().is_some_and(within) {
+            return Some(BarHit::Power);
+        }
+        let indicator = self
+            .indicators
+            .iter()
+            .position(|r| r.as_ref().is_some_and(within));
+        if let Some(i) = indicator {
+            return bar.status.get(i).map(|(s, _)| BarHit::Indicator(s.kind()));
         }
         let i = self.tasks.iter().position(within)?;
         let task = bar.tasks().nth(i)?;
@@ -557,6 +709,16 @@ impl TaskBar {
         regions.tasks.get(index).copied().filter(|r| r.width > 0)
     }
 
+    /// Where the power button is on the screen.
+    pub fn power_rect(&self) -> Option<Rect> {
+        self.shown.as_ref()?.1.power
+    }
+
+    /// The window of the bar, e.g. to post messages to.
+    pub fn hwnd(&self) -> HWND {
+        self.window.hwnd()
+    }
+
     /// Shows a menu at a point on the screen and returns the id of the
     /// chosen entry, see [`menu::popup`]. The bar has the focus afterwards.
     pub fn menu(&self, x: i32, y: i32, items: &[menu::Item]) -> Option<u32> {
@@ -594,7 +756,32 @@ impl TaskBar {
             }
             Ok(self.window.text_width(text, &normal)?.ceil() as i32)
         };
-        let regions = bar.regions(width(&bar.clock)?);
+        // Without percentages a gauge takes the place of the reading; the
+        // battery has its fill.
+        let reading_width = if bar.percentages {
+            width(WIDEST_READING)?
+        } else {
+            scale_px(GAUGE.0, bar.dpi)
+        };
+        let mut label_widths: HashMap<&str, i32> = HashMap::new();
+        let mut status_widths = Vec::with_capacity(bar.status.len());
+        for (indicator, _) in &bar.status {
+            let symbol = match indicator {
+                Indicator::Battery(_) if !bar.percentages => {
+                    status_widths.push(battery_width(bar.dpi, false));
+                    continue;
+                }
+                Indicator::Battery(_) => battery_width(bar.dpi, true),
+                Indicator::Cpu(_) | Indicator::Memory(_) => 0,
+            };
+            let label = indicator.text().0;
+            let label_width = width(label)?;
+            if !label.is_empty() {
+                label_widths.insert(label, label_width);
+            }
+            status_widths.push(symbol + label_width + reading_width);
+        }
+        let regions = bar.regions(width(&bar.clock)?, &status_widths);
 
         let padding = scale_px(8, bar.dpi);
         let radius = 5.0 * scale;
@@ -774,6 +961,64 @@ impl TaskBar {
             if let Some(rect) = regions.clock {
                 p.text(&bar.clock, rect, &centered, white, 0.95)?;
             }
+
+            let status_padding = status_padding(bar.dpi);
+            for ((indicator, _), rect) in bar.status.iter().zip(&regions.indicators) {
+                let Some(rect) = *rect else {
+                    continue;
+                };
+                let color = if indicator.alarming() {
+                    bar.attention
+                } else {
+                    white
+                };
+                let mut x = rect.x + status_padding;
+                if let Indicator::Battery(battery) = *indicator {
+                    draw_battery(p, battery, x, rect, color, bar)?;
+                    if !bar.percentages {
+                        continue;
+                    }
+                    x += battery_width(bar.dpi, true);
+                }
+                // A label a little dimmer than the reading.
+                let (label, reading) = indicator.text();
+                let end = rect.right() - status_padding;
+                if let Some(&label_width) = label_widths.get(label) {
+                    p.text(
+                        label,
+                        Rect::new(x, rect.y, end - x, rect.height),
+                        &normal,
+                        white,
+                        0.6,
+                    )?;
+                    x += label_width;
+                }
+                if bar.percentages {
+                    let text = Rect::new(x, rect.y, (end - x).max(0), rect.height);
+                    p.text(&reading, text, &normal, color, 0.95)?;
+                } else if let Indicator::Cpu(level) | Indicator::Memory(level) = *indicator {
+                    let (w, h) = (scale_px(GAUGE.0, bar.dpi), scale_px(GAUGE.1, bar.dpi));
+                    let gauge = Rect::new(x, rect.y + (rect.height - h) / 2, w, h);
+                    draw_gauge(p, gauge, level, color)?;
+                }
+            }
+
+            if let Some(rect) = regions.power {
+                p.fill(rect, white, 0.08, radius)?;
+                let (cx, cy) = rect.center();
+                let (cx, cy) = (cx as f32, cy as f32);
+                let r = 5.5 * scale;
+                let stroke = (1.6 * scale).max(1.0);
+                // A circle open at the top with a stroke into the gap.
+                p.arc((cx, cy), r, 40.0, 280.0, white, 0.9, stroke)?;
+                p.line(
+                    (cx, cy - r - 1.5 * scale),
+                    (cx, cy - 0.5 * scale),
+                    white,
+                    0.9,
+                    stroke,
+                )?;
+            }
             Ok(())
         });
         if result.is_err() {
@@ -782,6 +1027,73 @@ impl TaskBar {
         }
         result.map(|()| regions)
     }
+}
+
+/// A horizontal gauge filled from the left by `percent`.
+fn draw_gauge(
+    p: &crate::layered::Painter,
+    gauge: Rect,
+    percent: u8,
+    color: Color,
+) -> windows::core::Result<()> {
+    let radius = gauge.height as f32 / 2.0;
+    p.fill(gauge, Color::rgb(255, 255, 255), 0.18, radius)?;
+    // At least a dot, so that an idle processor still shows its gauge.
+    let level = (gauge.width * i32::from(percent.min(100)) + 50) / 100;
+    let level = level.max(gauge.height);
+    let fill = Rect::new(gauge.x, gauge.y, level, gauge.height);
+    p.fill(fill, color, 0.9, radius)
+}
+
+/// The battery symbol at `x`, vertically centered in `rect`: a body filled
+/// as far as it is charged, the terminal at its right end and a lightning
+/// bolt after it while plugged in.
+fn draw_battery(
+    p: &crate::layered::Painter,
+    battery: Battery,
+    x: i32,
+    rect: Rect,
+    color: Color,
+    bar: &Bar,
+) -> windows::core::Result<()> {
+    let px = |v: u32| scale_px(v, bar.dpi);
+    let scale = bar.dpi as f32 / 96.0;
+    let (width, height) = (px(BATTERY_BODY.0), px(BATTERY_BODY.1));
+    let body = Rect::new(x, rect.y + (rect.height - height) / 2, width, height);
+    let frame = (1.2 * scale).max(1.0);
+    p.stroke(body, color, 0.85, frame, 2.0 * scale)?;
+    let (tw, th) = (px(BATTERY_TERMINAL.0), px(BATTERY_TERMINAL.1));
+    let terminal = Rect::new(body.right(), body.y + (height - th) / 2, tw, th);
+    p.fill(terminal, color, 0.85, 0.0)?;
+    let inner = px(2);
+    let room = width - 2 * inner;
+    let level = (room * i32::from(battery.percent.min(100)) + 50) / 100;
+    if level > 0 {
+        let fill = Rect::new(body.x + inner, body.y + inner, level, height - 2 * inner);
+        let fill_color = if battery.plugged {
+            bar.highlight
+        } else {
+            color
+        };
+        p.fill(fill, fill_color, 0.95, scale)?;
+    }
+    if battery.plugged {
+        let left = (terminal.right() + px(3)) as f32;
+        let w = px(BOLT_WIDTH) as f32;
+        let (top, bottom) = (body.y as f32 - scale, body.bottom() as f32 + scale);
+        let middle = (top + bottom) / 2.0;
+        let stroke = (1.4 * scale).max(1.0);
+        let points = [
+            (left + w * 0.75, top),
+            (left + w * 0.15, middle + scale),
+            (left + w * 0.85, middle - scale),
+            (left + w * 0.25, bottom),
+        ];
+        for pair in points.windows(2) {
+            p.line(pair[0], pair[1], Color::rgb(255, 255, 255), 0.9, stroke)?;
+        }
+    }
+    Ok(())
 }
 
 impl Drop for TaskBar {
@@ -1025,6 +1337,9 @@ mod tests {
             spare_desktop: None,
             segments,
             clock: "12:00".into(),
+            status: Vec::new(),
+            power_button: BarPosition::Off,
+            percentages: true,
             background: Color::rgb(0, 0, 0),
             highlight: Color::rgb(0, 0, 0),
             attention: Color::rgb(0, 0, 0),
@@ -1122,7 +1437,7 @@ mod tests {
                 segment(1608, 2192, vec![task(3, false)]),
             ],
         );
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         assert_eq!(r.desktops.len(), 3);
         assert_eq!(r.desktops[0], Rect::new(1004, 3, 24, 24));
         assert_eq!(r.desktops[2].x, 1056);
@@ -1143,7 +1458,7 @@ mod tests {
             0,
             vec![segment(1008, 1600, vec![]), segment(1608, 2192, stack)],
         );
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         // The zone reaches under the clock; the stack ends before it.
         let end = r.clock.unwrap().x - 4;
         assert_eq!(r.tasks.len(), 3);
@@ -1158,7 +1473,7 @@ mod tests {
         // A stack and a minimized window above the same zone.
         let tasks = vec![task(1, true), task(2, true), task(3, false)];
         let b = bar(0, vec![segment(1008, 2008, tasks)]);
-        let r = b.regions(0);
+        let r = b.regions(0, &[]);
         assert_eq!(r.tasks[2].width, 220);
         assert_eq!(r.tasks[0].width, (1000 - 4 - 220) / 2);
         assert_eq!(r.tasks[2].right(), 2008);
@@ -1168,7 +1483,7 @@ mod tests {
     fn many_tasks_share_their_zone() {
         let tasks = (1..=10).map(|i| task(i, false)).collect();
         let b = bar(0, vec![segment(1008, 1600, tasks)]);
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         let width = r.tasks[0].width;
         assert!(width < 220 && width > 0);
         assert!(r.tasks.iter().all(|t| t.width == width));
@@ -1188,7 +1503,7 @@ mod tests {
                 segment(2100, 2200, vec![task(3, false)]),
             ],
         );
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         assert_eq!(r.tasks.len(), 3);
         assert_eq!(r.tasks[0].x, 1100);
         assert!(r.tasks.windows(2).all(|w| w[0].right() < w[1].x));
@@ -1199,7 +1514,7 @@ mod tests {
             0,
             vec![segment(1000, 1020, vec![task(1, false), task(2, false)])],
         );
-        let r = b.regions(0);
+        let r = b.regions(0, &[]);
         assert_eq!(r.tasks[0].x, 1004);
         assert_eq!(r.tasks[1].width, 220);
     }
@@ -1208,7 +1523,7 @@ mod tests {
     fn a_clock_that_does_not_fit_is_left_out() {
         let mut b = bar(4, vec![segment(1000, 1150, vec![task(1, false)])]);
         b.rect.width = 150;
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         assert!(r.clock.is_none());
         assert!(r.tasks[0].width >= 0 && r.tasks[0].right() <= b.rect.right());
     }
@@ -1222,7 +1537,7 @@ mod tests {
                 segment(1608, 2192, vec![task(2, true), task(3, true)]),
             ],
         );
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         assert_eq!(r.spot(&b, 1040), Some(Spot::Desktop(1)));
         // Along an entry, from its left edge to its right one.
         let first = r.tasks[0];
@@ -1254,7 +1569,7 @@ mod tests {
                 segment(1608, 2192, vec![task(2, false)]),
             ],
         );
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         assert_eq!(r.hit(&b, 1004), Some(BarHit::Desktop(0)));
         assert_eq!(r.hit(&b, 1040), Some(BarHit::Desktop(1)));
         assert_eq!(r.hit(&b, r.tasks[0].x), Some(BarHit::Task(window(1))));
@@ -1265,11 +1580,161 @@ mod tests {
         assert_eq!(r.hit(&b, r.tasks[0].right() + 50), None);
     }
 
+    /// Battery, processor, memory and the power button, all at `side`.
+    fn with_status(mut b: Bar, side: BarPosition) -> Bar {
+        let battery = Indicator::Battery(Battery {
+            percent: 50,
+            plugged: false,
+        });
+        b.status = vec![
+            (battery, side),
+            (Indicator::Cpu(5), side),
+            (Indicator::Memory(40), side),
+        ];
+        b.power_button = side;
+        b
+    }
+
+    fn set_sides(b: &mut Bar, sides: [BarPosition; 3]) {
+        for ((_, at), side) in b.status.iter_mut().zip(sides) {
+            *at = side;
+        }
+    }
+
+    #[test]
+    fn indicators_and_power_button_sit_right_of_the_clock_side() {
+        let b = with_status(
+            bar(2, vec![segment(1008, 2192, vec![task(1, false)])]),
+            BarPosition::Right,
+        );
+        let r = b.regions(60, &[50, 60, 60]);
+        // The power button in the corner, the clock before it, the
+        // indicators before the clock, each with 6 px on both sides.
+        let power = r.power.unwrap();
+        assert_eq!(power, Rect::new(2172, 3, 24, 24));
+        let clock = r.clock.unwrap();
+        assert_eq!(clock.right(), power.x - 4);
+        let at: Vec<Rect> = r.indicators.iter().map(|i| i.unwrap()).collect();
+        assert_eq!(at[2].right(), clock.x - 4);
+        assert_eq!(at[2].width, 72);
+        assert_eq!(at[1].right(), at[2].x);
+        assert_eq!(at[0].width, 62);
+        // The tasks end before them.
+        assert_eq!(r.room.right(), at[0].x - 4);
+        assert!(r.tasks[0].right() <= r.room.right());
+        // The desktops stay where they were.
+        assert_eq!(r.desktops[0], Rect::new(1004, 3, 24, 24));
+
+        assert_eq!(r.hit(&b, power.x + 2), Some(BarHit::Power));
+        assert_eq!(
+            r.hit(&b, at[1].x + 2),
+            Some(BarHit::Indicator(IndicatorKind::Cpu))
+        );
+        assert_eq!(
+            r.hit(&b, at[0].x),
+            Some(BarHit::Indicator(IndicatorKind::Battery))
+        );
+        // Nothing to drop a window on.
+        assert_eq!(r.spot(&b, at[1].x + 2), None);
+        assert_eq!(r.spot(&b, power.x + 2), None);
+    }
+
+    #[test]
+    fn indicators_and_power_button_can_sit_at_the_left_edge() {
+        let b = with_status(
+            bar(2, vec![segment(1008, 2192, vec![task(1, false)])]),
+            BarPosition::Left,
+        );
+        let r = b.regions(60, &[50, 60, 60]);
+        let power = r.power.unwrap();
+        assert_eq!(power, Rect::new(1004, 3, 24, 24));
+        let at: Vec<Rect> = r.indicators.iter().map(|i| i.unwrap()).collect();
+        assert_eq!(at[0].x, power.right() + 4);
+        assert_eq!(at[1].x, at[0].right());
+        // The desktops follow, then the tasks; the clock keeps the corner.
+        assert_eq!(r.desktops[0].x, at[2].right() + 4);
+        assert_eq!(r.clock.unwrap().right(), 2196);
+        assert!(r.tasks[0].x >= r.desktops[1].right());
+        assert_eq!(r.hit(&b, 1005), Some(BarHit::Power));
+        assert_eq!(
+            r.hit(&b, at[2].x + 1),
+            Some(BarHit::Indicator(IndicatorKind::Memory))
+        );
+    }
+
+    #[test]
+    fn indicators_that_do_not_fit_are_left_out() {
+        // Right: the leftmost ones go first; the clock stays.
+        let mut b = with_status(bar(0, vec![]), BarPosition::Right);
+        b.rect.width = 260;
+        let r = b.regions(60, &[50, 60, 60]);
+        assert!(r.power.is_some() && r.clock.is_some());
+        assert_eq!(r.indicators[0], None);
+        assert!(r.indicators[2].is_some());
+        assert!(r.indicators[2].unwrap().x >= b.rect.x);
+        // Left: the last ones go first.
+        set_sides(&mut b, [BarPosition::Left; 3]);
+        b.power_button = BarPosition::Left;
+        b.rect.width = 200;
+        let r = b.regions(0, &[50, 60, 60]);
+        assert!(r.indicators[0].is_some());
+        assert_eq!(r.indicators[2], None);
+        assert!(r.indicators[1].unwrap().right() <= b.rect.right());
+    }
+
+    #[test]
+    fn each_indicator_has_its_own_place_or_none() {
+        let mut b = with_status(
+            bar(2, vec![segment(1008, 2192, vec![task(1, false)])]),
+            BarPosition::Right,
+        );
+        // Battery left, processor off, memory right; no power button.
+        set_sides(
+            &mut b,
+            [BarPosition::Left, BarPosition::Off, BarPosition::Right],
+        );
+        b.power_button = BarPosition::Off;
+        let r = b.regions(60, &[50, 60, 60]);
+        assert_eq!(r.power, None);
+        let battery = r.indicators[0].unwrap();
+        assert_eq!(battery, Rect::new(1004, 3, 62, 24));
+        assert_eq!(r.desktops[0].x, battery.right() + 4);
+        assert_eq!(r.indicators[1], None);
+        let memory = r.indicators[2].unwrap();
+        let clock = r.clock.unwrap();
+        // Without a power button the clock keeps the corner.
+        assert_eq!(clock.right(), 2196);
+        assert_eq!(memory.right(), clock.x - 4);
+        assert_eq!(r.room.right(), memory.x - 4);
+
+        // The power button alone at the left, everything else off.
+        set_sides(&mut b, [BarPosition::Off; 3]);
+        b.power_button = BarPosition::Left;
+        let r = b.regions(60, &[50, 60, 60]);
+        assert!(r.indicators.iter().all(Option::is_none));
+        assert_eq!(r.power, Some(Rect::new(1004, 3, 24, 24)));
+        assert_eq!(r.desktops[0].x, 1032);
+        assert_eq!(r.clock.unwrap().right(), 2196);
+    }
+
+    #[test]
+    fn readings_are_labeled_and_marked_when_high() {
+        assert_eq!(Indicator::Cpu(7).text(), ("CPU ", "7%".into()));
+        assert_eq!(Indicator::Memory(90).text(), ("RAM ", "90%".into()));
+        let battery = |percent, plugged| Indicator::Battery(Battery { percent, plugged });
+        assert_eq!(battery(100, true).text(), ("", "100%".into()));
+        assert!(Indicator::Cpu(95).alarming());
+        assert!(!Indicator::Memory(89).alarming());
+        assert!(battery(15, false).alarming());
+        assert!(!battery(15, true).alarming());
+        assert!(!battery(16, false).alarming());
+    }
+
     #[test]
     fn close_buttons_sit_at_the_right_end_of_wide_entries() {
         let mut b = bar(0, vec![segment(1008, 2192, vec![task(1, false)])]);
         b.close_buttons = true;
-        let r = b.regions(60);
+        let r = b.regions(60, &[]);
         let entry = r.tasks[0];
         assert_eq!(r.hit(&b, entry.right() - 2), Some(BarHit::Close(window(1))));
         assert_eq!(

@@ -67,6 +67,19 @@ close_buttons = true
 # them). Empty: nothing. E.g. the Calendar app of Microsoft 365:
 # clock_command = "shell:AppsFolder\\Microsoft.M365Companions_8wekyb3d8bbwe!Calendar"
 clock_command = ""
+# Indicators: the charge of the battery (only if there is one), the processor
+# load and the memory in use. A click opens the power settings or the Task
+# Manager. Each one "right" (next to the clock), "left" (at the left edge,
+# before the desktop buttons) or "off".
+battery = "right"
+cpu = "right"
+memory = "right"
+# A button that opens a menu: lock, sign out, sleep, hibernate, restart, shut
+# down. "right" (in the corner), "left" (at the left edge) or "off".
+power_button = "right"
+# The readings in percent; false: as a picture only (the battery's fill, a
+# gauge for processor and memory).
+percentages = true
 
 [drag]
 # Key held while dragging a window to make zones appear:

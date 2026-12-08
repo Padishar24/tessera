@@ -297,10 +297,12 @@ edge:
 | Desktops | One button for each virtual desktop up to the last one that holds windows, and one more, shown fainter; the current one highlighted; the desktop of hidden private windows last, as 🔒 | Switches to that desktop; the extra button creates the desktop if it does not exist yet |
 | Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); the × at its right end or a middle-click closes it; right-click opens its menu |
 | Clock | Date and time | Opens `clock_command`, e.g. a calendar app |
+| Indicators | Charge of the battery (only if there is one), processor load and memory in use | Battery: opens the power settings; CPU, RAM: open the Task Manager |
+| Power button | A power symbol | Opens a menu: *Lock*, *Sign out*, *Sleep*, *Hibernate* (if available), *Restart*, *Shut down* |
 
 The windows are **aligned to the zones**: the part of the bar above a zone lists the windows
 of that zone, followed by floating and minimized windows that are over it. Only the room taken
-by the desktop buttons and the clock is left out. The focused window is highlighted, windows
+by the desktop buttons, the clock, the indicators and the power button is left out. The focused window is highlighted, windows
 hidden in a stack or behind a monocle window are dimmed, minimized ones more so.
 
 While the task bar is on, **stacks have no tab bar of their own**: their windows look like
@@ -322,6 +324,26 @@ e.g. for a new chat message) is marked in `attention_color` until it gets the fo
 on another desktop, the button of that desktop gets a dot. Applications that only show a
 notification or a badge on their taskbar icon cannot be seen this way. `attention = false`
 switches the marks off.
+
+**Indicators and power button.** `battery`, `cpu`, `memory` and `power_button` each take
+`"right"` (the default: indicators next to the clock, the power button in the corner),
+`"left"` (at the left edge, before the desktop buttons) or `"off"`. On either side the order
+stays battery, CPU, RAM, with the power button at the outer end. The readings are taken every
+two seconds. `percentages = false` shows them as pictures only: the battery's fill, and a small
+gauge after the CPU and RAM labels. The battery is filled in the highlight color with a
+lightning bolt next to it while plugged in, and marked in `attention_color` at 15 % or less on
+battery; processor load and memory are marked from 90 %. The menu only acts once an entry is
+chosen. On computers with modern standby (S0), *Sleep* switches the display off, which lets
+Windows enter standby; on others it suspends the computer. *Restart* and *Shut down* ask
+running applications to close first.
+
+```toml
+[taskbar]
+battery = "left"
+cpu = "off"
+power_button = "left"
+percentages = false
+```
 
 **Drag and drop.** Windows can be moved by dragging their entry along the task bar, also onto
 the task bar of another monitor. The zones appear and show where the window would land:

@@ -8,12 +8,15 @@ use tessera_core::config::Color;
 use tessera_core::geometry::Rect;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
     ID2D1SolidColorBrush,
 };
@@ -461,6 +464,65 @@ impl Painter<'_> {
             self.target
                 .DrawLine(point(from), point(to), &brush, width, None)
         };
+        Ok(())
+    }
+
+    /// Arc of a circle around `center` (screen coordinates) with round
+    /// ends, running clockwise from `from` through `sweep` degrees; 0
+    /// degrees points up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(
+        &self,
+        center: (f32, f32),
+        radius: f32,
+        from: f32,
+        sweep: f32,
+        color: Color,
+        alpha: f32,
+        width: f32,
+    ) -> windows::core::Result<()> {
+        let brush = self.brush(color, alpha)?;
+        let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
+        let point = |degrees: f32| {
+            let r = degrees.to_radians();
+            Vector2 {
+                x: center.0 - ox + radius * r.sin(),
+                y: center.1 - oy - radius * r.cos(),
+            }
+        };
+        // SAFETY: inside BeginDraw/EndDraw; the geometry and stroke style
+        // come from the factory of the render target.
+        unsafe {
+            let factory = self.target.GetFactory()?;
+            let geometry = factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            sink.BeginFigure(point(from), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: point(from + sweep),
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if sweep > 180.0 {
+                    D2D1_ARC_SIZE_LARGE
+                } else {
+                    D2D1_ARC_SIZE_SMALL
+                },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            let style = factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            self.target.DrawGeometry(&geometry, &brush, width, &style);
+        }
         Ok(())
     }
 

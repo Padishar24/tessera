@@ -522,7 +522,7 @@ mod tests {
             .iter()
             .position(|l| *l == "attention = false")
             .unwrap();
-        assert_eq!(lines[at - 1], "clock_command = \"\"");
+        assert_eq!(lines[at - 1], "percentages = true");
         // Comments stay where they were. (CI checks the files out with CRLF.)
         let text = text.replace("\r\n", "\n");
         assert!(text.contains("# Tile new windows automatically.\nauto_tile = false"));
@@ -671,7 +671,7 @@ mod tests {
             "mixed line endings"
         );
         assert!(text.contains("preview = false\r\n"));
-        assert!(text.contains("clock_command = \"\"\r\nattention = false\r\n"));
+        assert!(text.contains("percentages = true\r\nattention = false\r\n"));
     }
 
     #[test]

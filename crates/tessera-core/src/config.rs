@@ -161,6 +161,32 @@ pub struct TaskBar {
     /// Opened by a click on the date and time: a program, file or link, or
     /// a Store app as `shell:AppsFolder\<AppID>`. Empty: nothing.
     pub clock_command: String,
+    /// Charge of the battery, if the computer has one.
+    pub battery: BarPosition,
+    /// Processor load.
+    pub cpu: BarPosition,
+    /// Memory in use.
+    pub memory: BarPosition,
+    /// A button that opens a menu to lock, sign out, sleep, restart or shut
+    /// down.
+    pub power_button: BarPosition,
+    /// The indicators show their readings in percent; otherwise as a
+    /// picture only (the battery's fill, a gauge for processor and memory).
+    pub percentages: bool,
+}
+
+/// Where an indicator or the power button of the task bar sits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarPosition {
+    /// At the left edge, before the desktop buttons.
+    Left,
+    /// Next to the clock at the right edge (the power button: in the
+    /// corner after it).
+    #[default]
+    Right,
+    /// Not shown.
+    Off,
 }
 
 impl TaskBar {
@@ -180,6 +206,11 @@ impl Default for TaskBar {
             preview: true,
             close_buttons: true,
             clock_command: String::new(),
+            battery: BarPosition::Right,
+            cpu: BarPosition::Right,
+            memory: BarPosition::Right,
+            power_button: BarPosition::Right,
+            percentages: true,
         }
     }
 }
