@@ -9,15 +9,15 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::rules::WindowProps;
-use crate::tree::{WindowId, ZoneMode};
+use crate::tree::{SavedTree, WindowId, ZoneMode};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedState {
     pub workspaces: Vec<SavedWorkspace>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedWorkspace {
     pub monitor: String,
@@ -27,6 +27,67 @@ pub struct SavedWorkspace {
     /// Mode of each zone (auto, stack, columns, rows), in zone order.
     pub zones: Vec<ZoneMode>,
     pub windows: Vec<SavedWindow>,
+    /// How the windows of each zone were arranged (splits, stacks),
+    /// with windows by their position in `windows`. Empty: not known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trees: Vec<SavedTree>,
+    /// The other layouts used on this monitor and desktop and how the
+    /// windows were arranged in them, for switching back to them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_layouts: Vec<SavedLayout>,
+}
+
+/// A layout used before, with the arrangement it had (see
+/// [`SavedWorkspace::other_layouts`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedLayout {
+    pub layout: String,
+    pub zones: Vec<ZoneMode>,
+    pub trees: Vec<SavedTree>,
+}
+
+impl SavedWorkspace {
+    /// Without the arrangements, whose windows are positions in `windows`:
+    /// for a copy whose windows are taken away one by one.
+    pub fn without_trees(mut self) -> Self {
+        self.trees.clear();
+        self.other_layouts.clear();
+        self
+    }
+
+    /// Which of the open windows `live` (id, zone, properties) each saved
+    /// window is, by position in `windows`; each open window is matched
+    /// once. Same title in the same zone first, then same title, then same
+    /// program in the same zone, then same program. Windows that were not
+    /// open when this was saved are left out.
+    pub fn match_windows(
+        &self,
+        live: &[(WindowId, usize, WindowProps<'_>)],
+    ) -> HashMap<usize, WindowId> {
+        let mut matched: HashMap<usize, WindowId> = HashMap::new();
+        let mut taken = vec![false; live.len()];
+        for (same_title, same_zone) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            for (index, saved) in self.windows.iter().enumerate() {
+                if saved.closed || matched.contains_key(&index) {
+                    continue;
+                }
+                let found = live.iter().enumerate().position(|(i, (_, zone, props))| {
+                    !taken[i]
+                        && saved.exe.eq_ignore_ascii_case(props.exe)
+                        && saved.class == props.class
+                        && (!same_title || saved.title == props.title)
+                        && (!same_zone || saved.zone == *zone)
+                });
+                if let Some(i) = found {
+                    taken[i] = true;
+                    matched.insert(index, live[i].0);
+                }
+            }
+        }
+        matched
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +324,41 @@ mod tests {
     }
 
     #[test]
+    fn saved_windows_are_matched_to_open_ones_once() {
+        let mut closed = saved("mail.exe", "Inbox", 0);
+        closed.closed = true;
+        let ws = SavedWorkspace {
+            windows: vec![
+                saved("code.exe", "a", 0),
+                saved("code.exe", "b", 1),
+                closed,
+                saved("code.exe", "c", 1),
+                saved("mail.exe", "Inbox", 0),
+            ],
+            ..SavedWorkspace::default()
+        };
+        let props = |exe, title| WindowProps {
+            exe,
+            class: "Cls",
+            title,
+        };
+        // "b" kept its title but is in zone 0 now; the editor that was "a"
+        // has another title. The open inbox is the one that was open.
+        let live = [
+            (10, 0, props("code.exe", "b")),
+            (11, 1, props("code.exe", "renamed")),
+            (12, 0, props("code.exe", "other")),
+            (13, 0, props("mail.exe", "Inbox")),
+        ];
+        let ids = ws.match_windows(&live);
+        assert_eq!(ids.get(&1), Some(&10));
+        assert_eq!(ids.get(&0), Some(&12), "same program in the same zone");
+        assert_eq!(ids.get(&3), Some(&11));
+        assert_eq!(ids.get(&2), None);
+        assert_eq!(ids.get(&4), Some(&13));
+    }
+
+    #[test]
     fn prefers_same_title_and_consumes_entries() {
         let mut state = SavedState {
             workspaces: vec![SavedWorkspace {
@@ -272,6 +368,7 @@ mod tests {
                 paused: false,
                 zones: vec![ZoneMode::Stack, ZoneMode::Auto],
                 windows: vec![saved("code.exe", "a", 0), saved("code.exe", "b", 1)],
+                ..SavedWorkspace::default()
             }],
         };
         let zone = |state: &mut SavedState, monitor: &str, exe: &str, title: &str| {
@@ -294,6 +391,7 @@ mod tests {
             paused: false,
             zones: Vec::new(),
             windows,
+            ..SavedWorkspace::default()
         };
         let mut state = SavedState {
             workspaces: vec![

@@ -533,22 +533,25 @@ mod tests {
         use tessera_core::config::{AutoApply, Memory};
         let before = config_of(DEFAULT_CONFIG);
         let mut after = before.clone();
-        after.restore.memory = Memory::Disk;
-        after.scenes.auto_apply = AutoApply::NewSetup;
+        after.restore.memory = Memory::Session;
+        after.scenes.auto_apply = AutoApply::OnConnect;
         after.displays.settle_ms = 800;
         let text = set_options(DEFAULT_CONFIG, DEFAULT_LAYOUTS, &before, &after).unwrap();
         assert_eq!(config_of(&text), after);
         let text = text.replace("\r\n", "\n");
-        assert!(text.contains("[restore]\nmemory = \"disk\"\n"));
-        assert!(text.contains("[scenes]\nauto_apply = \"new-setup\"\n"));
+        assert!(text.contains("[restore]\nmemory = \"session\"\n"));
+        assert!(text.contains("[scenes]\nauto_apply = \"on-connect\"\n"));
         assert!(text.contains("settle_ms = 800\n"));
         // A file from before these sections existed gets them.
         let text = "[gaps]\ninner = 4\n";
         let before = config_of(text);
         let mut after = before.clone();
-        after.restore.memory = Memory::Disk;
+        after.restore.memory = Memory::Session;
         let saved = set_options(text, DEFAULT_LAYOUTS, &before, &after).unwrap();
-        assert_eq!(saved, "[gaps]\ninner = 4\n\n[restore]\nmemory = \"disk\"\n");
+        assert_eq!(
+            saved,
+            "[gaps]\ninner = 4\n\n[restore]\nmemory = \"session\"\n"
+        );
     }
 
     #[test]

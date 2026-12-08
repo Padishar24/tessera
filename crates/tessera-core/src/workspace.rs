@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use crate::action::Direction;
 use crate::geometry::Rect;
 use crate::nav;
-use crate::state::StackPlace;
-use crate::tree::{Orientation, Placement, Tree, WindowId, ZoneMode};
+use crate::state::{SavedLayout, SavedWorkspace, StackPlace};
+use crate::tree::{Orientation, Placement, SavedTree, Tree, WindowId, ZoneMode};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Zone {
@@ -180,6 +180,70 @@ impl Workspace {
             .map(|z| (z.tree.clone(), z.mode))
             .collect();
         self.restore_zones(zones, &rects, self.gap);
+        true
+    }
+
+    /// The arrangement of the zones for saving, and those of the other
+    /// layouts used here (by name), with windows as `index_of` gives them.
+    pub fn saved_trees(
+        &self,
+        index_of: impl Fn(WindowId) -> Option<usize>,
+    ) -> (Vec<SavedTree>, Vec<SavedLayout>) {
+        let trees = self
+            .zones
+            .iter()
+            .map(|z| z.tree.to_saved(&index_of))
+            .collect();
+        let mut others: Vec<SavedLayout> = self
+            .other_layouts
+            .iter()
+            .map(|(layout, zones)| SavedLayout {
+                layout: layout.clone(),
+                zones: zones.iter().map(|(_, mode)| *mode).collect(),
+                trees: zones.iter().map(|(t, _)| t.to_saved(&index_of)).collect(),
+            })
+            .collect();
+        others.sort_by(|a, b| a.layout.cmp(&b.layout));
+        (trees, others)
+    }
+
+    /// Takes over an arrangement saved in an earlier run (`saved`, with
+    /// the windows `id_of` finds for its positions): the zones get theirs
+    /// back as with [`restore_arrangement`](Self::restore_arrangement) if
+    /// the layout is the same, and the other layouts used there are
+    /// remembered for switching back unless one is remembered already.
+    /// Returns whether the zones were restored.
+    pub fn restore_saved(
+        &mut self,
+        saved: &SavedWorkspace,
+        id_of: impl Fn(usize) -> Option<WindowId>,
+    ) -> bool {
+        let zones = |modes: &[ZoneMode], trees: &[SavedTree]| -> Option<Vec<SavedZone>> {
+            if modes.len() != trees.len() {
+                return None;
+            }
+            modes
+                .iter()
+                .zip(trees)
+                .map(|(mode, tree)| Some((Tree::from_saved(tree, &id_of)?, *mode)))
+                .collect()
+        };
+        for other in &saved.other_layouts {
+            if other.layout == self.layout || self.other_layouts.contains_key(&other.layout) {
+                continue;
+            }
+            if let Some(restored) = zones(&other.zones, &other.trees) {
+                self.other_layouts.insert(other.layout.clone(), restored);
+            }
+        }
+        if saved.layout != self.layout || saved.trees.len() != self.zones.len() {
+            return false;
+        }
+        let Some(restored) = zones(&saved.zones, &saved.trees) else {
+            return false;
+        };
+        let rects: Vec<Rect> = self.zones.iter().map(|z| z.rect).collect();
+        self.restore_zones(restored, &rects, self.gap);
         true
     }
 
@@ -1015,6 +1079,102 @@ mod tests {
         ws.switch_layout("thirds", &[LEFT, RIGHT], 10);
         assert_eq!(ws.layout, "thirds");
         assert_eq!(ws.windows().len(), 5);
+    }
+
+    #[test]
+    fn splits_stacks_and_other_layouts_come_back_after_a_restart() {
+        use crate::state::SavedWindow;
+        let thirds = [
+            Rect::new(0, 0, 333, 600),
+            Rect::new(333, 0, 333, 600),
+            Rect::new(666, 0, 334, 600),
+        ];
+        // Thirds used before: 1 | 2 | 3. Now Auto [1, 2] with a hand-set
+        // split | Stack [3, 4, 5] with 4 in front.
+        let mut ws = Workspace::new("thirds", &thirds, 10);
+        for id in 1..=3 {
+            ws.insert(id, Some(id as usize - 1), None);
+        }
+        ws.switch_layout("columns-2", &[LEFT, RIGHT], 10);
+        ws.set_zone_mode(1, ZoneMode::Stack, None);
+        for id in 4..=5 {
+            ws.insert(id, Some(1), None);
+        }
+        ws.with_tree(4, |tree, _, _| tree.activate(4));
+        ws.with_tree(1, |tree, _, _| tree.resize(1, 0.2));
+        let before = ws.zones().to_vec();
+
+        // Saved as `placement.json` holds it, windows by position.
+        let order = ws.windows();
+        let windows = order
+            .iter()
+            .map(|id| SavedWindow {
+                exe: format!("p{id}.exe"),
+                ..SavedWindow::default()
+            })
+            .collect();
+        let index_of = |id: WindowId| order.iter().position(|w| *w == id);
+        let (trees, other_layouts) = ws.saved_trees(index_of);
+        let saved = SavedWorkspace {
+            layout: ws.layout.clone(),
+            zones: ws.zones().iter().map(|z| z.mode).collect(),
+            windows,
+            trees,
+            other_layouts,
+            ..SavedWorkspace::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let saved: SavedWorkspace = serde_json::from_str(&json).unwrap();
+
+        // Applying it to the workspace it was taken from changes nothing.
+        let mut same = ws.clone();
+        assert!(same.restore_saved(&saved, |i| order.get(i).copied()));
+        assert_eq!(same.zones(), ws.zones());
+
+        // After a restart: new handles (+ 10), the windows in their zones
+        // but arranged anew, and 3 is not open.
+        let mut after = Workspace::new("columns-2", &[LEFT, RIGHT], 10);
+        after.restore_modes(&[ZoneMode::Auto, ZoneMode::Stack]);
+        for id in [11, 12, 14, 15] {
+            after.insert(id, Some(usize::from(id > 12)), None);
+        }
+        let new_id = |i: usize| order.get(i).filter(|id| **id != 3).map(|id| id + 10);
+        assert!(after.restore_saved(&saved, new_id));
+        let renamed = |tree: &Tree| tree.pruned(|id| id != 3).windows();
+        assert_eq!(
+            after.zones()[0].tree.windows(),
+            renamed(&before[0].tree)
+                .iter()
+                .map(|id| id + 10)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(after.zones()[1].tree.windows(), vec![14, 15]);
+        assert_eq!(after.zones()[1].tree.stacks()[0].1, 0, "4 in front");
+        assert_eq!(
+            after.zones()[0].tree.to_saved(|id| Some(id as usize)),
+            before[0].tree.to_saved(|id| Some(id as usize + 10)),
+            "same split"
+        );
+
+        // Switching back to thirds: 1 | 2 | (3 is not open); 4 and 5 came
+        // after thirds was left and join by their zone's number.
+        after.switch_layout("thirds", &thirds, 10);
+        assert_eq!(after.zones()[0].tree.windows(), vec![11]);
+        assert_eq!(after.zones()[1].tree.windows(), vec![12, 14, 15]);
+        assert!(after.zones()[2].tree.is_empty());
+
+        // A damaged entry restores nothing.
+        let mut broken = saved.clone();
+        broken.trees[1] = SavedTree {
+            root: Some(crate::tree::SavedNode::Stack {
+                windows: vec![0],
+                active: 5,
+            }),
+            monocle: None,
+        };
+        let mut untouched = ws.clone();
+        assert!(!untouched.restore_saved(&broken, |i| order.get(i).copied()));
+        assert_eq!(untouched.zones(), ws.zones());
     }
 
     #[test]

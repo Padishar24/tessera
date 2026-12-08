@@ -247,11 +247,11 @@ pub struct Restore {
 #[serde(rename_all = "lowercase")]
 pub enum Memory {
     /// Windows return to a monitor that comes back while Tessera runs.
-    #[default]
     Session,
     /// Also after a restart: when monitors are connected, their windows go
     /// where they were the last time exactly these monitors were connected,
     /// and a window that is opened again goes where it was closed.
+    #[default]
     Disk,
 }
 
@@ -266,9 +266,9 @@ pub struct SceneSettings {
 #[serde(rename_all = "kebab-case")]
 pub enum AutoApply {
     /// Whenever exactly the scene's monitors are connected.
-    #[default]
     OnConnect,
     /// Only to monitors that Tessera has not arranged together before.
+    #[default]
     NewSetup,
     Never,
 }
@@ -712,17 +712,21 @@ height = 4
     }
 
     #[test]
-    fn memory_and_automatic_scenes_keep_the_old_behaviour_by_default() {
+    fn the_arrangement_is_remembered_on_disk_by_default() {
         let builtin = LoadedConfig::builtin().config;
-        assert_eq!(builtin.restore.memory, Memory::Session);
-        assert_eq!(builtin.scenes.auto_apply, AutoApply::OnConnect);
+        assert_eq!(builtin.restore.memory, Memory::Disk);
+        assert_eq!(builtin.scenes.auto_apply, AutoApply::NewSetup);
+        // A file from before these sections existed gets the same.
+        let loaded = LoadedConfig::parse("[gaps]\ninner = 4\n").unwrap().config;
+        assert_eq!(loaded.restore, builtin.restore);
+        assert_eq!(loaded.scenes, builtin.scenes);
         let loaded = LoadedConfig::parse(
-            "[restore]\nmemory = \"disk\"\n\n[scenes]\nauto_apply = \"new-setup\"\n",
+            "[restore]\nmemory = \"session\"\n\n[scenes]\nauto_apply = \"on-connect\"\n",
         )
         .unwrap()
         .config;
-        assert_eq!(loaded.restore.memory, Memory::Disk);
-        assert_eq!(loaded.scenes.auto_apply, AutoApply::NewSetup);
+        assert_eq!(loaded.restore.memory, Memory::Session);
+        assert_eq!(loaded.scenes.auto_apply, AutoApply::OnConnect);
         assert!(LoadedConfig::parse("[scenes]\nauto_apply = \"always\"\n").is_err());
     }
 

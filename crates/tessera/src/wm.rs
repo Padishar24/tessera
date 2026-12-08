@@ -368,6 +368,9 @@ pub struct Wm {
     setup_workspaces: HashMap<Vec<String>, Vec<(WsKey, Workspace)>>,
     /// The last setup whose monitors were all identified.
     last_setup: Option<Vec<String>>,
+    /// Workspaces that got their arrangement back from `setup_workspaces`
+    /// when the current setup was entered.
+    restored_this_run: HashSet<WsKey>,
     /// Stacks of the last run that are forming again.
     restored_stacks: RestoredStacks<WsKey>,
     /// Workspaces of monitors that are not connected, by desktop; they
@@ -477,6 +480,7 @@ impl Wm {
             setup_since: Instant::now(),
             setup_workspaces: HashMap::new(),
             last_setup: None,
+            restored_this_run: HashSet::new(),
             restored_stacks: RestoredStacks::default(),
             parked: Parked::default(),
             monitor_models: HashMap::new(),
@@ -783,6 +787,7 @@ impl Wm {
                     .into_iter()
                     .flat_map(|s| s.workspaces.iter().cloned())
                     .chain(self.store.fallback.iter().cloned())
+                    .map(SavedWorkspace::without_trees)
                     .collect(),
             },
             None => return entered,
@@ -799,6 +804,7 @@ impl Wm {
         let Some(key) = &self.setup else {
             return;
         };
+        self.restored_this_run.clear();
         let Some(workspaces) = self.setup_workspaces.remove(key) else {
             return;
         };
@@ -812,6 +818,7 @@ impl Wm {
             if ws.restore_arrangement(&saved) {
                 tracing::info!(monitor = key.0, "Arrangement of these monitors back");
                 self.apply(&key);
+                self.restored_this_run.insert(key);
             }
         }
     }
@@ -867,30 +874,76 @@ impl Wm {
             if let Some((moved, _)) = self.arrange(&scene, &desktop, move_windows, false) {
                 tracing::info!(desktop, moved, "Arrangement of these monitors applied");
             }
+            if move_windows {
+                self.restore_saved_trees(&key, &desktop);
+            }
         }
         known
+    }
+
+    /// After the windows were moved to their monitors and zones by what
+    /// was remembered for setup `key`: splits and stacks come back as they
+    /// were saved, also those of the other layouts used there. Not for
+    /// workspaces that got their arrangement back from this run already
+    /// (see [`Self::restore_setup_workspaces`]): that one knows the windows
+    /// by handle rather than by program and title.
+    fn restore_saved_trees(&mut self, key: &[String], desktop: &str) {
+        let Some(setup) = self.store.setup(key) else {
+            return;
+        };
+        let saved: Vec<SavedWorkspace> = setup
+            .workspaces
+            .iter()
+            .filter(|w| w.desktop == desktop)
+            .cloned()
+            .collect();
+        for saved in saved {
+            let ws_key: WsKey = (saved.monitor.clone(), saved.desktop.clone());
+            if self.restored_this_run.contains(&ws_key) {
+                continue;
+            }
+            let Some(ws) = self.workspaces.get(&ws_key) else {
+                continue;
+            };
+            let live: Vec<(WindowId, usize, WindowProps<'_>)> = ws
+                .zones()
+                .iter()
+                .enumerate()
+                .flat_map(|(zone, z)| z.tree.windows().into_iter().map(move |id| (id, zone)))
+                .filter_map(|(id, zone)| {
+                    let tracked = self.windows.get(&Window::from_id(id))?;
+                    Some((id, zone, props(tracked)))
+                })
+                .collect();
+            let ids = saved.match_windows(&live);
+            let ws = self.workspaces.get_mut(&ws_key).expect("checked");
+            if ws.restore_saved(&saved, |index| ids.get(&index).copied()) {
+                tracing::info!(monitor = ws_key.0, "Splits and stacks back");
+                self.apply(&ws_key);
+            }
+        }
     }
 
     /// The workspaces of the monitors of `key` as they are; minimized
     /// windows at the places they left.
     fn arrangement(&self, key: &[String]) -> Vec<SavedWorkspace> {
-        let mut workspaces: Vec<SavedWorkspace> = self
+        // Each with the positions of its windows in `windows`, for its trees.
+        let mut workspaces: Vec<(SavedWorkspace, &Workspace, HashMap<WindowId, usize>)> = self
             .workspaces
             .iter()
             .filter(|((monitor, _), _)| key.contains(monitor))
             .map(|(key, ws)| {
                 let mut saved = saved_workspace(key, ws);
-                saved.windows =
-                    ws.zones()
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(zone, z)| {
-                            z.tree.windows().into_iter().filter_map(move |id| {
-                                self.saved_window(Window::from_id(id), ws, zone)
-                            })
-                        })
-                        .collect();
-                saved
+                let mut index = HashMap::new();
+                for (zone, z) in ws.zones().iter().enumerate() {
+                    for id in z.tree.windows() {
+                        if let Some(window) = self.saved_window(Window::from_id(id), ws, zone) {
+                            index.insert(id, saved.windows.len());
+                            saved.windows.push(window);
+                        }
+                    }
+                }
+                (saved, ws, index)
             })
             .collect();
         let mut minimized: Vec<(&Window, &Tracked, &Slot)> = self
@@ -900,11 +953,13 @@ impl Wm {
             .filter_map(|(window, t)| Some((window, t, t.slot.as_ref()?)))
             .collect();
         minimized.sort_by_key(|(window, _, _)| window.id());
-        for (_, tracked, slot) in minimized {
-            if let Some(workspace) = workspaces
+        for (window, tracked, slot) in minimized {
+            if let Some((workspace, _, index)) = workspaces
                 .iter_mut()
-                .find(|w| w.monitor == slot.key.0 && w.desktop == slot.key.1)
+                .find(|(w, _, _)| w.monitor == slot.key.0 && w.desktop == slot.key.1)
             {
+                // The arrangements of other layouts may hold it.
+                index.insert(window.id(), workspace.windows.len());
                 workspace.windows.push(SavedWindow {
                     exe: tracked.exe.clone(),
                     class: tracked.class.clone(),
@@ -916,6 +971,12 @@ impl Wm {
             }
         }
         workspaces
+            .into_iter()
+            .map(|(mut saved, ws, index)| {
+                (saved.trees, saved.other_layouts) = ws.saved_trees(|id| index.get(&id).copied());
+                saved
+            })
+            .collect()
     }
 
     /// How `window`, in zone `zone` of `ws`, is remembered.
@@ -5375,7 +5436,7 @@ fn props(tracked: &Tracked) -> WindowProps<'_> {
     }
 }
 
-/// How a workspace is remembered, without its windows.
+/// How a workspace is remembered, without its windows and arrangements.
 fn saved_workspace((monitor, desktop): &WsKey, ws: &Workspace) -> SavedWorkspace {
     SavedWorkspace {
         monitor: monitor.clone(),
@@ -5383,7 +5444,7 @@ fn saved_workspace((monitor, desktop): &WsKey, ws: &Workspace) -> SavedWorkspace
         layout: ws.layout.clone(),
         paused: ws.paused,
         zones: ws.zones().iter().map(|z| z.mode).collect(),
-        windows: Vec::new(),
+        ..SavedWorkspace::default()
     }
 }
 

@@ -119,19 +119,21 @@ Windows you maximize yourself stay maximized and return to their tile when resto
 - A tiled window that you minimize returns to its place when you restore it: same zone, same
   split and size, same position in its stack, unless that zone was rearranged in the meantime.
 - `placement.json` remembers, for every combination of monitors Tessera has seen, the layout
-  and pause state per monitor and desktop, the mode of each zone, and each window's zone and
-  stack, minimized windows included. After a restart, windows land back in their zones, and
-  stacks form again with their windows in the same order and the same one in front. A window
+  and pause state per monitor and desktop, the mode of each zone, each window's zone and
+  stack, minimized windows included, and how each zone is split. After a restart, windows land
+  back in their zones, and stacks form again with their windows in the same order and the same
+  one in front. With `memory = "disk"`, the windows that are open when Tessera starts also get
+  their splits back; windows that open later only find their zone and stack. A window
   that is not open keeps its place there for when it opens again, up to 20 per monitor and
   desktop. The laptop panel alone can be arranged differently from the laptop next to two monitors. What
   earlier versions kept in `state.json` is taken over once; the file stays for them.
-- `memory = "disk"` under `[restore]` (settings window: Remember the arrangement) uses this
-  also when monitors come and go: when monitors are connected, windows go where they were the
-  last time exactly these monitors were connected, also after Tessera or Windows was
-  restarted in between, and a window you close and open again (or that its program hides and
-  shows) goes back into the zone it was in, if it opens on the same monitor. Windows are
-  matched by program, so two windows of the same program can swap places. The default,
-  `"session"`, brings windows back to a monitor only while Tessera runs.
+- `memory = "disk"` under `[restore]` (the default; settings window: Remember the
+  arrangement) uses this also when monitors come and go: when monitors are connected, windows
+  go where they were the last time exactly these monitors were connected, also after Tessera
+  or Windows was restarted in between, and a window you close and open again (or that its
+  program hides and shows) goes back into the zone it was in, if it opens on the same
+  monitor. Windows are matched by program, so two windows of the same program can swap
+  places. `"session"` brings windows back to a monitor only while Tessera runs.
 
 ### Window hints
 
@@ -262,10 +264,10 @@ with `--launch` also starts programs that have no window yet when it is applied 
 apps); their windows land in their zones when they appear within a minute. Only such scenes
 save the full paths of the programs, which starting them needs. Scenes are stored in
 `scenes.toml` next to `config.toml`, where you can also switch `auto` on or off, and `launch`
-off. `auto_apply` under `[scenes]` says when automatic scenes apply: `"on-connect"` whenever
-exactly their monitors are connected (the default), `"new-setup"` only to monitors that
-Tessera has not arranged together before, so that what you arranged since wins (best with
-`memory = "disk"`), or `"never"`.
+off. `auto_apply` under `[scenes]` says when automatic scenes apply: `"new-setup"` (the
+default) only to monitors that Tessera has not arranged together before, so that what you
+arranged since wins (best with `memory = "disk"`), `"on-connect"` whenever exactly their
+monitors are connected, or `"never"`.
 
 ### Miracast screens
 
@@ -366,8 +368,8 @@ is remembered across restarts:
 The mode belongs to the zone of a layout on a given monitor and desktop. When a monitor
 switches to another layout, its windows are spread over the new zones; switching back brings
 the earlier arrangement back: zone modes, splits, stacks and the window in front, without the
-windows that closed meanwhile (those that came join the zone with their zone's number). This
-memory lasts as long as Tessera runs.
+windows that closed meanwhile (those that came join the zone with their zone's number). With
+`memory = "disk"` this is kept in `placement.json` too, so it also works after a restart.
 
 Which layout and zone modes a monitor starts with where nothing is remembered for it (a new
 monitor, a new desktop) can be set per monitor, in the settings window under Monitors or in

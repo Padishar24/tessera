@@ -4,6 +4,8 @@
 //! side. Windows can be grouped into stacks (tabs); in
 //! monocle mode one window fills the whole zone.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::action::Direction;
@@ -103,6 +105,32 @@ pub struct Placement {
 pub struct Tree {
     root: Option<Node>,
     monocle: Option<WindowId>,
+}
+
+/// A [`Tree`] as it is saved: windows by their position in a list kept
+/// next to it, since window handles are new after a restart.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTree {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<SavedNode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monocle: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedNode {
+    Window(usize),
+    Stack {
+        windows: Vec<usize>,
+        active: usize,
+    },
+    Split {
+        orientation: Orientation,
+        children: Vec<SavedNode>,
+        ratios: Vec<f32>,
+    },
 }
 
 impl Tree {
@@ -698,6 +726,122 @@ impl Tree {
                 });
             }
         }
+    }
+
+    /// The tree for saving, with each window as `index_of` gives it;
+    /// windows without one are left out.
+    pub fn to_saved(&self, index_of: impl Fn(WindowId) -> Option<usize>) -> SavedTree {
+        fn node(saved: &Node, index_of: &impl Fn(WindowId) -> Option<usize>) -> SavedNode {
+            match saved {
+                Node::Window(id) => SavedNode::Window(index_of(*id).expect("pruned")),
+                Node::Stack { windows, active } => SavedNode::Stack {
+                    windows: windows
+                        .iter()
+                        .map(|id| index_of(*id).expect("pruned"))
+                        .collect(),
+                    active: *active,
+                },
+                Node::Split {
+                    orientation,
+                    children,
+                    ratios,
+                } => SavedNode::Split {
+                    orientation: *orientation,
+                    children: children.iter().map(|c| node(c, index_of)).collect(),
+                    ratios: ratios.clone(),
+                },
+            }
+        }
+        let tree = self.pruned(|id| index_of(id).is_some());
+        SavedTree {
+            root: tree.root.as_ref().map(|root| node(root, &index_of)),
+            monocle: tree.monocle.and_then(&index_of),
+        }
+    }
+
+    /// A saved tree with the windows `id_of` finds for its positions; the
+    /// others are left out. `None` if the saved tree is not a valid one
+    /// (the file was edited or damaged).
+    pub fn from_saved(
+        saved: &SavedTree,
+        id_of: impl Fn(usize) -> Option<WindowId>,
+    ) -> Option<Tree> {
+        // Positions without a window first get a stand-in, which is removed
+        // again in the end: removing keeps splits and stacks consistent.
+        struct Build<F> {
+            id_of: F,
+            seen: HashSet<usize>,
+            stand_ins: HashSet<WindowId>,
+        }
+        impl<F: Fn(usize) -> Option<WindowId>> Build<F> {
+            fn window(&mut self, index: usize) -> Option<WindowId> {
+                if !self.seen.insert(index) {
+                    return None;
+                }
+                Some((self.id_of)(index).unwrap_or_else(|| {
+                    let stand_in = u64::MAX - index as u64;
+                    self.stand_ins.insert(stand_in);
+                    stand_in
+                }))
+            }
+            fn node(&mut self, saved: &SavedNode) -> Option<Node> {
+                Some(match saved {
+                    SavedNode::Window(index) => Node::Window(self.window(*index)?),
+                    SavedNode::Stack { windows, active } => {
+                        if *active >= windows.len() {
+                            return None;
+                        }
+                        Node::Stack {
+                            windows: windows
+                                .iter()
+                                .map(|i| self.window(*i))
+                                .collect::<Option<_>>()?,
+                            active: *active,
+                        }
+                    }
+                    SavedNode::Split {
+                        orientation,
+                        children,
+                        ratios,
+                    } => {
+                        let valid = children.len() >= 2
+                            && ratios.len() == children.len()
+                            && ratios.iter().all(|r| r.is_finite() && *r > 0.0);
+                        if !valid {
+                            return None;
+                        }
+                        let mut ratios = ratios.clone();
+                        normalize(&mut ratios);
+                        Node::Split {
+                            orientation: *orientation,
+                            children: children
+                                .iter()
+                                .map(|c| self.node(c))
+                                .collect::<Option<_>>()?,
+                            ratios,
+                        }
+                    }
+                })
+            }
+        }
+        let mut build = Build {
+            id_of,
+            seen: HashSet::new(),
+            stand_ins: HashSet::new(),
+        };
+        let root = match &saved.root {
+            Some(node) => Some(build.node(node)?),
+            None => None,
+        };
+        let mut tree = Tree {
+            root,
+            monocle: None,
+        };
+        tree.monocle = saved
+            .monocle
+            .and_then(&build.id_of)
+            .filter(|id| tree.contains(*id));
+        Some(tree.pruned(|id| !build.stand_ins.contains(&id)))
     }
 
     /// The tree without the windows `keep` rejects.
@@ -1509,5 +1653,77 @@ mod tests {
         t.toggle_monocle(2);
         t.insert(4, Some(2), AREA, GAP);
         assert_eq!(t.monocle(), None);
+    }
+
+    #[test]
+    fn a_saved_tree_comes_back_with_other_windows_and_without_missing_ones() {
+        // 1 | 2 / 3 with a hand-set split, 2 in monocle.
+        let mut t = three();
+        t.resize(1, 0.13);
+        t.toggle_monocle(2);
+        let saved = t.to_saved(|id| Some(id as usize - 1));
+        let json = serde_json::to_string(&saved).unwrap();
+        let saved: SavedTree = serde_json::from_str(&json).unwrap();
+        let back = Tree::from_saved(&saved, |i| Some(i as WindowId + 101)).unwrap();
+        assert_eq!(back.windows(), vec![101, 102, 103]);
+        assert_eq!(back.monocle(), Some(102));
+        assert_eq!(
+            back.to_saved(|id| Some(id as usize - 101)),
+            saved,
+            "same splits, shares exact"
+        );
+        // 3 is not open: 2 takes the right half, the split stays.
+        let back = Tree::from_saved(&saved, |i| (i != 2).then_some(i as WindowId + 1)).unwrap();
+        assert_eq!(back, t.pruned(|id| id != 3));
+        // Windows that are not saved are left out.
+        let partial = t.to_saved(|id| (id != 2).then_some(id as usize));
+        let back = Tree::from_saved(&partial, |i| Some(i as WindowId)).unwrap();
+        assert_eq!(back.windows(), vec![1, 3]);
+        assert_eq!(back.monocle(), None);
+    }
+
+    #[test]
+    fn a_damaged_saved_tree_is_refused() {
+        let split = |children: Vec<SavedNode>, ratios: Vec<f32>| SavedTree {
+            root: Some(SavedNode::Split {
+                orientation: Orientation::Horizontal,
+                children,
+                ratios,
+            }),
+            monocle: None,
+        };
+        let id = |i: usize| Some(i as WindowId);
+        let w = SavedNode::Window;
+        for broken in [
+            split(vec![w(0), w(1)], vec![1.0]),
+            split(vec![w(0), w(1)], vec![0.5, f32::NAN]),
+            split(vec![w(0), w(1)], vec![0.5, 0.0]),
+            split(vec![w(0)], vec![1.0]),
+            split(vec![w(0), w(0)], vec![0.5, 0.5]),
+            SavedTree {
+                root: Some(SavedNode::Stack {
+                    windows: vec![0, 1],
+                    active: 2,
+                }),
+                monocle: None,
+            },
+            SavedTree {
+                root: Some(SavedNode::Stack {
+                    windows: vec![],
+                    active: 0,
+                }),
+                monocle: None,
+            },
+        ] {
+            assert_eq!(Tree::from_saved(&broken, id), None, "{broken:?}");
+        }
+        // Shares that do not add up to 1 are evened out.
+        let t = Tree::from_saved(&split(vec![w(0), w(1)], vec![1.0, 3.0]), id).unwrap();
+        assert!(rect_of(&t, 0).width * 3 < rect_of(&t, 1).width + 30);
+        assert!(rect_of(&t, 0).width * 3 > rect_of(&t, 1).width - 30);
+        assert_eq!(
+            Tree::from_saved(&SavedTree::default(), id),
+            Some(Tree::default())
+        );
     }
 }

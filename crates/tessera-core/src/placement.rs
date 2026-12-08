@@ -30,7 +30,7 @@ pub const KEEP_SETUPS: usize = 20;
 /// started again since Tessera started. The ones that left last are kept.
 pub const KEEP_ABSENT: usize = 20;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlacementStore {
     pub version: u32,
@@ -43,7 +43,7 @@ pub struct PlacementStore {
     pub fallback: Vec<SavedWorkspace>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setup {
     /// Identifiers of its monitors, sorted.
@@ -108,10 +108,14 @@ impl PlacementStore {
     /// for, the fallback. Entries that belong to a window that is open
     /// (`live`) are left out.
     pub fn claimable(&self, key: &[String], live: &[LiveWindow<'_>]) -> SavedState {
+        // Entries are taken away from this copy as windows claim them:
+        // the arrangements, which refer to them by position, do not fit it.
         let mut workspaces: Vec<SavedWorkspace> = self
             .setup(key)
-            .map(|s| s.workspaces.clone())
-            .unwrap_or_default();
+            .into_iter()
+            .flat_map(|s| s.workspaces.iter().cloned())
+            .map(SavedWorkspace::without_trees)
+            .collect();
         for entry in &self.fallback {
             let covered = workspaces
                 .iter()
@@ -247,7 +251,8 @@ pub fn snapshot(
     let mut absent = absent.workspaces.clone();
     absent.retain(|w| keep(&w.monitor));
     for gone in absent {
-        let mut windows = gone.windows;
+        let mut gone = gone.without_trees();
+        let mut windows = std::mem::take(&mut gone.windows);
         let excess = windows.len().saturating_sub(KEEP_ABSENT);
         windows.drain(..excess);
         for window in &mut windows {
@@ -336,6 +341,7 @@ mod tests {
             paused: false,
             zones: vec![ZoneMode::Auto],
             windows,
+            ..SavedWorkspace::default()
         }
     }
 
@@ -429,6 +435,12 @@ mod tests {
         );
         // Layout and modes stay for the workspaces themselves.
         assert_eq!(state.workspaces.len(), 2);
+        // Arrangements refer to windows by position: none in this copy,
+        // from which entries are taken.
+        store.setups[0].workspaces[0].trees = vec![crate::tree::SavedTree::default()];
+        let state = store.claimable(&key, &[]);
+        assert!(state.workspaces.iter().all(|w| w.trees.is_empty()));
+        assert!(!store.setups[0].workspaces[0].trees.is_empty());
     }
 
     #[test]

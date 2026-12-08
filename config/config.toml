@@ -83,18 +83,20 @@ identify_seconds = 15
 
 # What Tessera remembers of your arrangement, kept in placement.json for
 # every combination of monitors it has seen.
-# "session": windows go back to a monitor that comes back while Tessera
-# runs. "disk": also after a restart - when monitors are connected, windows
+# "disk" (default): also after a restart - when monitors are connected, windows
 # go where they were the last time exactly these monitors were connected,
 # and a window you open again goes where it was when you closed it.
+# "session": windows only go back to a monitor that comes back while
+# Tessera runs.
 [restore]
-memory = "session"
+memory = "disk"
 
-# When a scene marked `auto` is applied by itself: "on-connect" whenever
-# exactly its monitors are connected, "new-setup" only to monitors Tessera
-# has not arranged together before (best with memory = "disk"), "never".
+# When a scene marked `auto` is applied by itself: "new-setup" (default)
+# only to monitors Tessera has not arranged together before, so that what
+# you arranged since wins; "on-connect" whenever exactly its monitors are
+# connected; "never".
 [scenes]
-auto_apply = "on-connect"
+auto_apply = "new-setup"
 
 # Layout and zone modes a monitor starts with where nothing is remembered
 # for it. The first entry whose criteria (model, serial, internal) all fit
