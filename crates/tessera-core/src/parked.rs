@@ -358,6 +358,47 @@ mod tests {
     }
 
     #[test]
+    fn windows_minimized_when_the_monitor_went_away_get_their_places_back() {
+        // As recorded on undocking: Windows minimizes most windows of the
+        // monitor, some before Tessera notices that it is gone, some after
+        // their move to the laptop; on docking it restores them in any order.
+        let zones = [Rect::new(0, 0, 800, 1000), Rect::new(800, 0, 800, 1000)];
+        let original = workspace(&[1, 2, 3], &[4]);
+        let mut ws = original.clone();
+        let zone_of_3 = ws.take_out(3).expect("tiled");
+        let zone_of_4 = ws.take_out(4).expect("tiled");
+        let mut parked = Parked::default();
+        let now = Instant::now();
+        parked.park("dell", None, "d1", ws, now);
+        parked.displaced(1, "laptop", "d1", now);
+        parked.displaced(2, "laptop", "d1", now);
+        // 2 was minimized on the laptop: it stays in the workspace, which
+        // keeps its place when the monitor is back (`Wm::keep_places`).
+        let mut taken = parked.take("dell", |_, _| true);
+        assert_eq!(taken.len(), 1);
+        let (_, mut back) = taken.remove(0);
+        let zone_of_2 = back.take_out(2).expect("tiled");
+        // The layout is applied again.
+        back.set_zones(&zones, 0);
+        assert_eq!(back.windows(), [1]);
+        for (id, zone) in [(4, zone_of_4), (2, zone_of_2), (3, zone_of_3)] {
+            assert!(back.put_back(id, zone), "window {id}");
+        }
+        assert_eq!(back.placements(), original.placements());
+
+        // A monitor whose only window was minimized: its empty workspace
+        // still comes back with the place.
+        let original = workspace(&[5], &[]);
+        let mut ws = original.clone();
+        let zone_of_5 = ws.take_out(5).expect("tiled");
+        parked.park("u2412", None, "d1", ws, now);
+        let (_, mut back) = parked.take("u2412", |_, _| true).remove(0);
+        back.set_zones(&zones, 0);
+        assert!(back.put_back(5, zone_of_5));
+        assert_eq!(back.placements(), original.placements());
+    }
+
+    #[test]
     fn a_window_that_stayed_for_long_is_no_guest() {
         // One monitor was switched off this morning; its window has been
         // on the other one ever since.

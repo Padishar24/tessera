@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod config;
+pub mod display;
 pub mod geometry;
 pub mod hint;
 pub mod ipc;

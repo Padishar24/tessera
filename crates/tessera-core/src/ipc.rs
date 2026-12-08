@@ -76,7 +76,8 @@ pub struct StateSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorState {
-    /// Stable identifier (device path), stays the same across restarts.
+    /// Stable identifier, stays the same across restarts: model and EDID
+    /// serial number, or else the device path (see [`crate::monitor_id`]).
     pub id: String,
     /// Display name, e.g. `DELL U2720Q`.
     pub name: String,

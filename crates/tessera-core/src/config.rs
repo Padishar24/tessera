@@ -28,6 +28,7 @@ pub struct Config {
     pub appearance: Appearance,
     pub taskbar: TaskBar,
     pub drag: Drag,
+    pub displays: Displays,
     /// Windows hidden while the screen is shared.
     pub privacy: PrivacyConfig,
     /// Key combination → action, e.g. `"win+alt+h" = "focus left"`.
@@ -203,6 +204,33 @@ impl Default for Drag {
     }
 }
 
+/// When the monitors are read after the displays changed (docking, closing
+/// the lid, waking up); see [`crate::display`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Displays {
+    /// Quiet time in milliseconds after Windows last reported a change
+    /// before the monitors are read.
+    pub settle_ms: u32,
+    /// How long in seconds monitors that are not identified yet are read
+    /// again, before the GDI names that stand in for them stay.
+    pub identify_seconds: u32,
+}
+
+impl Displays {
+    pub const SETTLE_MS: std::ops::RangeInclusive<u32> = 0..=10_000;
+    pub const IDENTIFY_SECONDS: std::ops::RangeInclusive<u32> = 0..=120;
+}
+
+impl Default for Displays {
+    fn default() -> Self {
+        Self {
+            settle_ms: 500,
+            identify_seconds: 15,
+        }
+    }
+}
+
 /// Color in the format `#rrggbb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -302,6 +330,20 @@ impl LoadedConfig {
                 "taskbar.height must be between {} and {}",
                 TaskBar::HEIGHTS.start(),
                 TaskBar::HEIGHTS.end()
+            ));
+        }
+        if !Displays::SETTLE_MS.contains(&config.displays.settle_ms) {
+            errors.push(format!(
+                "displays.settle_ms must be between {} and {}",
+                Displays::SETTLE_MS.start(),
+                Displays::SETTLE_MS.end()
+            ));
+        }
+        if !Displays::IDENTIFY_SECONDS.contains(&config.displays.identify_seconds) {
+            errors.push(format!(
+                "displays.identify_seconds must be between {} and {}",
+                Displays::IDENTIFY_SECONDS.start(),
+                Displays::IDENTIFY_SECONDS.end()
             ));
         }
         if layouts.get(&config.general.default_layout).is_none() {

@@ -11,7 +11,9 @@ use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
 use tessera_core::keys::Modifiers;
-use tessera_core::monitor_id::{MonitorKey, match_monitors, model_of};
+use tessera_core::monitor_id::{
+    MonitorKey, RegisteredMonitor, current_id, match_monitors, model_of, refers_to,
+};
 use tessera_core::nav;
 use tessera_core::parked::Parked;
 use tessera_core::privacy::{self, HideMode};
@@ -83,6 +85,10 @@ const PRIVACY_RESTORE_MS: u32 = 2500;
 /// there, in case their end was missed.
 const INDICATOR_TIMER: usize = 9;
 const INDICATOR_CHECK_MS: u32 = 5000;
+/// A window restored onto a monitor that has not been read waits for the
+/// read (see [`Wm::on_minimize`]), but no longer than this.
+const RESTORE_TIMER: usize = 10;
+const RESTORE_FALLBACK_MS: u32 = 3000;
 
 /// Entries of the menu of a task bar entry; desktops and monitors are
 /// numbered from their base.
@@ -243,6 +249,10 @@ struct Tracked {
     drift: Option<Drift>,
     /// Where the window was tiled before it was minimized.
     slot: Option<Slot>,
+    /// The tile it was minimized from, on a monitor that was gone when it
+    /// was restored elsewhere: it goes back there when that monitor is
+    /// back, like the windows that were moved away from it.
+    home: Option<Slot>,
 }
 
 /// The workspace and zone a minimized window left; the zone remembers the
@@ -253,16 +263,9 @@ struct Slot {
     zone: usize,
 }
 
-/// What [`Wm::refresh_monitors`] found.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MonitorsRefreshed {
-    /// A monitor was connected or disconnected. Not: a monitor merely got
-    /// a new identifier.
-    pub connections_changed: bool,
-    /// Windows of the current desktop went back to a monitor that is
-    /// connected again, into the arrangement they had there.
-    pub windows_returned: bool,
-}
+/// What [`Wm::refresh_monitors`] found. `windows_returned` counts the
+/// windows of the current desktop only.
+pub use tessera_core::display::MonitorsRefreshed;
 
 /// Where a hidden private window was, so that it returns there.
 #[derive(Debug, Clone)]
@@ -352,6 +355,9 @@ pub struct Wm {
     /// Model of every monitor seen in this run, by identifier: a monitor
     /// that is gone is recognized by it when it returns on another port.
     monitor_models: HashMap<String, String>,
+    /// The monitors Windows has seen, with their serial numbers; read with
+    /// the connected ones.
+    registry: Vec<RegisteredMonitor>,
     /// Windows that show that the screen is shared, with their program and
     /// class for the log.
     indicators: HashMap<Window, String>,
@@ -448,6 +454,7 @@ impl Wm {
             restored_stacks: RestoredStacks::default(),
             parked: Parked::default(),
             monitor_models: HashMap::new(),
+            registry: Vec::new(),
             indicators: HashMap::new(),
             casting: false,
             shared: false,
@@ -636,8 +643,37 @@ impl Wm {
     }
 
     /// Take over the state from the last run (before the windows are inserted).
-    pub fn restore_state(&mut self, state: SavedState) {
+    pub fn restore_state(&mut self, mut state: SavedState) {
+        // Saved under a GDI name that stood in for a monitor: those names
+        // go to whichever monitor Windows enumerates first, so they tell
+        // nothing about which one it was.
+        state.workspaces.retain(|w| !w.monitor.starts_with(r"\\.\"));
         self.saved = state;
+        self.adopt_saved();
+    }
+
+    /// What the last runs saved for the connected monitors under other
+    /// identifiers (their device paths from before monitors were identified
+    /// by serial number) is taken over under the identifiers they have now.
+    fn adopt_saved(&mut self) {
+        let (saved, registry) = (&mut self.saved, &self.registry);
+        for m in self.monitors.iter().filter(|m| m.is_identified()) {
+            let refers = |stored: &str| refers_to(stored, &m.id, registry);
+            let renamed = saved.adopt(&m.id, m.path.as_deref(), refers);
+            if renamed > 0 {
+                tracing::info!(
+                    monitor = m.id,
+                    workspaces = renamed,
+                    "Saved state taken over"
+                );
+            }
+        }
+    }
+
+    /// The identifier that a stored one (in `scenes.toml`, say) stands for
+    /// today, see [`current_id`].
+    pub fn current_monitor_id(&self, stored: &str) -> String {
+        current_id(stored, &self.registry)
     }
 
     /// Current state for saving. Workspaces that were not created in this
@@ -652,13 +688,13 @@ impl Wm {
         let stand_in = |monitor: &str| {
             self.monitors
                 .iter()
-                .any(|m| m.id == monitor && !m.has_device_path() && m.model.is_some())
+                .any(|m| m.id == monitor && !m.is_identified() && m.model.is_some())
         };
         let saved_as = |monitor: &String, desktop: &str| {
             if !stand_in(monitor) {
                 return Some(monitor.clone());
             }
-            let real = self.saved_monitor(monitor, desktop);
+            let real = current_id(&self.saved_monitor(monitor, desktop), &self.registry);
             model_of(&real).is_some().then_some(real)
         };
         let mut workspaces: Vec<SavedWorkspace> = self
@@ -1434,6 +1470,17 @@ impl Wm {
                     self.drop_indicator(window);
                 }
             }
+            RESTORE_TIMER => {
+                self.timers.kill(RESTORE_TIMER);
+                // No monitor read came: placed as they are now. While the
+                // monitors are changing, the read places them.
+                if !self.settling {
+                    self.with_batched_apply(|wm| {
+                        let restored = wm.reconcile_minimized();
+                        wm.place_restored(restored);
+                    });
+                }
+            }
             PRIVACY_TIMER => {
                 self.timers.kill(PRIVACY_TIMER);
                 if !self.wants_privacy() {
@@ -1459,7 +1506,15 @@ impl Wm {
     /// connected or disconnected (not at the first call).
     pub fn refresh_monitors(&mut self) -> MonitorsRefreshed {
         self.settling = false;
-        let (mut monitors, cast) = self.read_monitors();
+        let (mut monitors, cast, registry) = self.read_monitors();
+        let first = self.monitors.is_empty();
+        if registry.is_empty() && (first || !self.registry.is_empty()) {
+            // Monitors are then known by their port only.
+            tracing::warn!("Registered monitors not readable");
+        } else if registry.len() != self.registry.len() {
+            tracing::info!(count = registry.len(), "Registered monitors read");
+        }
+        self.registry = registry;
         let ids = |list: &[Monitor]| {
             let mut ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
             ids.sort_unstable();
@@ -1480,8 +1535,10 @@ impl Wm {
             for m in &monitors {
                 tracing::info!(
                     id = m.id,
+                    path = m.path.as_deref().filter(|p| *p != m.id).unwrap_or("-"),
                     name = m.name,
                     model = m.model.as_deref().unwrap_or("-"),
+                    internal = m.internal,
                     rect = ?m.rect,
                     work_area = ?m.work_area,
                     dpi = m.dpi,
@@ -1499,6 +1556,7 @@ impl Wm {
             }
             self.monitors = monitors;
         }
+        self.adopt_saved();
         // A screen that is left alone from now on keeps its windows where
         // they are, instead of moving them like those of a monitor that is
         // gone.
@@ -1526,8 +1584,10 @@ impl Wm {
         }
         let mut windows_returned = false;
         self.with_batched_apply(|wm| {
+            let restored = wm.reconcile_minimized();
             windows_returned = wm.unpark(&fresh);
             wm.relayout_workspaces();
+            wm.place_restored(restored);
             // Back from a screen that is left alone (or that is gone).
             let back: Vec<Window> = wm
                 .cast_windows
@@ -1566,12 +1626,14 @@ impl Wm {
     /// The monitors Tessera arranges and the Miracast screens it leaves
     /// alone. All of them are arranged if all are cast ("second screen
     /// only"), or if `general.miracast_screens` says so.
-    fn read_monitors(&self) -> (Vec<Monitor>, Vec<Monitor>) {
-        let monitors = monitor::enumerate();
+    fn read_monitors(&self) -> (Vec<Monitor>, Vec<Monitor>, Vec<RegisteredMonitor>) {
+        let registry = monitor::registered();
+        let monitors = monitor::enumerate_with(&registry);
         if self.config.config.general.miracast_screens || monitors.iter().all(|m| m.cast_only) {
-            return (monitors, Vec::new());
+            return (monitors, Vec::new(), registry);
         }
-        monitors.into_iter().partition(|m| !m.cast_only)
+        let (arranged, cast) = monitors.into_iter().partition(|m| !m.cast_only);
+        (arranged, cast, registry)
     }
 
     /// Is the window on a Miracast screen that Tessera leaves alone?
@@ -1656,10 +1718,10 @@ impl Wm {
                 }
             }
             for tracked in self.windows.values_mut() {
-                if let Some(slot) = &mut tracked.slot
-                    && slot.key.0 == from
-                {
-                    slot.key.0.clone_from(&to);
+                for slot in [&mut tracked.slot, &mut tracked.home].into_iter().flatten() {
+                    if slot.key.0 == from {
+                        slot.key.0.clone_from(&to);
+                    }
                 }
             }
             self.parked.monitor_renamed(&from, &to);
@@ -1668,7 +1730,10 @@ impl Wm {
     }
 
     /// After reloading the configuration: apply rules, gaps and layouts.
-    pub fn config_changed(&mut self) {
+    /// Returns what reading the monitors found if they had to be read again
+    /// (Miracast screens arranged or left alone now).
+    pub fn config_changed(&mut self) -> Option<MonitorsRefreshed> {
+        let mut refreshed = None;
         self.end_hints();
         // The pictures and the attention marks may have been switched off.
         self.hide_preview();
@@ -1686,13 +1751,15 @@ impl Wm {
         {
             self.end_privacy();
         }
-        if self
-            .monitors
-            .iter()
-            .chain(&self.cast_monitors)
-            .any(|m| m.cast_only)
+        // While the displays are changing, they are read once that is over.
+        if !self.settling
+            && self
+                .monitors
+                .iter()
+                .chain(&self.cast_monitors)
+                .any(|m| m.cast_only)
         {
-            self.refresh_monitors();
+            refreshed = Some(self.refresh_monitors());
         }
         self.scan_indicators();
         let ignored: Vec<Window> = self
@@ -1723,6 +1790,7 @@ impl Wm {
             wm.monitors = monitors;
             wm.relayout_workspaces();
         });
+        refreshed
     }
 
     /// Runs `f` as a batch phase: within it, `apply` only records the affected
@@ -1800,6 +1868,7 @@ impl Wm {
             original: None,
             drift: None,
             slot: None,
+            home: None,
         };
         tracked.rule = self.config.rules.find(props(&tracked));
         if let Some(index) = self.config.scratchpads.find(props(&tracked))
@@ -1947,12 +2016,39 @@ impl Wm {
         };
         let maximized = window.is_maximized();
         let id = window.id();
-        // Restored from being minimized, still on its monitor and desktop:
-        // back to its tile. If its zone was rearranged in the meantime, at
-        // least into that zone.
-        let slot_zone = slot
-            .filter(|slot| back.is_none() && slot.key == key)
-            .map(|slot| slot.zone);
+        // Restored from being minimized, on the same desktop: back to its
+        // tile, also if Windows restored it on another monitor, as long as
+        // that of the tile is connected. If its zone was rearranged in the
+        // meantime, at least into that zone.
+        let usable = |slot: &Slot| {
+            back.is_none()
+                && slot.key.1 == key.1
+                && (slot.key == key || self.area_for(&slot.key.0).is_some())
+        };
+        // Its tile is on a monitor that is gone (Windows minimized it when
+        // that went away): where it is for now, back there later.
+        let home = slot
+            .as_ref()
+            .filter(|slot| {
+                back.is_none() && slot.key.1 == key.1 && self.area_for(&slot.key.0).is_none()
+            })
+            .cloned();
+        if let Some(slot) = slot.as_ref().filter(|slot| !usable(slot)) {
+            tracing::info!(
+                hwnd = id,
+                tile = slot.key.0,
+                returns = home.is_some(),
+                "Restored away from its tile, placed where it is"
+            );
+        }
+        let slot = slot.filter(usable);
+        if let Some(home) = home
+            && let Some(tracked) = self.windows.get_mut(&window)
+        {
+            tracked.home = Some(home);
+        }
+        let key = slot.as_ref().map_or(key, |slot| slot.key.clone());
+        let slot_zone = slot.map(|slot| slot.zone);
         if let Some(zone) = slot_zone {
             self.workspace_mut(&key);
             let ws = self.workspaces.get_mut(&key).expect("just created");
@@ -1963,6 +2059,11 @@ impl Wm {
                 }
                 return;
             }
+            tracing::info!(
+                hwnd = id,
+                zone,
+                "Its zone was rearranged meanwhile, joins it"
+            );
         }
         // Without a rule: the place from the last run, if the window was there.
         let saved_monitor = self.saved_monitor(&key.0, &key.1);
@@ -2075,12 +2176,37 @@ impl Wm {
     }
 
     fn on_minimize(&mut self, window: Window, minimized: bool) {
+        let settling = self.settling;
+        let unread = !minimized && (settling || !self.on_known_monitor(window));
         let Some(tracked) = self.windows.get_mut(&window) else {
             return;
         };
         if tracked.minimized == minimized {
             return;
         }
+        // Restored while the monitors are changing (Windows brings back
+        // what it minimized when their monitor went away) or onto a monitor
+        // that has not been read yet: its tile may be on such a monitor.
+        // It is placed once the monitors are read (`reconcile_minimized`).
+        if unread && tracked.mode == Mode::Tiled {
+            tracing::info!(
+                hwnd = window.id(),
+                exe = tracked.exe,
+                reason = if settling {
+                    "monitors changing"
+                } else {
+                    "monitor not read yet"
+                },
+                "Restored, placed once the monitors are read"
+            );
+            // While they are changing a read follows for sure; otherwise
+            // the window does not wait for one for long.
+            if !settling {
+                self.timers.set(RESTORE_TIMER, RESTORE_FALLBACK_MS);
+            }
+            return;
+        }
+        tracing::debug!(hwnd = window.id(), minimized, "Minimized or restored");
         tracked.minimized = minimized;
         if tracked.mode == Mode::Scratchpad {
             self.on_scratchpad_minimize(window, minimized);
@@ -3161,15 +3287,15 @@ impl Wm {
     /// Do the monitors still look as they did at the last
     /// [`Wm::refresh_monitors`]?
     pub fn monitors_unchanged(&self) -> bool {
-        let (mut monitors, cast) = self.read_monitors();
+        let (mut monitors, cast, _) = self.read_monitors();
         self.reserve_strips(&mut monitors);
         monitors == self.monitors && cast == self.cast_monitors
     }
 
-    /// Are some monitors still missing their device path (see
-    /// [`Monitor::has_device_path`])?
+    /// Are some monitors not identified yet, with only a GDI name standing
+    /// in for them (see [`Monitor::is_identified`])?
     pub fn monitor_ids_provisional(&self) -> bool {
-        self.monitors.iter().any(|m| !m.has_device_path())
+        self.monitors.iter().any(|m| !m.is_identified())
     }
 
     /// Display names of the connected monitors, e.g. for naming a scene.
@@ -3910,13 +4036,26 @@ impl Wm {
 
     /// Sets a layout on a monitor (current desktop), e.g. from the editor.
     pub fn set_layout_on(&mut self, monitor: &str, layout: &str) -> Result<(), String> {
-        if !self.monitors.iter().any(|m| m.id == monitor) {
+        // Scripts may still name a monitor by its device path, the
+        // identifier of earlier versions.
+        let Some(id) = self
+            .monitors
+            .iter()
+            .find(|m| {
+                refers_to(monitor, &m.id, &self.registry)
+                    || m.path
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(monitor))
+            })
+            .map(|m| m.id.clone())
+        else {
             return Err(format!("monitor `{monitor}` does not exist"));
-        }
+        };
         if self.config.layouts.get(layout).is_none() {
             return Err(format!("layout `{layout}` does not exist"));
         }
-        let key = (monitor.to_owned(), self.current_desktop());
+        let monitor = id.as_str();
+        let key = (id.clone(), self.current_desktop());
         self.set_layout(&key, layout);
         tracing::info!(monitor, layout, "Layout set");
         self.show_zones(&key, None);
@@ -4334,20 +4473,43 @@ impl Wm {
         let mut returned = false;
         let mut parked = std::mem::take(&mut self.parked);
         for (from, to) in returning {
-            let workspaces = parked.take(&from, |desktop, id| self.returns_to(&to, desktop, id));
-            for (desktop, workspace) in workspaces {
-                let here = desktop == current;
-                let windows = self.unpark_workspace((to.clone(), desktop), workspace);
-                returned |= here && windows;
+            // Windows minimized before the monitor went away (Windows does
+            // that when it disconnects) wait for it to come back, also those
+            // restored elsewhere in the meantime.
+            for tracked in self.windows.values_mut() {
+                for slot in [&mut tracked.slot, &mut tracked.home].into_iter().flatten() {
+                    if slot.key.0 == from {
+                        slot.key.0.clone_from(&to);
+                    }
+                }
             }
+            let workspaces = parked.take(&from, |desktop, id| {
+                self.returns_to(&to, desktop, id) || self.returns_later(desktop, id)
+            });
+            for (desktop, mut workspace) in workspaces {
+                let key = (to.clone(), desktop);
+                let later = self.keep_places(&key, &mut workspace);
+                let here = key.1 == current;
+                let windows = self.unpark_workspace(key, workspace);
+                returned |= here && (windows || later);
+            }
+            returned |= self.bring_home(&to, &current);
+            // Those return when they are restored: their own places are known.
+            returned |= self.windows.values().any(|t| {
+                t.mode == Mode::Tiled
+                    && t.slot
+                        .as_ref()
+                        .is_some_and(|s| s.key.0 == to && s.key.1 == current)
+            });
         }
         self.parked = parked;
         returned
     }
 
     /// Does a window of a parked workspace of `desktop` go back to
-    /// `monitor`? Not if it was closed, minimized or made floating, moved to
-    /// another desktop, or if it is on that monitor already.
+    /// `monitor`? Not if it was closed, minimized (see
+    /// [`Wm::returns_later`]) or made floating, moved to another desktop, or
+    /// if it is on that monitor already.
     fn returns_to(&self, monitor: &str, desktop: &str, id: WindowId) -> bool {
         let window = Window::from_id(id);
         self.windows
@@ -4356,6 +4518,197 @@ impl Wm {
             && self
                 .workspace_of(window)
                 .is_none_or(|key| key.1 == desktop && key.0 != monitor)
+    }
+
+    /// Is a window of a parked workspace of `desktop` minimized now, so
+    /// that it keeps its place there for when it is restored? Windows
+    /// minimizes the windows of a monitor that goes away, sometimes only
+    /// after they were moved to another one.
+    fn returns_later(&self, desktop: &str, id: WindowId) -> bool {
+        self.windows.get(&Window::from_id(id)).is_some_and(|t| {
+            t.mode == Mode::Tiled
+                && t.minimized
+                && t.slot.as_ref().is_none_or(|s| s.key.1 == desktop)
+        })
+    }
+
+    /// Windows restored elsewhere while the monitor of their tile was gone
+    /// (see `Tracked::home`) go back to that tile, now that the monitor is
+    /// back as `monitor`; minimized ones when they are restored. `true` if
+    /// windows of the desktop `current` are among them.
+    fn bring_home(&mut self, monitor: &str, current: &str) -> bool {
+        let homing: Vec<(Window, Slot)> = self
+            .windows
+            .iter()
+            .filter_map(|(window, t)| {
+                t.home
+                    .clone()
+                    .filter(|home| home.key.0 == monitor)
+                    .map(|home| (*window, home))
+            })
+            .collect();
+        let mut here = false;
+        for (window, home) in homing {
+            let Some(tracked) = self.windows.get_mut(&window) else {
+                continue;
+            };
+            tracked.home = None;
+            if tracked.mode != Mode::Tiled {
+                continue;
+            }
+            if tracked.minimized {
+                here |= home.key.1 == current;
+                tracked.slot = Some(home);
+                continue;
+            }
+            // Moved to another desktop in the meantime: it stays there.
+            if self
+                .workspace_of(window)
+                .is_some_and(|key| key.1 != home.key.1)
+            {
+                continue;
+            }
+            self.untile(window);
+            let id = window.id();
+            self.workspace_mut(&home.key);
+            let ws = self.workspaces.get_mut(&home.key).expect("just created");
+            if !ws.put_back(id, home.zone) {
+                ws.insert(id, Some(home.zone), None);
+            }
+            if window.is_maximized()
+                && let Some(batch) = &mut self.batch
+                && !batch.unmaximize.contains(&window)
+            {
+                batch.unmaximize.push(window);
+            }
+            self.apply(&home.key);
+            here |= home.key.1 == current;
+            tracing::info!(
+                hwnd = id,
+                monitor,
+                zone = home.zone,
+                "Back to the tile it was minimized from"
+            );
+        }
+        here
+    }
+
+    /// Takes the minimized windows out of a workspace that comes back as
+    /// `key`, so that they get their places in it back when they are
+    /// restored. `true` if there were any.
+    fn keep_places(&mut self, key: &WsKey, workspace: &mut Workspace) -> bool {
+        let minimized: Vec<WindowId> = workspace
+            .windows()
+            .into_iter()
+            .filter(|id| {
+                self.windows
+                    .get(&Window::from_id(*id))
+                    .is_some_and(|t| t.minimized)
+            })
+            .collect();
+        for &id in &minimized {
+            let zone = workspace.take_out(id);
+            if let Some(tracked) = self.windows.get_mut(&Window::from_id(id)) {
+                tracked.slot = zone.map(|zone| Slot {
+                    key: key.clone(),
+                    zone,
+                });
+            }
+        }
+        if !minimized.is_empty() {
+            tracing::info!(
+                monitor = key.0,
+                windows = minimized.len(),
+                "Minimized windows keep their places on the returning monitor"
+            );
+        }
+        !minimized.is_empty()
+    }
+
+    /// Minimized and restored windows as they are now, not as the events
+    /// said: restores wait while the monitors are changing (see
+    /// [`Wm::on_minimize`]), and events may still be on their way. Those
+    /// that are minimized now are taken out of their workspaces; the
+    /// restored ones are returned, to be placed once the workspaces of
+    /// returning monitors are back.
+    fn reconcile_minimized(&mut self) -> Vec<Window> {
+        let changed: Vec<(Window, bool)> = self
+            .windows
+            .iter()
+            .filter(|(_, t)| t.mode == Mode::Tiled)
+            .filter_map(|(window, t)| {
+                let now = window.is_minimized();
+                (now != t.minimized).then_some((*window, now))
+            })
+            .collect();
+        let mut restored = Vec::new();
+        for (window, minimized) in changed {
+            if minimized {
+                self.on_minimize(window, true);
+            } else if let Some(tracked) = self.windows.get_mut(&window) {
+                tracked.minimized = false;
+                restored.push(window);
+            }
+        }
+        if !restored.is_empty() {
+            tracing::info!(
+                windows = restored.len(),
+                "Restored while the monitors were changing, placed now"
+            );
+        }
+        restored
+    }
+
+    /// Places windows that were restored while the monitors were changing
+    /// (see [`Wm::reconcile_minimized`]): back to the tiles they were
+    /// minimized from, also on monitors that just came back. Those that
+    /// came back with the workspace of a returning monitor are there
+    /// already.
+    fn place_restored(&mut self, restored: Vec<Window>) {
+        if restored.is_empty() {
+            return;
+        }
+        for window in restored {
+            let Some(tracked) = self.windows.get(&window) else {
+                continue;
+            };
+            let exe = tracked.exe.clone();
+            let slot = tracked.slot.clone();
+            if self.workspace_of(window).is_some() {
+                if let Some(tracked) = self.windows.get_mut(&window) {
+                    tracked.slot = None;
+                }
+                tracing::info!(hwnd = window.id(), exe, "Restored, back with its monitor");
+                continue;
+            }
+            self.tile(window, None);
+            let placed = self.workspace_of(window);
+            let zone = placed
+                .as_ref()
+                .and_then(|key| self.workspaces.get(key))
+                .and_then(|ws| ws.zone_of(window.id()));
+            tracing::info!(
+                hwnd = window.id(),
+                exe,
+                slot = ?slot.map(|s| (s.key.0, s.zone)),
+                placed = ?placed.map(|key| key.0),
+                zone,
+                "Restored window placed"
+            );
+        }
+        // Windows restored them in some order; the one in the foreground is
+        // in front of its stack.
+        if let Some(window) = self.focused()
+            && let Some(key) = self.workspace_of(window)
+        {
+            let ws = self.workspaces.get_mut(&key).expect("exists");
+            if ws
+                .with_tree(window.id(), |tree, _, _| tree.activate(window.id()))
+                .unwrap_or(false)
+            {
+                self.apply(&key);
+            }
+        }
     }
 
     /// Puts a parked workspace back as `key` and takes its windows out of
@@ -4479,6 +4832,16 @@ impl Wm {
     }
 
     /// Workspace a window belongs to based on its position.
+    /// Is the window on a monitor that has been read? Windows puts windows
+    /// on a monitor that was just connected before Tessera hears of it.
+    fn on_known_monitor(&self, window: Window) -> bool {
+        let handle = monitor::handle_for_window(window);
+        self.monitors
+            .iter()
+            .chain(&self.cast_monitors)
+            .any(|m| m.handle == handle)
+    }
+
     fn key_for_window(&self, window: Window) -> WsKey {
         let handle = monitor::handle_for_window(window);
         let monitor = self
@@ -4761,7 +5124,7 @@ fn pair_monitors(old: &[Monitor], new: &[Monitor]) -> Vec<Option<usize>> {
         matched[i] = new.iter().enumerate().position(|(j, n)| {
             free(j)
                 && n.device == o.device
-                && (!o.has_device_path() || !n.has_device_path())
+                && (!o.is_identified() || !n.is_identified())
                 && !matches!((&o.model, &n.model), (Some(a), Some(b)) if a != b)
         });
     }
@@ -4860,6 +5223,7 @@ mod tests {
         Monitor {
             handle: Default::default(),
             id: id.into(),
+            path: Some(id).filter(|id| *id != device).map(Into::into),
             name: id.into(),
             model: model.map(Into::into),
             device: device.into(),
@@ -4867,6 +5231,7 @@ mod tests {
             work_area: TILE,
             dpi: 96,
             primary: false,
+            internal: false,
             cast: false,
             cast_only: false,
         }
@@ -4919,5 +5284,22 @@ mod tests {
         let same = monitor(r"\\.\DISPLAY2", r"\\.\DISPLAY2", Some("DELD12C"));
         let matched = pair_monitors(std::slice::from_ref(&same), std::slice::from_ref(&wide));
         assert_eq!(matched, vec![Some(0)]);
+    }
+
+    /// Right after docking, the serial number is guessed from the model;
+    /// once the device path is known it turns out to be another unit of
+    /// that model. The monitor gets the right identifier, and the setup is
+    /// the same.
+    #[test]
+    fn a_serial_number_guessed_wrong_is_a_new_identifier() {
+        let guessed = monitor("DISPLAY#DELD12C#A", r"\\.\DISPLAY2", Some("DELD12C"));
+        let mut known = monitor("DISPLAY#DELD12C#B", r"\\.\DISPLAY2", Some("DELD12C"));
+        known.path = Some(WIDE_PATH.into());
+        let panel = monitor(PANEL_PATH, r"\\.\DISPLAY1", Some("BOE0B44"));
+        let before = [guessed, panel.clone()];
+        let after = [known, panel];
+        let matched = pair_monitors(&before, &after);
+        assert_eq!(matched, vec![Some(0), Some(1)]);
+        assert!(!came_or_went(&matched, after.len()));
     }
 }

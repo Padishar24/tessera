@@ -73,6 +73,14 @@ clock_command = ""
 # "shift", "ctrl", "alt" or "always".
 modifier = "shift"
 
+# Docking, closing the lid and waking up make Windows report several
+# changes of the displays in a row. Tessera reads the monitors once it has
+# been quiet for `settle_ms` milliseconds. A monitor that Windows does not
+# identify yet is read again every second for `identify_seconds`.
+[displays]
+settle_ms = 500
+identify_seconds = 15
+
 # Private windows, hidden while the screen is shared (e.g. in Teams) and
 # back when it ends. Nothing is hidden until windows are listed below.
 [privacy]

@@ -1,38 +1,53 @@
 //! Monitors with a stable identifier.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::mem::size_of;
 
 use tessera_core::geometry::Rect;
-use tessera_core::monitor_id::{MonitorKey, model_of};
+use tessera_core::monitor_id::{
+    MonitorKey, RegisteredMonitor, Reported, edid_serial, model_of, stable_ids,
+};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MONITORINFOEXW, MonitorFromWindow,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_BINARY, RegCloseKey, RegEnumKeyExW,
+    RegGetValueW, RegOpenKeyExW,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING, PWSTR};
 
 use crate::window::Window;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitor {
     pub handle: HMONITOR,
-    /// Device path of the monitor; stays the same across reboots as long as it is
-    /// connected to the same port. Falls back to the GDI name.
+    /// Identifies the physical monitor: by the serial number of its EDID,
+    /// the same on every port, or else by its device path (see
+    /// [`tessera_core::monitor_id::stable_ids`]). Only the GDI name while
+    /// neither is known.
     pub id: String,
+    /// Device path as Windows reports it; depends on the port. `None`
+    /// right after docking and at times for the laptop panel.
+    pub path: Option<String>,
     /// Display name, e.g. `DELL U2720Q`.
     pub name: String,
     /// Model code from the EDID, e.g. `DELD12C`; recognizes the monitor
-    /// when its device path changes (other port or dock) or is not known
-    /// yet (see [`tessera_core::monitor_id`]).
+    /// when its identifier changes (another port without a serial number)
+    /// or is not known yet (see [`tessera_core::monitor_id`]).
     pub model: Option<String>,
     /// GDI device name, e.g. `\\.\DISPLAY1`.
     pub device: String,
@@ -40,6 +55,8 @@ pub struct Monitor {
     pub work_area: Rect,
     pub dpi: u32,
     pub primary: bool,
+    /// The built-in panel of a laptop.
+    pub internal: bool,
     /// Shown on a Miracast receiver, alone or duplicated on a screen of
     /// its own: what is on it can be seen by others.
     pub cast: bool,
@@ -56,9 +73,9 @@ impl Monitor {
         }
     }
 
-    /// Is [`Monitor::id`] the device path? Right after docking, Windows
-    /// may not report it yet; the GDI name then stands in.
-    pub fn has_device_path(&self) -> bool {
+    /// Is the monitor identified, i.e. is [`Monitor::id`] more than the
+    /// GDI name that stands in for it?
+    pub fn is_identified(&self) -> bool {
         self.id != self.device
     }
 }
@@ -70,6 +87,8 @@ struct TargetInfo {
     path: String,
     name: String,
     model: Option<String>,
+    /// The laptop's own panel.
+    internal: bool,
     /// One of its targets is a Miracast receiver.
     cast: bool,
     /// All of its targets are.
@@ -78,13 +97,17 @@ struct TargetInfo {
 
 impl TargetInfo {
     /// A source shown on two targets (duplicated): the identity of the
-    /// real monitor wins, so that it stays the same while a cast runs.
+    /// real monitor wins over a cast, and that of the laptop's own panel
+    /// over a projector, so that it stays the same while a presentation
+    /// runs. Otherwise the one Windows reports a device path for, and of
+    /// two such always the same one.
     fn merge(self, other: TargetInfo) -> TargetInfo {
         let (cast, cast_only) = (self.cast || other.cast, self.cast_only && other.cast_only);
-        let keep = if self.cast_only && !other.cast_only {
-            other
-        } else {
-            self
+        let rank = |t: &TargetInfo| (!t.cast_only, t.internal, !t.path.is_empty());
+        let keep = match rank(&other).cmp(&rank(&self)) {
+            Ordering::Greater => other,
+            Ordering::Equal if other.path < self.path => other,
+            _ => self,
         };
         TargetInfo {
             cast,
@@ -94,8 +117,24 @@ impl TargetInfo {
     }
 }
 
+/// Output technologies of a laptop's own panel.
+fn is_internal(technology: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
+    [
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+    ]
+    .contains(&technology)
+}
+
 /// All active monitors, the primary one first, then from left to right.
 pub fn enumerate() -> Vec<Monitor> {
+    enumerate_with(&registered())
+}
+
+/// [`enumerate`] with the monitors from [`registered`].
+pub fn enumerate_with(registry: &[RegisteredMonitor]) -> Vec<Monitor> {
     unsafe extern "system" fn collect(
         monitor: HMONITOR,
         _: HDC,
@@ -119,8 +158,117 @@ pub fn enumerate() -> Vec<Monitor> {
         .into_iter()
         .filter_map(|h| describe(h, &names))
         .collect();
+    let reported: Vec<Reported<'_>> = monitors
+        .iter()
+        .map(|m| Reported {
+            path: m.path.as_deref(),
+            model: m.model.as_deref(),
+            device: &m.device,
+        })
+        .collect();
+    let ids = stable_ids(&reported, registry);
+    for (monitor, id) in monitors.iter_mut().zip(ids) {
+        monitor.id = id;
+    }
     monitors.sort_by_key(|m| (!m.primary, m.rect.x, m.rect.y));
     monitors
+}
+
+/// Registry key with one subkey per model and below that one per port
+/// (instance), each with the EDID under `Device Parameters`.
+const DISPLAY_DEVICES: &str = r"SYSTEM\CurrentControlSet\Enum\DISPLAY";
+
+/// Every monitor Windows has seen, on every port, with the serial number
+/// of its EDID.
+pub fn registered() -> Vec<RegisteredMonitor> {
+    let mut found = Vec::new();
+    let Some(root) = RegKey::open(HKEY_LOCAL_MACHINE, DISPLAY_DEVICES) else {
+        return found;
+    };
+    for model in root.subkeys() {
+        let Some(instances) = RegKey::open(root.0, &model) else {
+            continue;
+        };
+        for instance in instances.subkeys() {
+            let edid = instances.binary(&format!(r"{instance}\Device Parameters"), "EDID");
+            let serial = edid.as_deref().and_then(edid_serial);
+            found.push(RegisteredMonitor::new(&model, &instance, serial));
+        }
+    }
+    found
+}
+
+/// An open registry key, closed on drop.
+struct RegKey(HKEY);
+
+impl RegKey {
+    fn open(parent: HKEY, path: &str) -> Option<Self> {
+        let mut key = HKEY::default();
+        // SAFETY: the result is written to a local handle, closed in Drop.
+        let opened = unsafe {
+            RegOpenKeyExW(parent, &HSTRING::from(path), Some(0), KEY_READ, &mut key).is_ok()
+        };
+        opened.then_some(Self(key))
+    }
+
+    /// Names of the subkeys.
+    fn subkeys(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        // Key names have at most 255 characters.
+        let mut buf = [0u16; 256];
+        for index in 0.. {
+            let mut len = buf.len() as u32;
+            // SAFETY: the buffer and its length in characters match.
+            let result = unsafe {
+                RegEnumKeyExW(
+                    self.0,
+                    index,
+                    Some(PWSTR(buf.as_mut_ptr())),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if result.is_err() {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+        names
+    }
+
+    /// A binary value of the subkey `subkey`.
+    fn binary(&self, subkey: &str, value: &str) -> Option<Vec<u8>> {
+        // EDIDs have 128 bytes per block, rarely more than four.
+        let mut data = vec![0u8; 1024];
+        let mut size = data.len() as u32;
+        // SAFETY: the buffer and its size in bytes match.
+        let read = unsafe {
+            RegGetValueW(
+                self.0,
+                &HSTRING::from(subkey),
+                &HSTRING::from(value),
+                RRF_RT_REG_BINARY,
+                None,
+                Some(data.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+            .is_ok()
+        };
+        read.then(|| {
+            data.truncate(size as usize);
+            data
+        })
+    }
+}
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: opened by `RegKey::open`, closed only here.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
 }
 
 /// The monitor on which most of the window lies.
@@ -150,21 +298,20 @@ fn describe(handle: HMONITOR, names: &HashMap<String, TargetInfo>) -> Option<Mon
 
     let to_rect = |r: RECT| Rect::from_ltrb(r.left, r.top, r.right, r.bottom);
     let target = names.get(&device).cloned().unwrap_or_default();
-    let id = if target.path.is_empty() {
-        device.clone()
-    } else {
-        target.path
-    };
+    let path = Some(target.path).filter(|p| !p.is_empty());
     let name = if target.name.is_empty() {
         device.clone()
     } else {
         target.name
     };
-    let model = target.model.or_else(|| model_of(&id).map(str::to_owned));
-    let (cast, cast_only) = (target.cast, target.cast_only);
+    let model = target
+        .model
+        .or_else(|| path.as_deref().and_then(model_of).map(str::to_owned));
     Some(Monitor {
         handle,
-        id,
+        // Set by `enumerate_with`, which knows all monitors.
+        id: device.clone(),
+        path,
         name,
         model,
         rect: to_rect(info.monitorInfo.rcMonitor),
@@ -172,8 +319,9 @@ fn describe(handle: HMONITOR, names: &HashMap<String, TargetInfo>) -> Option<Mon
         dpi,
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
         device,
-        cast,
-        cast_only,
+        internal: target.internal,
+        cast: target.cast,
+        cast_only: target.cast_only,
     })
 }
 
@@ -222,8 +370,9 @@ fn display_config_names() -> HashMap<String, TargetInfo> {
             }
             // From the path itself: the name of a receiver that was just
             // connected may not be known yet.
-            let miracast =
-                path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST;
+            let technology = path.targetInfo.outputTechnology;
+            let miracast = technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST;
+            let internal = is_internal(technology);
             let info = if DisplayConfigGetDeviceInfo(&mut target.header) == ERROR_SUCCESS.0 as i32 {
                 let edid_valid = target.flags.Anonymous.value & EDID_IDS_VALID != 0;
                 TargetInfo {
@@ -231,11 +380,13 @@ fn display_config_names() -> HashMap<String, TargetInfo> {
                     name: wide_to_string(&target.monitorFriendlyDeviceName),
                     model: edid_valid
                         .then(|| model_code(target.edidManufactureId, target.edidProductCodeId)),
+                    internal,
                     cast: miracast,
                     cast_only: miracast,
                 }
             } else {
                 TargetInfo {
+                    internal,
                     cast: miracast,
                     cast_only: miracast,
                     ..TargetInfo::default()
@@ -278,9 +429,33 @@ mod tests {
             path: path.into(),
             name: path.into(),
             model: None,
+            internal: false,
             cast: miracast,
             cast_only: miracast,
         }
+    }
+
+    #[test]
+    fn a_duplicated_laptop_panel_keeps_its_identity() {
+        let panel = TargetInfo {
+            internal: true,
+            ..target("z laptop", false)
+        };
+        let projector = target("a projector", false);
+        for merged in [
+            panel.clone().merge(projector.clone()),
+            projector.clone().merge(panel.clone()),
+        ] {
+            assert_eq!(merged.path, "z laptop");
+        }
+        // Two external monitors: always the same one, whichever comes first.
+        let other = target("b monitor", false);
+        assert_eq!(projector.clone().merge(other.clone()).path, "a projector");
+        assert_eq!(other.clone().merge(projector.clone()).path, "a projector");
+        // Not one whose path Windows does not report yet.
+        let unknown = target("", false);
+        assert_eq!(unknown.clone().merge(other.clone()).path, "b monitor");
+        assert_eq!(other.merge(unknown).path, "b monitor");
     }
 
     #[test]

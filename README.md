@@ -85,6 +85,7 @@ Windows you maximize yourself stay maximized and return to their tile when resto
 - `config.toml`:
   - Gaps, colors, the key that shows the zones while dragging
   - The task bar (`[taskbar]`, see below)
+  - When the monitors are read after docking, closing the lid or waking up (`[displays]`)
   - Keyboard shortcuts (`"win+alt+h" = "focus left"`)
   - Window rules (`[[rules]]` with `exe`, `class` or `title` → `ignore`, `float` or `zone`)
   - Scratchpads (`[[scratchpads]]`, see below)
@@ -97,11 +98,18 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   Each change is written to `config.toml` right away, only that key, with your comments kept;
   Tessera applies it at once. Shortcuts have their own window (below), layouts the zone
   editor; rules and scratchpads stay in the file.
+- A monitor that has a serial number in its EDID (most external monitors do) is recognized by
+  it, on whichever dock or port it is connected: its layout, zone modes, windows and scenes
+  follow it. Other monitors, like most laptop panels, are recognized by their port, or by their
+  model while it is the only one of its kind. What earlier versions saved per port is taken
+  over the first time the monitor is seen.
 - When a monitor is disconnected (undocking, standby), its windows move to the primary
   monitor. When it is connected again, they return to it, into their zones and stacks, on
-  every virtual desktop; an automatic scene (see below) is then not applied over them. This
-  memory lasts as long as Tessera runs. A monitor that only shows up under another name for a
-  while, like the laptop panel while the lid is closed, counts as connected all along.
+  every virtual desktop; an automatic scene (see below) is then not applied over them. The
+  same goes for the windows Windows minimizes when their monitor is disconnected, whether
+  they stay minimized until it is back or you restore them on another monitor meanwhile.
+  This memory lasts as long as Tessera runs. A monitor that only shows up under another name
+  for a while, like the laptop panel while the lid is closed, counts as connected all along.
 - A tiled window that you minimize returns to its place when you restore it: same zone, same
   split and size, same position in its stack, unless that zone was rearranged in the meantime.
 - `state.json` remembers the layout and pause state per monitor and desktop, the mode of each

@@ -61,6 +61,58 @@ impl SavedState {
             .find(|w| w.monitor == monitor && w.desktop == desktop)
     }
 
+    /// Takes over what was saved for the monitor that is now identified as
+    /// `id` under other identifiers that `refers` to it: its device paths
+    /// on other ports, from before monitors were identified by their serial
+    /// number. Per desktop one entry is kept, under `id`: one saved as `id`
+    /// already, else the one from the port the monitor is on now (`path`),
+    /// else one with windows, else the first. The others are dropped.
+    /// Returns how many entries were renamed.
+    pub fn adopt(&mut self, id: &str, path: Option<&str>, refers: impl Fn(&str) -> bool) -> usize {
+        let mut desktops: Vec<String> = self
+            .workspaces
+            .iter()
+            .filter(|w| refers(&w.monitor))
+            .map(|w| w.desktop.clone())
+            .collect();
+        desktops.sort_unstable();
+        desktops.dedup();
+        let mut renamed = 0;
+        for desktop in desktops {
+            let candidates: Vec<usize> = (0..self.workspaces.len())
+                .filter(|&i| {
+                    let w = &self.workspaces[i];
+                    w.desktop == desktop && refers(&w.monitor)
+                })
+                .collect();
+            let rank = |i: usize| {
+                let w = &self.workspaces[i];
+                (
+                    w.monitor == id,
+                    path.is_some_and(|p| w.monitor.eq_ignore_ascii_case(p)),
+                    !w.windows.is_empty(),
+                )
+            };
+            // The first of the best ones.
+            let best = candidates
+                .iter()
+                .copied()
+                .rev()
+                .max_by_key(|&i| rank(i))
+                .expect("at least one per desktop");
+            if self.workspaces[best].monitor != id {
+                id.clone_into(&mut self.workspaces[best].monitor);
+                renamed += 1;
+            }
+            for i in candidates.into_iter().rev() {
+                if i != best {
+                    self.workspaces.remove(i);
+                }
+            }
+        }
+        renamed
+    }
+
     /// Where a matching window last was. The entry is consumed so that
     /// multiple windows of the same program each get their own place back.
     /// Same title takes precedence.
@@ -202,6 +254,71 @@ mod tests {
         assert_eq!(zone(&mut state, "M", "code.exe", "new"), Some(0));
         assert_eq!(zone(&mut state, "M", "code.exe", "a"), None);
         assert_eq!(zone(&mut state, "X", "code.exe", "a"), None);
+    }
+
+    #[test]
+    fn a_monitor_takes_over_what_was_saved_for_it_on_other_ports() {
+        use crate::monitor_id::{RegisteredMonitor, refers_to};
+        let registry = vec![
+            RegisteredMonitor::new("DELD12C", "4&3157e5c&2&UID24648", Some("GSR6KK3".into())),
+            RegisteredMonitor::new("DELD12C", "4&3157e5c&2&UID8263", Some("GSR6KK3".into())),
+            RegisteredMonitor::new(
+                "DELA07B",
+                "4&3157e5c&2&UID12615",
+                Some("0FFXD48E3DGL".into()),
+            ),
+        ];
+        let (old_port, this_port, other) = (
+            registry[0].path.as_str(),
+            registry[1].path.as_str(),
+            registry[2].path.as_str(),
+        );
+        let entry = |monitor: &str, desktop: &str, windows: Vec<SavedWindow>| SavedWorkspace {
+            monitor: monitor.into(),
+            desktop: desktop.into(),
+            layout: "single".into(),
+            windows,
+            ..Default::default()
+        };
+        let wide = "DISPLAY#DELD12C#GSR6KK3";
+        let refers = |stored: &str| refers_to(stored, wide, &registry);
+        // As state.json had it, sorted by identifier: the Dell from two dock
+        // outputs, the stale and empty entry first.
+        let mut state = SavedState {
+            workspaces: vec![
+                entry(other, "d1", vec![saved("chrome.exe", "mail", 0)]),
+                entry(old_port, "d1", vec![]),
+                entry(old_port, "d2", vec![saved("code.exe", "notes", 0)]),
+                entry(this_port, "d1", vec![saved("claude.exe", "Claude", 1)]),
+            ],
+        };
+        assert_eq!(state.adopt(wide, Some(this_port), refers), 2);
+        let summary: Vec<(&str, &str, usize)> = state
+            .workspaces
+            .iter()
+            .map(|w| (w.monitor.as_str(), w.desktop.as_str(), w.windows.len()))
+            .collect();
+        assert_eq!(
+            summary,
+            [(other, "d1", 1), (wide, "d2", 1), (wide, "d1", 1)]
+        );
+        assert_eq!(
+            state.workspace(wide, "d1").unwrap().windows[0].exe,
+            "claude.exe"
+        );
+        // Nothing left to take over.
+        assert_eq!(state.adopt(wide, Some(this_port), refers), 0);
+
+        // On a port without an entry of its own: the one with windows.
+        let mut state = SavedState {
+            workspaces: vec![
+                entry(old_port, "d1", vec![]),
+                entry(this_port, "d1", vec![saved("claude.exe", "Claude", 1)]),
+            ],
+        };
+        assert_eq!(state.adopt(wide, None, refers), 1);
+        assert_eq!(state.workspaces.len(), 1);
+        assert_eq!(state.workspaces[0].windows.len(), 1);
     }
 
     #[test]

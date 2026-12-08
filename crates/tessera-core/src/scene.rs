@@ -32,7 +32,7 @@ pub struct Scene {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneMonitor {
-    /// Stable monitor identifier (device path).
+    /// Stable monitor identifier (see [`crate::monitor_id`]).
     pub id: String,
     /// Display name, for people reading the file.
     pub name: String,
@@ -126,6 +126,14 @@ impl Scenes {
         let before = self.scenes.len();
         self.scenes.retain(|s| s.name != name);
         self.scenes.len() != before
+    }
+
+    /// Replaces the stored monitor identifiers, e.g. by those the monitors
+    /// have today.
+    pub fn map_monitor_ids(&mut self, map: impl Fn(&str) -> String) {
+        for monitor in self.scenes.iter_mut().flat_map(|s| &mut s.monitors) {
+            monitor.id = map(&monitor.id);
+        }
     }
 
     /// The first `auto` scene for exactly these monitors, with its monitor
