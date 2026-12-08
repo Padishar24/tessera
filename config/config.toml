@@ -81,6 +81,21 @@ modifier = "shift"
 settle_ms = 500
 identify_seconds = 15
 
+# What Tessera remembers of your arrangement, kept in placement.json for
+# every combination of monitors it has seen.
+# "session": windows go back to a monitor that comes back while Tessera
+# runs. "disk": also after a restart - when monitors are connected, windows
+# go where they were the last time exactly these monitors were connected,
+# and a window you open again goes where it was when you closed it.
+[restore]
+memory = "session"
+
+# When a scene marked `auto` is applied by itself: "on-connect" whenever
+# exactly its monitors are connected, "new-setup" only to monitors Tessera
+# has not arranged together before (best with memory = "disk"), "never".
+[scenes]
+auto_apply = "on-connect"
+
 # Private windows, hidden while the screen is shared (e.g. in Teams) and
 # back when it ends. Nothing is hidden until windows are listed below.
 [privacy]

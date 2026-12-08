@@ -29,6 +29,8 @@ pub struct Config {
     pub taskbar: TaskBar,
     pub drag: Drag,
     pub displays: Displays,
+    pub restore: Restore,
+    pub scenes: SceneSettings,
     /// Windows hidden while the screen is shared.
     pub privacy: PrivacyConfig,
     /// Key combination → action, e.g. `"win+alt+h" = "focus left"`.
@@ -229,6 +231,43 @@ impl Default for Displays {
             identify_seconds: 15,
         }
     }
+}
+
+/// What Tessera remembers of the arrangement (see [`crate::placement`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Restore {
+    pub memory: Memory,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Memory {
+    /// Windows return to a monitor that comes back while Tessera runs.
+    #[default]
+    Session,
+    /// Also after a restart: when monitors are connected, their windows go
+    /// where they were the last time exactly these monitors were connected,
+    /// and a window that is opened again goes where it was closed.
+    Disk,
+}
+
+/// When scenes marked `auto` are applied by themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SceneSettings {
+    pub auto_apply: AutoApply,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoApply {
+    /// Whenever exactly the scene's monitors are connected.
+    #[default]
+    OnConnect,
+    /// Only to monitors that Tessera has not arranged together before.
+    NewSetup,
+    Never,
 }
 
 /// Color in the format `#rrggbb`.
@@ -551,6 +590,21 @@ height = 4
             ),
             Err(ConfigError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn memory_and_automatic_scenes_keep_the_old_behaviour_by_default() {
+        let builtin = LoadedConfig::builtin().config;
+        assert_eq!(builtin.restore.memory, Memory::Session);
+        assert_eq!(builtin.scenes.auto_apply, AutoApply::OnConnect);
+        let loaded = LoadedConfig::parse(
+            "[restore]\nmemory = \"disk\"\n\n[scenes]\nauto_apply = \"new-setup\"\n",
+        )
+        .unwrap()
+        .config;
+        assert_eq!(loaded.restore.memory, Memory::Disk);
+        assert_eq!(loaded.scenes.auto_apply, AutoApply::NewSetup);
+        assert!(LoadedConfig::parse("[scenes]\nauto_apply = \"always\"\n").is_err());
     }
 
     #[test]

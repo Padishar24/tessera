@@ -54,9 +54,16 @@ pub fn layouts_file_for(config: &Path) -> PathBuf {
     config.with_file_name("layouts.toml")
 }
 
-/// `state.json` (state across restarts) lives next to `config.toml`.
+/// `state.json`, what versions before 1.12 kept across restarts, lives next
+/// to `config.toml`. It is read once, when there is no `placement.json` yet.
 pub fn state_file_for(config: &Path) -> PathBuf {
     config.with_file_name("state.json")
+}
+
+/// `placement.json` (the arrangements of every monitor setup, see
+/// [`tessera_core::placement`]) lives next to `config.toml`.
+pub fn placement_file_for(config: &Path) -> PathBuf {
+    config.with_file_name("placement.json")
 }
 
 /// Writes `content` to `path` via a temporary file next to it: a crash or

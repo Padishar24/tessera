@@ -86,6 +86,8 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   - Gaps, colors, the key that shows the zones while dragging
   - The task bar (`[taskbar]`, see below)
   - When the monitors are read after docking, closing the lid or waking up (`[displays]`)
+  - What Tessera remembers of your arrangement (`[restore]`) and when automatic scenes apply
+    (`[scenes]`), see below
   - Keyboard shortcuts (`"win+alt+h" = "focus left"`)
   - Window rules (`[[rules]]` with `exe`, `class` or `title` → `ignore`, `float` or `zone`)
   - Scratchpads (`[[scratchpads]]`, see below)
@@ -94,7 +96,8 @@ Windows you maximize yourself stay maximized and return to their tile when resto
 - Both files are **reloaded automatically** when you save them. If there is an error, the
   previous configuration stays active and a message appears.
 - **Tray menu → Settings** (or `tessera settings`, action `open-settings`) changes the general
-  options in a window: tiling, default layout, gaps, colors, the task bar and the drag key.
+  options in a window: tiling, default layout, gaps, colors, the task bar, the drag key and
+  what happens when monitors come and go.
   Each change is written to `config.toml` right away, only that key, with your comments kept;
   Tessera applies it at once. Shortcuts have their own window (below), layouts the zone
   editor; rules and scratchpads stay in the file.
@@ -108,13 +111,24 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   every virtual desktop; an automatic scene (see below) is then not applied over them. The
   same goes for the windows Windows minimizes when their monitor is disconnected, whether
   they stay minimized until it is back or you restore them on another monitor meanwhile.
-  This memory lasts as long as Tessera runs. A monitor that only shows up under another name
-  for a while, like the laptop panel while the lid is closed, counts as connected all along.
+  A monitor that only shows up under another name for a while, like the laptop panel while
+  the lid is closed, counts as connected all along.
 - A tiled window that you minimize returns to its place when you restore it: same zone, same
   split and size, same position in its stack, unless that zone was rearranged in the meantime.
-- `state.json` remembers the layout and pause state per monitor and desktop, the mode of each
-  zone, and each window's zone and stack. After a restart, windows land back in their zones,
-  and stacks form again with their windows in the same order and the same one in front.
+- `placement.json` remembers, for every combination of monitors Tessera has seen, the layout
+  and pause state per monitor and desktop, the mode of each zone, and each window's zone and
+  stack, minimized windows included. After a restart, windows land back in their zones, and
+  stacks form again with their windows in the same order and the same one in front. A window
+  that is not open keeps its place there for when it opens again, up to 20 per monitor and
+  desktop. The laptop panel alone can be arranged differently from the laptop next to two monitors. What
+  earlier versions kept in `state.json` is taken over once; the file stays for them.
+- `memory = "disk"` under `[restore]` (settings window: Remember the arrangement) uses this
+  also when monitors come and go: when monitors are connected, windows go where they were the
+  last time exactly these monitors were connected, also after Tessera or Windows was
+  restarted in between, and a window you close and open again (or that its program hides and
+  shows) goes back into the zone it was in, if it opens on the same monitor. Windows are
+  matched by program, so two windows of the same program can swap places. The default,
+  `"session"`, brings windows back to a monitor only while Tessera runs.
 
 ### Window hints
 
@@ -245,7 +259,10 @@ with `--launch` also starts programs that have no window yet when it is applied 
 apps); their windows land in their zones when they appear within a minute. Only such scenes
 save the full paths of the programs, which starting them needs. Scenes are stored in
 `scenes.toml` next to `config.toml`, where you can also switch `auto` on or off, and `launch`
-off.
+off. `auto_apply` under `[scenes]` says when automatic scenes apply: `"on-connect"` whenever
+exactly their monitors are connected (the default), `"new-setup"` only to monitors that
+Tessera has not arranged together before, so that what you arranged since wins (best with
+`memory = "disk"`), or `"never"`.
 
 ### Miracast screens
 

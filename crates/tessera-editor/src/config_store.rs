@@ -67,12 +67,15 @@ pub fn bind(
 }
 
 /// The sections the settings window shows.
-const OPTION_SECTIONS: [&str; 6] = [
+const OPTION_SECTIONS: [&str; 9] = [
     "general",
     "gaps",
     "appearance",
     "taskbar",
     "drag",
+    "displays",
+    "restore",
+    "scenes",
     "privacy",
 ];
 
@@ -497,6 +500,29 @@ mod tests {
         // Comments stay where they were. (CI checks the files out with CRLF.)
         let text = text.replace("\r\n", "\n");
         assert!(text.contains("# Tile new windows automatically.\nauto_tile = false"));
+    }
+
+    #[test]
+    fn monitor_options_are_written_into_their_sections() {
+        use tessera_core::config::{AutoApply, Memory};
+        let before = config_of(DEFAULT_CONFIG);
+        let mut after = before.clone();
+        after.restore.memory = Memory::Disk;
+        after.scenes.auto_apply = AutoApply::NewSetup;
+        after.displays.settle_ms = 800;
+        let text = set_options(DEFAULT_CONFIG, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(config_of(&text), after);
+        let text = text.replace("\r\n", "\n");
+        assert!(text.contains("[restore]\nmemory = \"disk\"\n"));
+        assert!(text.contains("[scenes]\nauto_apply = \"new-setup\"\n"));
+        assert!(text.contains("settle_ms = 800\n"));
+        // A file from before these sections existed gets them.
+        let text = "[gaps]\ninner = 4\n";
+        let before = config_of(text);
+        let mut after = before.clone();
+        after.restore.memory = Memory::Disk;
+        let saved = set_options(text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(saved, "[gaps]\ninner = 4\n\n[restore]\nmemory = \"disk\"\n");
     }
 
     #[test]

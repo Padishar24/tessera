@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tessera_core::action::{Action, Cycle, Direction, Resize};
-use tessera_core::config::LoadedConfig;
+use tessera_core::config::{LoadedConfig, Memory};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
@@ -16,6 +16,7 @@ use tessera_core::monitor_id::{
 };
 use tessera_core::nav;
 use tessera_core::parked::Parked;
+use tessera_core::placement::{self, LiveWindow, PlacementStore, setup_key};
 use tessera_core::privacy::{self, HideMode};
 use tessera_core::rules::{RuleEffect, WindowProps};
 use tessera_core::scene::{Scene as SavedScene, SceneMonitor, SceneWindow};
@@ -89,6 +90,10 @@ const INDICATOR_CHECK_MS: u32 = 5000;
 /// read (see [`Wm::on_minimize`]), but no longer than this.
 const RESTORE_TIMER: usize = 10;
 const RESTORE_FALLBACK_MS: u32 = 3000;
+/// A monitor setup is remembered once it has lasted this long: when the
+/// monitors of a dock come or go one after the other, the setups in between
+/// last only a moment.
+const SETUP_SETTLED: Duration = Duration::from_secs(10);
 
 /// Entries of the menu of a task bar entry; desktops and monitors are
 /// numbered from their base.
@@ -345,8 +350,18 @@ pub struct Wm {
     bars: Vec<BarSlot>,
     /// Window whose border is currently colored.
     border: Option<Window>,
-    /// State from the last run, consumed when windows are inserted.
+    /// What windows may claim when they are tiled for the first time: the
+    /// places remembered for the current setup that no open window holds
+    /// (see [`PlacementStore::claimable`]), and those of windows closed
+    /// since. Consumed when windows are inserted.
     saved: SavedState,
+    /// The arrangements of every monitor setup seen (`placement.json`).
+    store: PlacementStore,
+    /// The connected monitors' identifiers, sorted, while all of them are
+    /// identified.
+    setup: Option<Vec<String>>,
+    /// When `setup` became the current one.
+    setup_since: Instant,
     /// Stacks of the last run that are forming again.
     restored_stacks: RestoredStacks<WsKey>,
     /// Workspaces of monitors that are not connected, by desktop; they
@@ -451,6 +466,9 @@ impl Wm {
             bars: Vec::new(),
             border: None,
             saved: SavedState::default(),
+            store: PlacementStore::default(),
+            setup: None,
+            setup_since: Instant::now(),
             restored_stacks: RestoredStacks::default(),
             parked: Parked::default(),
             monitor_models: HashMap::new(),
@@ -610,6 +628,8 @@ impl Wm {
                     .cloned()
                     .collect();
                 self.parked.forget_desktop(&removed);
+                self.store.forget_desktop(&removed);
+                self.saved.workspaces.retain(|w| w.desktop != removed);
                 if let Some(session) = &self.privacy
                     && session.desktop.as_deref() == Some(removed.as_str())
                 {
@@ -642,24 +662,27 @@ impl Wm {
         }
     }
 
-    /// Take over the state from the last run (before the windows are inserted).
-    pub fn restore_state(&mut self, mut state: SavedState) {
+    /// Takes over what the last runs remembered (before the windows are
+    /// inserted).
+    pub fn restore_placement(&mut self, mut store: PlacementStore) {
         // Saved under a GDI name that stood in for a monitor: those names
         // go to whichever monitor Windows enumerates first, so they tell
         // nothing about which one it was.
-        state.workspaces.retain(|w| !w.monitor.starts_with(r"\\.\"));
-        self.saved = state;
+        store.drop_entries(|monitor| monitor.starts_with(r"\\.\"));
+        self.store = store;
         self.adopt_saved();
+        self.enter_setup(true);
     }
 
     /// What the last runs saved for the connected monitors under other
     /// identifiers (their device paths from before monitors were identified
     /// by serial number) is taken over under the identifiers they have now.
     fn adopt_saved(&mut self) {
-        let (saved, registry) = (&mut self.saved, &self.registry);
+        let (store, saved, registry) = (&mut self.store, &mut self.saved, &self.registry);
         for m in self.monitors.iter().filter(|m| m.is_identified()) {
             let refers = |stored: &str| refers_to(stored, &m.id, registry);
-            let renamed = saved.adopt(&m.id, m.path.as_deref(), refers);
+            let renamed = store.adopt(&m.id, m.path.as_deref(), refers)
+                + saved.adopt(&m.id, m.path.as_deref(), refers);
             if renamed > 0 {
                 tracing::info!(
                     monitor = m.id,
@@ -676,80 +699,247 @@ impl Wm {
         current_id(stored, &self.registry)
     }
 
-    /// Current state for saving. Workspaces that were not created in this
-    /// run (e.g. disconnected monitor) are kept.
-    pub fn saved_state(&self) -> SavedState {
-        // A monitor whose EDID is known but whose device path is not yet
-        // (right after docking, the laptop panel while the lid is closed)
-        // only has a stand-in name, under which nothing is ever looked up:
-        // its workspace is saved under the identifier it was saved under
-        // before, if that is clear, and otherwise not until the path is
-        // known.
-        let stand_in = |monitor: &str| {
-            self.monitors
-                .iter()
-                .any(|m| m.id == monitor && !m.is_identified() && m.model.is_some())
-        };
-        let saved_as = |monitor: &String, desktop: &str| {
-            if !stand_in(monitor) {
-                return Some(monitor.clone());
+    /// The monitors were read: if they make another setup now, windows
+    /// claim the places remembered for that one from now on. `loaded`: the
+    /// store was just loaded.
+    fn enter_setup(&mut self, loaded: bool) {
+        let key = (!self.monitors.is_empty() && !self.monitor_ids_provisional())
+            .then(|| setup_key(self.monitors.iter().map(|m| m.id.as_str())));
+        if key == self.setup && !loaded {
+            return;
+        }
+        // Also once the store is loaded: the first read came before it.
+        if key != self.setup || loaded {
+            tracing::info!(
+                monitors = key.as_ref().map_or(0, Vec::len),
+                known = key.as_ref().is_some_and(|k| self.store.knows(k)),
+                "Monitor setup"
+            );
+        }
+        if key != self.setup {
+            self.setup_since = Instant::now();
+        }
+        self.setup = key;
+        let claimable = match &self.setup {
+            Some(key) => {
+                // Only windows that hold a place use up an entry: one that
+                // was minimized when Tessera started has none yet and
+                // claims its entry once it is restored.
+                let places: Vec<(WsKey, &Tracked)> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, t)| t.mode == Mode::Tiled)
+                    .filter_map(|(window, t)| {
+                        let place = self
+                            .workspace_of(*window)
+                            .or_else(|| t.slot.as_ref().map(|slot| slot.key.clone()))?;
+                        Some((place, t))
+                    })
+                    .collect();
+                let live: Vec<LiveWindow<'_>> = places
+                    .iter()
+                    .map(|((monitor, desktop), t)| LiveWindow {
+                        monitor,
+                        desktop,
+                        props: props(t),
+                    })
+                    .collect();
+                self.store.claimable(key, &live)
             }
-            let real = current_id(&self.saved_monitor(monitor, desktop), &self.registry);
-            model_of(&real).is_some().then_some(real)
+            // Not all monitors are identified yet: at the start, what was
+            // remembered last; later on, what there is.
+            None if loaded => SavedState {
+                workspaces: self
+                    .store
+                    .setups
+                    .first()
+                    .into_iter()
+                    .flat_map(|s| s.workspaces.iter().cloned())
+                    .chain(self.store.fallback.iter().cloned())
+                    .collect(),
+            },
+            None => return,
         };
+        self.saved = claimable;
+    }
+
+    /// The arrangement of the current setup is remembered, once the setup
+    /// has lasted (see [`SETUP_SETTLED`]).
+    fn learn_setup(&mut self) {
+        let Some(key) = self.setup.clone() else {
+            return;
+        };
+        if self.setup_since.elapsed() < SETUP_SETTLED {
+            return;
+        }
+        let workspaces = placement::snapshot(self.arrangement(&key), &self.saved, |monitor| {
+            key.iter().any(|k| k == monitor)
+        });
+        self.store.remember(&key, workspaces);
+    }
+
+    /// What is remembered, the current setup as it is now; for saving.
+    /// While the monitors are changing, the setup stays as it was last
+    /// remembered.
+    pub fn placement(&mut self) -> &PlacementStore {
+        if !self.settling {
+            self.learn_setup();
+        }
+        &self.store
+    }
+
+    /// Has an arrangement been remembered for the connected monitors?
+    pub fn knows_setup(&self) -> bool {
+        self.setup.as_ref().is_some_and(|key| self.store.knows(key))
+    }
+
+    /// Applies what was remembered for the connected monitors: layout and
+    /// zone modes of each, and with `move_windows` the windows go back to
+    /// their monitors and zones, on every desktop. Returns whether there
+    /// was anything remembered.
+    pub fn apply_learned(&mut self, move_windows: bool) -> bool {
+        let Some(key) = self.setup.clone() else {
+            return false;
+        };
+        let mut known = false;
+        for desktop in self.store.desktops(&key) {
+            // Not for desktops removed while Tessera was not running.
+            if !self.desktop_ids.is_empty() && !self.desktop_ids.contains(&desktop) {
+                continue;
+            }
+            let Some(scene) = self.store.as_scene(&key, &desktop) else {
+                continue;
+            };
+            known = true;
+            if let Some((moved, _)) = self.arrange(&scene, &desktop, move_windows, false) {
+                tracing::info!(desktop, moved, "Arrangement of these monitors applied");
+            }
+        }
+        known
+    }
+
+    /// The workspaces of the monitors of `key` as they are; minimized
+    /// windows at the places they left.
+    fn arrangement(&self, key: &[String]) -> Vec<SavedWorkspace> {
         let mut workspaces: Vec<SavedWorkspace> = self
             .workspaces
             .iter()
-            .filter_map(|((monitor, desktop), ws)| Some((saved_as(monitor, desktop)?, desktop, ws)))
-            .map(|(monitor, desktop, ws)| SavedWorkspace {
-                monitor,
-                desktop: desktop.clone(),
-                layout: ws.layout.clone(),
-                paused: ws.paused,
-                zones: ws.zones().iter().map(|z| z.mode).collect(),
-                windows: ws
-                    .zones()
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(zone, z)| {
-                        let stacks = z.tree.stacks();
-                        z.tree.windows().into_iter().filter_map(move |id| {
-                            let tracked = self.windows.get(&Window::from_id(id))?;
-                            let stack =
-                                stacks
-                                    .iter()
-                                    .enumerate()
-                                    .find_map(|(group, (windows, active))| {
-                                        let index = windows.iter().position(|w| *w == id)?;
-                                        Some(SavedStack {
-                                            group,
-                                            index,
-                                            active: index == *active,
-                                        })
-                                    });
-                            Some(SavedWindow {
-                                exe: tracked.exe.clone(),
-                                class: tracked.class.clone(),
-                                title: tracked.title.clone(),
-                                zone,
-                                stack,
+            .filter(|((monitor, _), _)| key.contains(monitor))
+            .map(|(key, ws)| {
+                let mut saved = saved_workspace(key, ws);
+                saved.windows =
+                    ws.zones()
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(zone, z)| {
+                            z.tree.windows().into_iter().filter_map(move |id| {
+                                self.saved_window(Window::from_id(id), ws, zone)
                             })
                         })
-                    })
-                    .collect(),
+                        .collect();
+                saved
             })
             .collect();
-        let untouched = self.saved.workspaces.iter().filter(|s| {
-            let written = |w: &SavedWorkspace| w.monitor == s.monitor && w.desktop == s.desktop;
-            !self
-                .workspaces
-                .contains_key(&(s.monitor.clone(), s.desktop.clone()))
-                && !workspaces.iter().any(written)
-        });
-        let untouched: Vec<SavedWorkspace> = untouched.cloned().collect();
-        workspaces.extend(untouched);
-        workspaces.sort_by(|a, b| (&a.monitor, &a.desktop).cmp(&(&b.monitor, &b.desktop)));
-        SavedState { workspaces }
+        let mut minimized: Vec<(&Window, &Tracked, &Slot)> = self
+            .windows
+            .iter()
+            .filter(|(_, t)| t.minimized && t.mode == Mode::Tiled)
+            .filter_map(|(window, t)| Some((window, t, t.slot.as_ref()?)))
+            .collect();
+        minimized.sort_by_key(|(window, _, _)| window.id());
+        for (_, tracked, slot) in minimized {
+            if let Some(workspace) = workspaces
+                .iter_mut()
+                .find(|w| w.monitor == slot.key.0 && w.desktop == slot.key.1)
+            {
+                workspace.windows.push(SavedWindow {
+                    exe: tracked.exe.clone(),
+                    class: tracked.class.clone(),
+                    title: tracked.title.clone(),
+                    zone: slot.zone,
+                    stack: None,
+                    closed: false,
+                });
+            }
+        }
+        workspaces
+    }
+
+    /// How `window`, in zone `zone` of `ws`, is remembered.
+    fn saved_window(&self, window: Window, ws: &Workspace, zone: usize) -> Option<SavedWindow> {
+        let tracked = self.windows.get(&window)?;
+        let id = window.id();
+        let stack = ws.zones()[zone].tree.stacks().iter().enumerate().find_map(
+            |(group, (windows, active))| {
+                let index = windows.iter().position(|w| *w == id)?;
+                Some(SavedStack {
+                    group,
+                    index,
+                    active: index == *active,
+                })
+            },
+        );
+        Some(SavedWindow {
+            exe: tracked.exe.clone(),
+            class: tracked.class.clone(),
+            title: tracked.title.clone(),
+            zone,
+            stack,
+            closed: false,
+        })
+    }
+
+    /// A tiled window is closed or hidden: a window of its program that is
+    /// opened later can claim the place it leaves (see [`Wm::tile`]).
+    fn remember_closed(&mut self, window: Window) {
+        let Some(tracked) = self.windows.get(&window).filter(|t| t.mode == Mode::Tiled) else {
+            return;
+        };
+        let place = match self.workspace_of(window) {
+            Some(key) => {
+                let ws = &self.workspaces[&key];
+                ws.zone_of(window.id())
+                    .and_then(|zone| self.saved_window(window, ws, zone))
+                    .map(|saved| (key, saved))
+            }
+            None => tracked
+                .slot
+                .as_ref()
+                .filter(|_| tracked.minimized)
+                .map(|slot| {
+                    let saved = SavedWindow {
+                        exe: tracked.exe.clone(),
+                        class: tracked.class.clone(),
+                        title: tracked.title.clone(),
+                        zone: slot.zone,
+                        stack: None,
+                        closed: false,
+                    };
+                    (slot.key.clone(), saved)
+                }),
+        };
+        let Some((key, saved)) = place else {
+            return;
+        };
+        if !self.setup.as_ref().is_some_and(|s| s.contains(&key.0)) {
+            return;
+        }
+        let entry = match self
+            .saved
+            .workspaces
+            .iter()
+            .position(|w| w.monitor == key.0 && w.desktop == key.1)
+        {
+            Some(i) => &mut self.saved.workspaces[i],
+            None => {
+                let Some(ws) = self.workspaces.get(&key) else {
+                    return;
+                };
+                self.saved.workspaces.push(saved_workspace(&key, ws));
+                self.saved.workspaces.last_mut().expect("just added")
+            }
+        };
+        entry.windows.push(saved);
     }
 
     /// Window has moved or changed its state.
@@ -1505,6 +1695,10 @@ impl Wm {
     /// changed) and rearrange everything. Returns whether a monitor was
     /// connected or disconnected (not at the first call).
     pub fn refresh_monitors(&mut self) -> MonitorsRefreshed {
+        // The setup as Tessera arranged it, before anything here moves:
+        // windows that Windows moved off a monitor that is gone are still
+        // in its trees, and those it minimized are at their slots.
+        self.learn_setup();
         self.settling = false;
         let (mut monitors, cast, registry) = self.read_monitors();
         let first = self.monitors.is_empty();
@@ -1585,6 +1779,7 @@ impl Wm {
         let mut windows_returned = false;
         self.with_batched_apply(|wm| {
             let restored = wm.reconcile_minimized();
+            wm.enter_setup(false);
             windows_returned = wm.unpark(&fresh);
             wm.relayout_workspaces();
             wm.place_restored(restored);
@@ -1725,6 +1920,29 @@ impl Wm {
                 }
             }
             self.parked.monitor_renamed(&from, &to);
+            // What is remembered under the identifier follows it, unless
+            // one of the two is a GDI name that only stands in for it.
+            let stand_in = |id: &str| id.starts_with(r"\\.\");
+            if !stand_in(&from) && !stand_in(&to) {
+                self.store.rename_monitor(&from, &to);
+                for w in self
+                    .saved
+                    .workspaces
+                    .iter_mut()
+                    .filter(|w| w.monitor == from)
+                {
+                    w.monitor.clone_from(&to);
+                }
+                if let Some(setup) = &mut self.setup
+                    && setup.contains(&from)
+                {
+                    *setup = setup_key(
+                        setup
+                            .iter()
+                            .map(|m| if *m == from { to.as_str() } else { m.as_str() }),
+                    );
+                }
+            }
         }
         (fresh, connections_changed)
     }
@@ -1951,6 +2169,9 @@ impl Wm {
                 slot.window = None;
             }
         }
+        if self.config.config.restore.memory == Memory::Disk {
+            self.remember_closed(window);
+        }
         let Some(tracked) = self.windows.remove(&window) else {
             return;
         };
@@ -2086,6 +2307,13 @@ impl Wm {
             }
             None => None,
         };
+        // Tiled for the first time without its place here (opened on another
+        // monitor, placed by a rule or a scene): its entry elsewhere on this
+        // desktop is not left for another window of its program.
+        if first_time && !targeted && saved.is_none() {
+            let tracked = &self.windows[&window];
+            self.saved.forget_window(&key.1, props(tracked));
+        }
         let zone = given.or(saved.as_ref().map(|s| s.zone));
         self.workspace_mut(&key);
         let ws = self.workspaces.get_mut(&key).expect("just created");
@@ -3368,21 +3596,45 @@ impl Wm {
         // Monitors that changed port or dock since the scene was saved.
         let scene = &scene.resolved(&self.monitor_keys());
         let desktop = self.current_desktop();
-        let present: Vec<usize> = (0..scene.monitors.len())
-            .filter(|&i| self.monitors.iter().any(|m| m.id == scene.monitors[i].id))
-            .collect();
-        if present.is_empty() {
+        self.end_hints();
+        let Some((moved, launched)) = self.arrange(scene, &desktop, true, scene.launch) else {
             return Err(format!(
                 "none of the monitors of scene `{}` is connected",
                 scene.name
             ));
+        };
+        tracing::info!(scene = scene.name, moved, launched, "Scene applied");
+        Ok(format!(
+            "scene `{}`: {moved} window(s) moved, {launched} program(s) started",
+            scene.name
+        ))
+    }
+
+    /// Sets the layout and zone modes of `scene` on each of its monitors
+    /// that is connected, on `desktop`. With `move_windows`, tiled windows
+    /// on that desktop move to the zones the scene has for their program;
+    /// with `launch`, programs without a window are started. Returns how
+    /// many windows moved and how many programs were started, `None` if
+    /// none of the scene's monitors is connected.
+    fn arrange(
+        &mut self,
+        scene: &SavedScene,
+        desktop: &str,
+        move_windows: bool,
+        launch: bool,
+    ) -> Option<(usize, usize)> {
+        let present: Vec<usize> = (0..scene.monitors.len())
+            .filter(|&i| self.monitors.iter().any(|m| m.id == scene.monitors[i].id))
+            .collect();
+        if present.is_empty() {
+            return None;
         }
-        self.end_hints();
         let mut live: Vec<Window> = self
             .windows
             .iter()
             .filter(|(w, t)| {
-                t.mode == Mode::Tiled
+                move_windows
+                    && t.mode == Mode::Tiled
                     && !t.minimized
                     && self.workspace_of(**w).is_some_and(|k| k.1 == desktop)
             })
@@ -3403,7 +3655,7 @@ impl Wm {
         self.with_batched_apply(|wm| {
             for &i in &present {
                 let monitor = &scene.monitors[i];
-                let key = (monitor.id.clone(), desktop.clone());
+                let key = (monitor.id.clone(), desktop.to_owned());
                 wm.set_layout(&key, &monitor.layout);
                 wm.workspace_mut(&key).restore_modes(&monitor.zones);
                 wm.apply(&key);
@@ -3413,7 +3665,7 @@ impl Wm {
                 let zone = monitor.windows[a.entry].zone.saturating_sub(1);
                 let window = live[a.window];
                 let id = window.id();
-                let key = (monitor.id.clone(), desktop.clone());
+                let key = (monitor.id.clone(), desktop.to_owned());
                 match wm.workspace_of(window) {
                     Some(current) if current == key => {
                         if wm.workspaces[&key].zone_of(id) != Some(zone)
@@ -3431,15 +3683,11 @@ impl Wm {
                 }
                 wm.apply(&key);
             }
-            if scene.launch {
+            if launch {
                 launched = wm.launch_missing(scene, &present, &assignments);
             }
         });
-        tracing::info!(scene = scene.name, moved, launched, "Scene applied");
-        Ok(format!(
-            "scene `{}`: {moved} window(s) moved, {launched} program(s) started",
-            scene.name
-        ))
+        Some((moved, launched))
     }
 
     /// Starts the programs of scene entries that got no window; their
@@ -5053,6 +5301,18 @@ fn props(tracked: &Tracked) -> WindowProps<'_> {
         exe: &tracked.exe,
         class: &tracked.class,
         title: &tracked.title,
+    }
+}
+
+/// How a workspace is remembered, without its windows.
+fn saved_workspace((monitor, desktop): &WsKey, ws: &Workspace) -> SavedWorkspace {
+    SavedWorkspace {
+        monitor: monitor.clone(),
+        desktop: desktop.clone(),
+        layout: ws.layout.clone(),
+        paused: ws.paused,
+        zones: ws.zones().iter().map(|z| z.mode).collect(),
+        windows: Vec::new(),
     }
 }
 

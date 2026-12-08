@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tessera_core::action::Action;
-use tessera_core::config::LoadedConfig;
+use tessera_core::config::{AutoApply, LoadedConfig, Memory};
 use tessera_core::display::{Command, DisplayWatcher, RetryStep, SceneStep, Timer};
 use tessera_core::ipc::{Request, Response, SceneSummary};
 use tessera_core::keys::Modifiers;
+use tessera_core::placement::PlacementStore;
 use tessera_core::scene::Scenes;
 use tessera_core::state::SavedState;
 use tessera_win::events::{self, Event, EventHooks};
@@ -59,7 +60,8 @@ const SCENES_HEADER: &str = "\
 # `tesserac scene save <name>`); comments in this file are not kept.
 # Per scene you can change:
 #   auto   = true   apply it when exactly its monitors get connected; not
-#                   when windows return to a monitor that comes back
+#                   when windows return to a monitor that comes back, and
+#                   see auto_apply under [scenes] in config.toml
 #   launch = true   when applying, start programs that have no window yet;
 #                   needs the program paths, which are only saved with
 #                   `tesserac scene save <name> --launch`
@@ -89,8 +91,8 @@ struct Daemon {
     _watcher: Option<ConfigWatcher>,
     _hooks: EventHooks,
     _desktop_listener: Option<DesktopListener>,
-    /// Last written content of `state.json`.
-    saved_state: String,
+    /// Last written content of `placement.json`.
+    saved_placement: String,
     /// The keyboard hook captures all keys for the window hints.
     capturing: bool,
     tray: tray::Tray,
@@ -213,16 +215,22 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         _watcher: watcher,
         _hooks: EventHooks::install(waker)?,
         _desktop_listener: desktop_listener,
-        saved_state: String::new(),
+        saved_placement: String::new(),
         capturing: false,
         tray,
         displays: DisplayWatcher::default(),
     };
     daemon.apply_bindings();
     daemon.displays.set_timing(daemon.wm.config.config.displays);
-    let state = daemon.load_state();
-    daemon.wm.restore_state(state);
+    let placement = daemon.load_placement();
+    daemon.wm.restore_placement(placement);
     daemon.wm.adopt_existing(window::enumerate());
+    // A window only takes its place on the monitor it is on, and on exit
+    // windows went back to where they were before they were tiled: what was
+    // remembered for these monitors puts them back on theirs.
+    if daemon.wm.config.config.restore.memory == Memory::Disk {
+        daemon.wm.apply_learned(true);
+    }
     // The screen may be shared already.
     daemon.wm.scan_indicators();
     daemon.clean_scenes();
@@ -246,7 +254,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     // Hidden private windows back to their desktops first: the state
     // knows nothing of the desktop they were on.
     daemon.wm.end_privacy();
-    daemon.save_state();
+    daemon.save_placement();
     daemon.wm.shutdown();
     MenuEvent::set_event_handler(None);
     drop(daemon);
@@ -318,7 +326,7 @@ impl Daemon {
                 Event::DisplayChanged | Event::WorkAreaChanged => self.on_displays_changing(),
                 Event::Timer(DISPLAY_TIMER) => self.on_monitors_changed(),
                 Event::Timer(RELOAD_TIMER) => self.on_config_file_changed(),
-                Event::Timer(SAVE_TIMER) => self.save_state(),
+                Event::Timer(SAVE_TIMER) => self.save_placement(),
                 Event::Timer(HOOK_TIMER) => self.hotkeys.reinstall(),
                 Event::Timer(SCENE_TIMER) => self.apply_auto_scene(),
                 Event::Timer(MONITOR_RETRY_TIMER) => self.retry_monitors(),
@@ -435,12 +443,32 @@ impl Daemon {
                 return;
             }
             SceneStep::Skip => {
+                // The monitors that stayed get their layouts and zone modes
+                // for these monitors; the windows that went back are where
+                // they belong.
+                if self.wm.config.config.restore.memory == Memory::Disk {
+                    self.wm.apply_learned(false);
+                }
                 tracing::info!(
                     "Windows went back to their monitors, the automatic scene is not applied"
                 );
                 return;
             }
             SceneStep::Apply => {}
+        }
+        let known = self.wm.knows_setup();
+        if known && self.wm.config.config.restore.memory == Memory::Disk {
+            self.wm.apply_learned(true);
+        }
+        match self.wm.config.config.scenes.auto_apply {
+            AutoApply::Never => return,
+            AutoApply::NewSetup if known => {
+                tracing::info!(
+                    "These monitors were arranged together before, the automatic scene is not applied"
+                );
+                return;
+            }
+            AutoApply::NewSetup | AutoApply::OnConnect => {}
         }
         let scenes = match self.load_scenes() {
             Ok(scenes) => scenes,
@@ -719,28 +747,62 @@ The previous configuration remains active."
         }
     }
 
-    fn load_state(&mut self) -> SavedState {
+    /// What the last runs remembered: `placement.json`, or while there is
+    /// none, `state.json` of an earlier version.
+    fn load_placement(&mut self) -> PlacementStore {
+        let path = paths::placement_file_for(&self.config_path);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            let state = self.load_state();
+            if !state.workspaces.is_empty() {
+                tracing::info!(
+                    workspaces = state.workspaces.len(),
+                    "Arrangement taken over from state.json"
+                );
+            }
+            return PlacementStore::from_state(state);
+        };
+        match serde_json::from_str(&text) {
+            Ok(store) => {
+                self.saved_placement = text;
+                store
+            }
+            Err(e) => {
+                // Kept for a look; a new one is written.
+                let mut kept = path.as_os_str().to_owned();
+                kept.push(".unreadable");
+                let _ = std::fs::copy(&path, &kept);
+                tracing::warn!(
+                    "{} unreadable, kept as placement.json.unreadable: {e}",
+                    path.display()
+                );
+                PlacementStore::default()
+            }
+        }
+    }
+
+    /// `state.json` of a version before 1.12. It stays in place, so that
+    /// such a version still finds it.
+    fn load_state(&self) -> SavedState {
         let path = paths::state_file_for(&self.config_path);
         let Ok(text) = std::fs::read_to_string(&path) else {
             return SavedState::default();
         };
-        self.saved_state = text.clone();
         serde_json::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!("{} unreadable, will be recreated: {e}", path.display());
+            tracing::warn!("{} unreadable: {e}", path.display());
             SavedState::default()
         })
     }
 
-    /// Writes `state.json` if something has changed since the last time.
-    fn save_state(&mut self) {
+    /// Writes `placement.json` if something has changed since the last time.
+    fn save_placement(&mut self) {
         let text =
-            serde_json::to_string_pretty(&self.wm.saved_state()).expect("state is serializable");
-        if text == self.saved_state {
+            serde_json::to_string_pretty(self.wm.placement()).expect("placement is serializable");
+        if text == self.saved_placement {
             return;
         }
-        let path = paths::state_file_for(&self.config_path);
+        let path = paths::placement_file_for(&self.config_path);
         match paths::write_atomically(&path, &text) {
-            Ok(()) => self.saved_state = text,
+            Ok(()) => self.saved_placement = text,
             Err(e) => tracing::warn!("{} not writable: {e}", path.display()),
         }
     }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32};
-use tessera_core::config::{Color, Config, DragModifier, TaskBar};
+use tessera_core::config::{AutoApply, Color, Config, Displays, DragModifier, Memory, TaskBar};
 use tessera_core::layout::{DEFAULT_LAYOUTS, Layouts};
 use tessera_core::privacy::HideMode;
 
@@ -388,6 +388,85 @@ impl SettingsApp {
                 },
             );
         });
+        section(ui, "Monitors", |ui| {
+            row(
+                ui,
+                "Remember the arrangement",
+                "For every combination of monitors: which window is in which zone, \
+                 the layouts and zone modes. While Tessera runs, windows always go back \
+                 to a monitor that comes back. Also after a restart: when monitors are \
+                 connected, windows go where they were the last time exactly these \
+                 monitors were connected, and a window you open again goes where it was \
+                 when you closed it.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("restore_memory")
+                        .selected_text(memory_label(c.restore.memory))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for memory in [Memory::Session, Memory::Disk] {
+                                ui.selectable_value(
+                                    &mut c.restore.memory,
+                                    memory,
+                                    memory_label(memory),
+                                );
+                            }
+                        });
+                },
+            );
+            row(
+                ui,
+                "Automatic scenes",
+                "When a scene marked auto in scenes.toml is applied by itself. \
+                 Only for new combinations goes best with remembering the \
+                 arrangement also after a restart.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("scenes_auto_apply")
+                        .selected_text(auto_apply_label(c.scenes.auto_apply))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for when in
+                                [AutoApply::OnConnect, AutoApply::NewSetup, AutoApply::Never]
+                            {
+                                ui.selectable_value(
+                                    &mut c.scenes.auto_apply,
+                                    when,
+                                    auto_apply_label(when),
+                                );
+                            }
+                        });
+                },
+            );
+            row(
+                ui,
+                "Wait after a change",
+                "Docking, closing the lid and waking up make Windows report several \
+                 changes of the displays in a row. The monitors are read once it has \
+                 been quiet this long.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut c.displays.settle_ms, Displays::SETTLE_MS)
+                            .suffix(" ms")
+                            .clamping(egui::SliderClamping::Edits),
+                    );
+                },
+            );
+            row(
+                ui,
+                "Keep identifying for",
+                "A monitor that Windows does not identify yet is read again every \
+                 second for this long.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut c.displays.identify_seconds,
+                            Displays::IDENTIFY_SECONDS,
+                        )
+                        .suffix(" s")
+                        .clamping(egui::SliderClamping::Edits),
+                    );
+                },
+            );
+        });
         section(ui, "Screen sharing", |ui| {
             let windows = c.privacy.windows.len();
             row(
@@ -554,6 +633,21 @@ fn hide_label(mode: HideMode) -> &'static str {
     match mode {
         HideMode::Desktop => "moving them to a desktop",
         HideMode::Minimize => "minimizing them",
+    }
+}
+
+fn memory_label(memory: Memory) -> &'static str {
+    match memory {
+        Memory::Session => "while Tessera runs",
+        Memory::Disk => "also after a restart",
+    }
+}
+
+fn auto_apply_label(when: AutoApply) -> &'static str {
+    match when {
+        AutoApply::OnConnect => "whenever its monitors connect",
+        AutoApply::NewSetup => "only for new combinations",
+        AutoApply::Never => "never",
     }
 }
 

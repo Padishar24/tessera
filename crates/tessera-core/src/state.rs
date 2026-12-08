@@ -40,6 +40,10 @@ pub struct SavedWindow {
     /// The stack the window was in, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack: Option<SavedStack>,
+    /// The window was not open when this was remembered: its place waits
+    /// for it, but it does not move an open window there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// Place of a window in a stack.
@@ -134,6 +138,30 @@ impl SavedState {
             .position(|w| same_program(w) && w.title == window.title)
             .or_else(|| ws.windows.iter().position(same_program))?;
         Some(ws.windows.remove(index))
+    }
+
+    /// For a window that opened on another monitor than where it last was:
+    /// its entry on `desktop` is dropped, so that it is not left for another
+    /// window of its program. Same title takes precedence.
+    pub fn forget_window(&mut self, desktop: &str, window: WindowProps<'_>) {
+        let same_program =
+            |w: &SavedWindow| w.exe.eq_ignore_ascii_case(window.exe) && w.class == window.class;
+        let find = |state: &Self, title: bool| {
+            state
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, ws)| ws.desktop == desktop)
+                .find_map(|(i, ws)| {
+                    ws.windows
+                        .iter()
+                        .position(|w| same_program(w) && (!title || w.title == window.title))
+                        .map(|j| (i, j))
+                })
+        };
+        if let Some((i, j)) = find(self, true).or_else(|| find(self, false)) {
+            self.workspaces[i].windows.remove(j);
+        }
     }
 }
 
@@ -230,6 +258,7 @@ mod tests {
             title: title.into(),
             zone,
             stack: None,
+            closed: false,
         }
     }
 
@@ -254,6 +283,40 @@ mod tests {
         assert_eq!(zone(&mut state, "M", "code.exe", "new"), Some(0));
         assert_eq!(zone(&mut state, "M", "code.exe", "a"), None);
         assert_eq!(zone(&mut state, "X", "code.exe", "a"), None);
+    }
+
+    #[test]
+    fn a_window_elsewhere_forgets_its_entry_on_its_desktop() {
+        let workspace = |monitor: &str, desktop: &str, windows| SavedWorkspace {
+            monitor: monitor.into(),
+            desktop: desktop.into(),
+            layout: "single".into(),
+            paused: false,
+            zones: Vec::new(),
+            windows,
+        };
+        let mut state = SavedState {
+            workspaces: vec![
+                workspace("A", "D", vec![saved("mail.exe", "Inbox", 0)]),
+                workspace("B", "D", vec![saved("mail.exe", "Draft", 0)]),
+                workspace("B", "E", vec![saved("mail.exe", "Other", 0)]),
+            ],
+        };
+        let titles = |state: &SavedState| {
+            state
+                .workspaces
+                .iter()
+                .flat_map(|w| w.windows.iter().map(|s| s.title.clone()))
+                .collect::<Vec<_>>()
+        };
+        // Same title first, wherever on its desktop.
+        state.forget_window("D", props("mail.exe", "Draft"));
+        assert_eq!(titles(&state), ["Inbox", "Other"]);
+        // Otherwise one of its program, only on its desktop.
+        state.forget_window("D", props("mail.exe", "New"));
+        assert_eq!(titles(&state), ["Other"]);
+        state.forget_window("D", props("mail.exe", "New"));
+        assert_eq!(titles(&state), ["Other"]);
     }
 
     #[test]
