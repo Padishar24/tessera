@@ -96,8 +96,8 @@ Windows you maximize yourself stay maximized and return to their tile when resto
 - Both files are **reloaded automatically** when you save them. If there is an error, the
   previous configuration stays active and a message appears.
 - **Tray menu → Settings** (or `tessera settings`, action `open-settings`) changes the general
-  options in a window: tiling, default layout, gaps, colors, the task bar, the drag key and
-  what happens when monitors come and go.
+  options in a window: tiling, default layout, gaps, colors, the task bar, the drag key,
+  what happens when monitors come and go, and the layout each monitor starts with.
   Each change is written to `config.toml` right away, only that key, with your comments kept;
   Tessera applies it at once. Shortcuts have their own window (below), layouts the zone
   editor; rules and scratchpads stay in the file.
@@ -111,6 +111,9 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   every virtual desktop; an automatic scene (see below) is then not applied over them. The
   same goes for the windows Windows minimizes when their monitor is disconnected, whether
   they stay minimized until it is back or you restore them on another monitor meanwhile.
+  The monitors that stay connected get back the arrangement they had in that setup, with
+  splits, stacks and the window in front, whatever passed through them meanwhile; the next
+  time the monitor goes away, the windows it leaves are arranged as they were the last time.
   A monitor that only shows up under another name for a while, like the laptop panel while
   the lid is closed, counts as connected all along.
 - A tiled window that you minimize returns to its place when you restore it: same zone, same
@@ -361,7 +364,24 @@ is remembered across restarts:
 | `rows` | All windows on top of each other | `Win+Alt+O` |
 
 The mode belongs to the zone of a layout on a given monitor and desktop. When a monitor
-switches to a layout with a different number of zones, its zones start again in `auto`.
+switches to another layout, its windows are spread over the new zones; switching back brings
+the earlier arrangement back: zone modes, splits, stacks and the window in front, without the
+windows that closed meanwhile (those that came join the zone with their zone's number). This
+memory lasts as long as Tessera runs.
+
+Which layout and zone modes a monitor starts with where nothing is remembered for it (a new
+monitor, a new desktop) can be set per monitor, in the settings window under Monitors or in
+`config.toml`:
+
+```toml
+[[monitors]]
+model = "DELD12C"          # and/or serial = "...", or internal = true for the laptop panel
+layout = "spalten-23-77"   # from layouts.toml; left out: general.default_layout
+zones = ["auto", "stack"]  # one mode per zone of that layout
+```
+
+The first entry whose criteria all fit a monitor applies. Model and serial number are those
+in the monitor's identifier (`tesserac query state`).
 
 Shortcuts marked ⚠ in `config.toml` override built-in Windows shortcuts; delete the line to
 keep the Windows function. `Win+L` and `Ctrl+Alt+Del` cannot be assigned.

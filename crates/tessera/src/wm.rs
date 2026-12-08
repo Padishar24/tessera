@@ -6,13 +6,13 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tessera_core::action::{Action, Cycle, Direction, Resize};
-use tessera_core::config::{LoadedConfig, Memory};
+use tessera_core::config::{LoadedConfig, Memory, MonitorConfig};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
 use tessera_core::keys::Modifiers;
 use tessera_core::monitor_id::{
-    MonitorKey, RegisteredMonitor, current_id, match_monitors, model_of, refers_to,
+    MonitorKey, RegisteredMonitor, current_id, match_monitors, model_of, refers_to, serial_of,
 };
 use tessera_core::nav;
 use tessera_core::parked::Parked;
@@ -362,6 +362,12 @@ pub struct Wm {
     setup: Option<Vec<String>>,
     /// When `setup` became the current one.
     setup_since: Instant,
+    /// The workspaces of each setup left in this run, as they were when it
+    /// was left: the monitors that stay get their exact arrangement back
+    /// when the setup returns, whatever passed through in between.
+    setup_workspaces: HashMap<Vec<String>, Vec<(WsKey, Workspace)>>,
+    /// The last setup whose monitors were all identified.
+    last_setup: Option<Vec<String>>,
     /// Stacks of the last run that are forming again.
     restored_stacks: RestoredStacks<WsKey>,
     /// Workspaces of monitors that are not connected, by desktop; they
@@ -469,6 +475,8 @@ impl Wm {
             store: PlacementStore::default(),
             setup: None,
             setup_since: Instant::now(),
+            setup_workspaces: HashMap::new(),
+            last_setup: None,
             restored_stacks: RestoredStacks::default(),
             parked: Parked::default(),
             monitor_models: HashMap::new(),
@@ -701,12 +709,31 @@ impl Wm {
 
     /// The monitors were read: if they make another setup now, windows
     /// claim the places remembered for that one from now on. `loaded`: the
-    /// store was just loaded.
-    fn enter_setup(&mut self, loaded: bool) {
+    /// store was just loaded. Returns whether another setup was entered.
+    fn enter_setup(&mut self, loaded: bool) -> bool {
         let key = (!self.monitors.is_empty() && !self.monitor_ids_provisional())
             .then(|| setup_key(self.monitors.iter().map(|m| m.id.as_str())));
         if key == self.setup && !loaded {
-            return;
+            return false;
+        }
+        // Back to the setup that was left only while the monitors were not
+        // all identified: nothing changed, nothing to bring back.
+        let entered = key.is_some() && key != self.setup && key != self.last_setup;
+        if key.is_some() {
+            self.last_setup.clone_from(&key);
+        }
+        // The setup that is left, as it is: the windows of the monitors
+        // that are gone are still in their trees.
+        if key != self.setup
+            && let Some(old) = &self.setup
+        {
+            let workspaces = self
+                .workspaces
+                .iter()
+                .filter(|((monitor, _), _)| old.contains(monitor))
+                .map(|(key, ws)| (key.clone(), ws.clone()))
+                .collect();
+            self.setup_workspaces.insert(old.clone(), workspaces);
         }
         // Also once the store is loaded: the first read came before it.
         if key != self.setup || loaded {
@@ -758,9 +785,35 @@ impl Wm {
                     .chain(self.store.fallback.iter().cloned())
                     .collect(),
             },
-            None => return,
+            None => return entered,
         };
         self.saved = claimable;
+        entered
+    }
+
+    /// The setup was entered again: the monitors that were part of it when
+    /// it was left in this run and are connected all along get their
+    /// arrangement back (see [`Workspace::restore_arrangement`]). Not those
+    /// that just came back (`fresh`): their own workspaces returned.
+    fn restore_setup_workspaces(&mut self, fresh: &[String]) {
+        let Some(key) = &self.setup else {
+            return;
+        };
+        let Some(workspaces) = self.setup_workspaces.remove(key) else {
+            return;
+        };
+        for (key, saved) in workspaces {
+            if fresh.contains(&key.0) || self.area_for(&key.0).is_none() {
+                continue;
+            }
+            let Some(ws) = self.workspaces.get_mut(&key) else {
+                continue;
+            };
+            if ws.restore_arrangement(&saved) {
+                tracing::info!(monitor = key.0, "Arrangement of these monitors back");
+                self.apply(&key);
+            }
+        }
     }
 
     /// The arrangement of the current setup is remembered, once the setup
@@ -1779,9 +1832,12 @@ impl Wm {
         let mut windows_returned = false;
         self.with_batched_apply(|wm| {
             let restored = wm.reconcile_minimized();
-            wm.enter_setup(false);
+            let entered = wm.enter_setup(false);
             windows_returned = wm.unpark(&fresh);
             wm.relayout_workspaces();
+            if entered {
+                wm.restore_setup_workspaces(&fresh);
+            }
             wm.place_restored(restored);
             // Back from a screen that is left alone (or that is gone).
             let back: Vec<Window> = wm
@@ -4316,9 +4372,7 @@ impl Wm {
         let Some((name, zones, gap)) = self.layout_zones(&key.0, layout) else {
             return;
         };
-        let ws = self.workspace_mut(key);
-        ws.layout = name;
-        ws.set_zones(&zones, gap);
+        self.workspace_mut(key).switch_layout(name, &zones, gap);
         self.apply(key);
     }
 
@@ -5020,16 +5074,21 @@ impl Wm {
 
     fn workspace_mut(&mut self, key: &WsKey) -> &mut Workspace {
         if !self.workspaces.contains_key(key) {
-            // Layout, pause and zone modes from the last run, otherwise the default layout.
+            // Layout, pause and zone modes from the last run, otherwise the
+            // monitor's defaults, otherwise the default layout.
             let saved = self
                 .saved
                 .workspace(&self.saved_monitor(&key.0, &key.1), &key.1);
-            let layout = saved.map_or_else(
-                || self.config.config.general.default_layout.clone(),
-                |s| s.layout.clone(),
-            );
+            let defaults = self.monitor_defaults(&key.0);
+            let (layout, modes) = match (saved, defaults) {
+                (Some(s), _) => (s.layout.clone(), s.zones.clone()),
+                (None, Some(d)) if !d.layout.is_empty() => (d.layout.clone(), d.zones.clone()),
+                (None, d) => (
+                    self.config.config.general.default_layout.clone(),
+                    d.map(|d| d.zones.clone()).unwrap_or_default(),
+                ),
+            };
             let paused = saved.is_some_and(|s| s.paused);
-            let modes = saved.map(|s| s.zones.clone()).unwrap_or_default();
             let mut workspace = match self.layout_zones(&key.0, &layout) {
                 Some((name, zones, gap)) => Workspace::new(name, &zones, gap),
                 None => Workspace::single(Rect::new(0, 0, 1920, 1080), 0),
@@ -5039,6 +5098,17 @@ impl Wm {
             self.workspaces.insert(key.clone(), workspace);
         }
         self.workspaces.get_mut(key).expect("just created")
+    }
+
+    /// The first `[[monitors]]` entry that fits the connected monitor `id`.
+    fn monitor_defaults(&self, id: &str) -> Option<&MonitorConfig> {
+        let monitor = self.monitors.iter().find(|m| m.id == id)?;
+        let model = monitor.model.as_deref().or_else(|| model_of(id));
+        self.config
+            .config
+            .monitors
+            .iter()
+            .find(|entry| entry.fits(model, serial_of(id), monitor.internal))
     }
 
     /// Identifier under which the last run saved this monitor's state on
@@ -5222,6 +5292,7 @@ impl Wm {
                     work_area: m.work_area,
                     dpi: m.dpi,
                     primary: m.primary,
+                    internal: m.internal,
                     paused: ws.is_some_and(|ws| ws.paused),
                     layout: ws.map_or_else(
                         || self.config.config.general.default_layout.clone(),

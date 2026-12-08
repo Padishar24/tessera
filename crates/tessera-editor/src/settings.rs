@@ -5,10 +5,18 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
+use std::collections::HashMap;
+
 use eframe::egui::{self, Color32};
-use tessera_core::config::{AutoApply, Color, Config, Displays, DragModifier, Memory, TaskBar};
+use tessera_core::config::{
+    AutoApply, Color, Config, Displays, DragModifier, Memory, MonitorConfig, TaskBar,
+};
+use tessera_core::geometry::Rect;
+use tessera_core::ipc::{Request, Response};
 use tessera_core::layout::{DEFAULT_LAYOUTS, Layouts};
+use tessera_core::monitor_id::{model_of, serial_of};
 use tessera_core::privacy::HideMode;
+use tessera_core::tree::ZoneMode;
 
 use crate::config_store;
 
@@ -36,7 +44,62 @@ pub struct SettingsApp {
     date_format: String,
     clock_command: String,
     layouts: Vec<String>,
+    /// Number of zones of each layout.
+    zone_counts: HashMap<String, usize>,
+    /// The monitors Tessera arranges, asked for when the window opens.
+    connected: Vec<Connected>,
     status: Option<Status>,
+}
+
+/// A connected monitor, for its row of defaults.
+struct Connected {
+    name: String,
+    model: Option<String>,
+    serial: Option<String>,
+    internal: bool,
+}
+
+impl Connected {
+    /// The criteria of a new `[[monitors]]` entry for this monitor: its
+    /// serial number if it has one, otherwise the laptop panel or the model.
+    fn entry(&self) -> MonitorConfig {
+        match (&self.serial, self.internal) {
+            (Some(serial), _) => MonitorConfig {
+                model: self.model.clone(),
+                serial: Some(serial.clone()),
+                ..MonitorConfig::default()
+            },
+            (None, true) => MonitorConfig {
+                internal: Some(true),
+                ..MonitorConfig::default()
+            },
+            (None, false) => MonitorConfig {
+                model: self.model.clone(),
+                ..MonitorConfig::default()
+            },
+        }
+    }
+}
+
+/// The monitors Tessera arranges now; none if it does not run.
+fn connected_monitors() -> Vec<Connected> {
+    match tessera_win::pipe::call(&Request::QueryState, Duration::from_secs(2)) {
+        Ok(Response::State(state)) => state
+            .monitors
+            .into_iter()
+            .map(|m| Connected {
+                name: if m.internal {
+                    "Laptop panel".into()
+                } else {
+                    m.name
+                },
+                model: model_of(&m.id).map(str::to_owned),
+                serial: serial_of(&m.id).map(str::to_owned),
+                internal: m.internal,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl SettingsApp {
@@ -52,6 +115,8 @@ impl SettingsApp {
             date_format: String::new(),
             clock_command: String::new(),
             layouts: Vec::new(),
+            zone_counts: HashMap::new(),
+            connected: connected_monitors(),
             status: None,
         };
         app.reload();
@@ -76,9 +141,17 @@ impl SettingsApp {
             self.date_format.clone_from(&config.taskbar.date_format);
             self.clock_command.clone_from(&config.taskbar.clock_command);
         }
-        self.layouts = Layouts::parse(&self.layouts_text())
-            .map(|layouts| layouts.iter().map(|l| l.name.clone()).collect())
-            .unwrap_or_default();
+        let layouts = Layouts::parse(&self.layouts_text()).ok();
+        let all = || layouts.iter().flat_map(Layouts::iter);
+        self.layouts = all().map(|l| l.name.clone()).collect();
+        self.zone_counts = all()
+            .map(|l| {
+                (
+                    l.name.clone(),
+                    l.zones(Rect::new(0, 0, 1920, 1080), 0).len(),
+                )
+            })
+            .collect();
     }
 
     /// Reloads `config.toml` if it was changed elsewhere and nothing is
@@ -466,6 +539,62 @@ impl SettingsApp {
                     );
                 },
             );
+            let choices = LayoutChoices {
+                names: &self.layouts,
+                zone_counts: &self.zone_counts,
+                default: &c.general.default_layout.clone(),
+            };
+            const HELP: &str = "Layout and zone modes this monitor starts with where \
+                 Tessera remembers nothing for it ([[monitors]] in config.toml).";
+            let mut gone = drop_stale_modes(&mut c.monitors, &self.zone_counts, choices.default);
+            for monitor in &self.connected {
+                let fits = |e: &MonitorConfig| {
+                    e.fits(
+                        monitor.model.as_deref(),
+                        monitor.serial.as_deref(),
+                        monitor.internal,
+                    )
+                };
+                let index = c.monitors.iter().position(fits);
+                row(ui, &monitor.name, HELP, |ui| {
+                    gone.extend(monitor_defaults(
+                        ui,
+                        &monitor.name,
+                        &mut c.monitors,
+                        index,
+                        &choices,
+                        || monitor.entry(),
+                    ));
+                });
+            }
+            // Entries for monitors that are not connected now.
+            let elsewhere: Vec<usize> = (0..c.monitors.len())
+                .filter(|&i| {
+                    !self.connected.iter().any(|m| {
+                        c.monitors[i].fits(m.model.as_deref(), m.serial.as_deref(), m.internal)
+                    })
+                })
+                .collect();
+            for index in elsewhere {
+                let label = format!("{} (not connected)", describe(&c.monitors[index]));
+                row(ui, &label, HELP, |ui| {
+                    gone.extend(monitor_defaults(
+                        ui,
+                        &label,
+                        &mut c.monitors,
+                        Some(index),
+                        &choices,
+                        MonitorConfig::default,
+                    ));
+                });
+            }
+            // Set back to the defaults: the entry is not needed. Entries the
+            // window did not touch stay as written.
+            gone.sort_unstable();
+            gone.dedup();
+            for index in gone.into_iter().rev() {
+                c.monitors.remove(index);
+            }
         });
         section(ui, "Screen sharing", |ui| {
             let windows = c.privacy.windows.len();
@@ -584,6 +713,158 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
         .show(ui, add);
 }
 
+/// The layouts a monitor can start with.
+struct LayoutChoices<'a> {
+    names: &'a [String],
+    zone_counts: &'a HashMap<String, usize>,
+    /// `general.default_layout`, for monitors without a layout of their own.
+    default: &'a str,
+}
+
+/// Layout and zone modes of the `[[monitors]]` entry `index` (none yet:
+/// `new` makes one once something is chosen). Returns the entry when it
+/// was just set back to the defaults: the caller drops it.
+fn monitor_defaults(
+    ui: &mut egui::Ui,
+    id: &str,
+    entries: &mut Vec<MonitorConfig>,
+    index: Option<usize>,
+    choices: &LayoutChoices<'_>,
+    new: impl FnOnce() -> MonitorConfig,
+) -> Option<usize> {
+    let mut gone = None;
+    let (old_layout, old_zones) = index
+        .map(|i| (entries[i].layout.clone(), entries[i].zones.clone()))
+        .unwrap_or_default();
+    let default = format!("default ({})", choices.default);
+    let mut layout = old_layout.clone();
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(("monitor_layout", id))
+            .selected_text(if layout.is_empty() { &default } else { &layout })
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut layout, String::new(), &default);
+                for name in choices.names {
+                    ui.selectable_value(&mut layout, name.clone(), name);
+                }
+            });
+        let effective = if layout.is_empty() {
+            choices.default
+        } else {
+            &layout
+        };
+        let count = choices.zone_counts.get(effective).copied().unwrap_or(0);
+        // Another layout: its zones start out as auto.
+        let mut zones = if layout == old_layout {
+            old_zones.clone()
+        } else {
+            Vec::new()
+        };
+        let mut modes = if zones.len() == count {
+            zones.clone()
+        } else {
+            vec![ZoneMode::Auto; count]
+        };
+        let shown = modes.clone();
+        for (zone, mode) in modes.iter_mut().enumerate() {
+            egui::ComboBox::from_id_salt(("monitor_zone", id, zone))
+                .selected_text(mode_label(*mode))
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    for choice in [
+                        ZoneMode::Auto,
+                        ZoneMode::Stack,
+                        ZoneMode::Columns,
+                        ZoneMode::Rows,
+                    ] {
+                        ui.selectable_value(mode, choice, mode_label(choice));
+                    }
+                });
+        }
+        if modes != shown {
+            zones = modes;
+        }
+        // All auto is what a zone starts with anyway.
+        if zones.iter().all(|&mode| mode == ZoneMode::Auto) {
+            zones.clear();
+        }
+        if layout == old_layout && zones == old_zones {
+            return;
+        }
+        let emptied = layout.is_empty() && zones.is_empty();
+        match index {
+            Some(i) => {
+                entries[i].layout = layout;
+                entries[i].zones = zones;
+                gone = emptied.then_some(i);
+            }
+            None if emptied => {}
+            None => entries.push(MonitorConfig {
+                layout,
+                zones,
+                ..new()
+            }),
+        }
+    });
+    gone
+}
+
+/// Zone modes that no longer fit the layout they are for, after the
+/// default layout changed, are dropped, so the settings can still be
+/// saved. Returns the entries emptied by that.
+fn drop_stale_modes(
+    entries: &mut [MonitorConfig],
+    zone_counts: &HashMap<String, usize>,
+    default: &str,
+) -> Vec<usize> {
+    let mut emptied = Vec::new();
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let layout = if entry.layout.is_empty() {
+            default
+        } else {
+            &entry.layout
+        };
+        // A layout whose zones are not known: leave it to the check on save.
+        let Some(&count) = zone_counts.get(layout) else {
+            continue;
+        };
+        if entry.zones.is_empty() || entry.zones.len() == count {
+            continue;
+        }
+        entry.zones.clear();
+        if entry.layout.is_empty() {
+            emptied.push(index);
+        }
+    }
+    emptied
+}
+
+/// Which monitor a `[[monitors]]` entry is for, in words.
+fn describe(entry: &MonitorConfig) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(model) = &entry.model {
+        parts.push(model.clone());
+    }
+    if let Some(serial) = &entry.serial {
+        parts.push(format!("serial {serial}"));
+    }
+    match entry.internal {
+        Some(true) => parts.push("laptop panel".into()),
+        Some(false) => parts.push("external".into()),
+        None => {}
+    }
+    parts.join(", ")
+}
+
+fn mode_label(mode: ZoneMode) -> &'static str {
+    match mode {
+        ZoneMode::Auto => "auto",
+        ZoneMode::Stack => "stack",
+        ZoneMode::Columns => "columns",
+        ZoneMode::Rows => "rows",
+    }
+}
+
 fn row(ui: &mut egui::Ui, label: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
     row_if(ui, true, label, help, add);
 }
@@ -692,5 +973,33 @@ mod tests {
         ] {
             assert!(!modifier_label(modifier).is_empty());
         }
+    }
+
+    #[test]
+    fn modes_that_no_longer_fit_the_default_layout_are_dropped() {
+        let counts = HashMap::from([("single".to_owned(), 1), ("halves".to_owned(), 2)]);
+        let stack = |layout: &str, zones: usize| MonitorConfig {
+            model: Some("X".into()),
+            layout: layout.into(),
+            zones: vec![ZoneMode::Stack; zones],
+            ..MonitorConfig::default()
+        };
+        // The default layout went from "single" to "halves".
+        let mut entries = vec![
+            stack("", 1),       // was for "single": emptied
+            stack("single", 1), // own layout: fits
+            stack("halves", 1), // own layout, wrong count: keeps its layout
+            stack("", 2),       // fits the new default
+            stack("gone", 3),   // unknown layout: left to the check
+            MonitorConfig {
+                model: Some("Y".into()),
+                ..MonitorConfig::default()
+            }, // written by hand without anything: untouched
+        ];
+        let emptied = drop_stale_modes(&mut entries, &counts, "halves");
+        assert_eq!(emptied, vec![0]);
+        let zones: Vec<usize> = entries.iter().map(|e| e.zones.len()).collect();
+        assert_eq!(zones, vec![0, 1, 0, 2, 3, 0]);
+        assert_eq!(entries[2].layout, "halves");
     }
 }

@@ -3,7 +3,7 @@
 
 use anyhow::{Context, bail};
 use tessera_core::action::Action;
-use tessera_core::config::{Config, LoadedConfig};
+use tessera_core::config::{Config, LoadedConfig, MonitorConfig};
 use tessera_core::keys::{KeyCombo, windows_function};
 use tessera_core::shortcuts::{Overview, Source};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Key, Table, value};
@@ -105,19 +105,45 @@ pub fn set_options(
             None => table[key.as_str()] = Item::Value(new),
         }
     }
+    if before.monitors != after.monitors {
+        set_monitors(&mut doc, &after.monitors)?;
+    }
     validated(text, doc, layouts)
+}
+
+/// Writes the `[[monitors]]` entries anew (comments within them do not
+/// stay); none: the key goes.
+fn set_monitors(doc: &mut DocumentMut, monitors: &[MonitorConfig]) -> anyhow::Result<()> {
+    if monitors.is_empty() {
+        doc.remove("monitors");
+        return Ok(());
+    }
+    let mut entries = ArrayOfTables::new();
+    for monitor in monitors {
+        // Keys in the order of the fields, not sorted.
+        let written: DocumentMut = toml::to_string(monitor)?.parse()?;
+        let mut table = written.as_table().clone();
+        table.decor_mut().set_prefix("\n");
+        entries.push(table);
+    }
+    doc.insert("monitors", Item::ArrayOfTables(entries));
+    Ok(())
 }
 
 /// `section.key` of every general setting that differs, e.g. for the log.
 pub fn changed_options(before: &Config, after: &Config) -> Vec<String> {
-    option_changes(before, after)
+    let mut changed: Vec<String> = option_changes(before, after)
         .map(|changes| {
             changes
                 .into_iter()
                 .map(|(section, key, _)| format!("{section}.{key}"))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if before.monitors != after.monitors {
+        changed.push("monitors".into());
+    }
+    changed
 }
 
 /// (section, key, new value) of every general setting that changed.
@@ -523,6 +549,50 @@ mod tests {
         after.restore.memory = Memory::Disk;
         let saved = set_options(text, DEFAULT_LAYOUTS, &before, &after).unwrap();
         assert_eq!(saved, "[gaps]\ninner = 4\n\n[restore]\nmemory = \"disk\"\n");
+    }
+
+    #[test]
+    fn monitor_defaults_are_written_as_entries() {
+        use tessera_core::config::MonitorConfig;
+        use tessera_core::tree::ZoneMode;
+        let text = "# Mine\n[gaps]\ninner = 4\n";
+        let before = config_of(text);
+        let mut after = before.clone();
+        after.monitors.push(MonitorConfig {
+            model: Some("DELD12C".into()),
+            serial: Some("GSR6KK3".into()),
+            layout: "columns-2".into(),
+            zones: vec![ZoneMode::Auto, ZoneMode::Stack],
+            ..MonitorConfig::default()
+        });
+        after.monitors.push(MonitorConfig {
+            internal: Some(true),
+            zones: vec![ZoneMode::Stack],
+            ..MonitorConfig::default()
+        });
+        assert_eq!(changed_options(&before, &after), ["monitors"]);
+        let saved = set_options(text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        assert_eq!(config_of(&saved), after);
+        assert!(saved.starts_with("# Mine\n[gaps]\ninner = 4\n"));
+        assert!(
+            saved.contains("[[monitors]]\nmodel = \"DELD12C\""),
+            "{saved}"
+        );
+        assert!(saved.contains("zones = [\"auto\", \"stack\"]"));
+
+        // The last one goes: the other stays, without the entries' order changing.
+        let before = config_of(&saved);
+        let mut fewer = before.clone();
+        fewer.monitors.pop();
+        let saved = set_options(&saved, DEFAULT_LAYOUTS, &before, &fewer).unwrap();
+        assert_eq!(config_of(&saved), fewer);
+        // None left: the key goes.
+        let before = config_of(&saved);
+        let mut none = before.clone();
+        none.monitors.clear();
+        let saved = set_options(&saved, DEFAULT_LAYOUTS, &before, &none).unwrap();
+        assert!(!saved.contains("monitors"));
+        assert_eq!(config_of(&saved), none);
     }
 
     #[test]

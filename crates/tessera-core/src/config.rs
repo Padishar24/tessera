@@ -14,6 +14,7 @@ use crate::layout::{DEFAULT_LAYOUTS, Layouts};
 use crate::privacy::{Privacy, PrivacyConfig};
 use crate::rules::{RuleConfig, Rules};
 use crate::scratchpad::{ScratchpadConfig, Scratchpads};
+use crate::tree::ZoneMode;
 
 /// The bundled default configuration; copied to
 /// `%APPDATA%\Tessera\config.toml` on first start.
@@ -31,6 +32,8 @@ pub struct Config {
     pub displays: Displays,
     pub restore: Restore,
     pub scenes: SceneSettings,
+    /// Layout and zone modes per monitor (`[[monitors]]`).
+    pub monitors: Vec<MonitorConfig>,
     /// Windows hidden while the screen is shared.
     pub privacy: PrivacyConfig,
     /// Key combination → action, e.g. `"win+alt+h" = "focus left"`.
@@ -270,6 +273,44 @@ pub enum AutoApply {
     Never,
 }
 
+/// Defaults for a monitor (`[[monitors]]`): layout and zone modes it starts
+/// with where nothing is remembered for it. The first entry whose criteria
+/// all fit applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MonitorConfig {
+    /// Model code as in the monitor's identifier, e.g. `DELD12C`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Serial number as in the monitor's identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// `true`: the laptop's own panel; `false`: any other monitor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+    /// Layout from `layouts.toml`; empty: `general.default_layout`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub layout: String,
+    /// Mode of each zone of the layout, e.g. `["auto", "stack"]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<ZoneMode>,
+}
+
+impl MonitorConfig {
+    /// Does the entry fit a monitor with this model, serial number and
+    /// kind? Criteria that are not given fit any monitor.
+    pub fn fits(&self, model: Option<&str>, serial: Option<&str>, internal: bool) -> bool {
+        let same = |wanted: &Option<String>, actual: Option<&str>| {
+            wanted
+                .as_deref()
+                .is_none_or(|w| actual.is_some_and(|a| a.eq_ignore_ascii_case(w)))
+        };
+        same(&self.model, model)
+            && same(&self.serial, serial)
+            && self.internal.is_none_or(|i| i == internal)
+    }
+}
+
 /// Color in the format `#rrggbb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -390,6 +431,34 @@ impl LoadedConfig {
                 "general.default_layout: layout `{}` does not exist in layouts.toml",
                 config.general.default_layout
             ));
+        }
+        for (index, monitor) in config.monitors.iter().enumerate() {
+            let entry = format!("monitors[{}]", index + 1);
+            if monitor.model.is_none() && monitor.serial.is_none() && monitor.internal.is_none() {
+                errors.push(format!(
+                    "{entry}: needs `model`, `serial` or `internal` to say which monitor it is for"
+                ));
+            }
+            let layout = if monitor.layout.is_empty() {
+                &config.general.default_layout
+            } else {
+                &monitor.layout
+            };
+            match layouts.get(layout) {
+                None if !monitor.layout.is_empty() => errors.push(format!(
+                    "{entry}.layout: layout `{layout}` does not exist in layouts.toml"
+                )),
+                Some(found) if !monitor.zones.is_empty() => {
+                    let count = found.zones(Rect::new(0, 0, 1920, 1080), 0).len();
+                    if monitor.zones.len() != count {
+                        errors.push(format!(
+                            "{entry}.zones: layout `{layout}` has {count} zones, {} modes given",
+                            monitor.zones.len()
+                        ));
+                    }
+                }
+                _ => {}
+            }
         }
 
         let mut bindings: BTreeMap<KeyCombo, (String, Action)> = BTreeMap::new();
@@ -590,6 +659,56 @@ height = 4
             ),
             Err(ConfigError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn monitor_defaults_are_checked_and_fit_by_their_criteria() {
+        let loaded = LoadedConfig::parse(
+            r#"
+            [[monitors]]
+            model = "DELD12C"
+            layout = "columns-2"
+            zones = ["auto", "stack"]
+
+            [[monitors]]
+            internal = true
+            zones = ["stack"]
+            "#,
+        )
+        .unwrap()
+        .config;
+        let [wide, laptop] = &loaded.monitors[..] else {
+            panic!("two entries");
+        };
+        assert!(wide.fits(Some("deld12c"), Some("GSR6KK3"), false));
+        assert!(!wide.fits(Some("DELA07B"), None, false));
+        assert!(!wide.fits(None, None, false));
+        assert!(laptop.fits(Some("BOE0B44"), None, true));
+        assert!(!laptop.fits(Some("BOE0B44"), None, false));
+        assert_eq!(laptop.zones, [ZoneMode::Stack]);
+
+        let ConfigError::Invalid(errors) = LoadedConfig::parse(
+            r#"
+            [[monitors]]
+            layout = "columns-2"
+
+            [[monitors]]
+            model = "X"
+            layout = "nope"
+
+            [[monitors]]
+            serial = "1"
+            layout = "columns-2"
+            zones = ["auto"]
+            "#,
+        )
+        .unwrap_err() else {
+            panic!("expected validation errors");
+        };
+        assert_eq!(errors.len(), 3, "{errors:#?}");
+        assert!(errors[0].starts_with("monitors[1]:"));
+        assert!(errors[1].starts_with("monitors[2].layout:"));
+        assert!(errors[2].starts_with("monitors[3].zones:"));
     }
 
     #[test]

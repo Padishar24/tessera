@@ -61,6 +61,14 @@ pub fn serial_id(model: &str, serial: &str) -> String {
     format!("DISPLAY#{model}#{serial}")
 }
 
+/// Serial number contained in an identifier made by [`serial_id`]; `None`
+/// for device paths and GDI names.
+pub fn serial_of(id: &str) -> Option<&str> {
+    let mut parts = id.strip_prefix("DISPLAY#")?.split('#');
+    let (_model, serial) = (parts.next()?, parts.next()?);
+    (parts.next().is_none() && !serial.is_empty()).then_some(serial)
+}
+
 /// Identifiers of the connected monitors, in the order given:
 ///
 /// 1. With a serial number: [`serial_id`]. The serial is that of the
@@ -264,6 +272,15 @@ mod tests {
         assert_eq!(model_of("A"), None);
         assert_eq!(model_of(r"\\?\USB#VID_1234#x"), None);
         assert_eq!(model_of(r"\\?\DISPLAY##x"), None);
+    }
+
+    #[test]
+    fn serial_from_serial_id_only() {
+        assert_eq!(serial_of(&serial_id("DELD12C", "GSR6KK3")), Some("GSR6KK3"));
+        assert_eq!(serial_of(S3422_DOCK_B), None);
+        assert_eq!(serial_of(LAPTOP), None);
+        assert_eq!(serial_of(r"\\.\DISPLAY2"), None);
+        assert_eq!(serial_of("DISPLAY#DELD12C#"), None);
     }
 
     #[test]

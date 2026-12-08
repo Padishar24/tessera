@@ -87,6 +87,9 @@ pub struct MonitorState {
     pub work_area: Rect,
     pub dpi: u32,
     pub primary: bool,
+    /// The laptop's own panel.
+    #[serde(default)]
+    pub internal: bool,
     /// Tiling is paused on this monitor.
     pub paused: bool,
     /// Active layout on the current desktop.

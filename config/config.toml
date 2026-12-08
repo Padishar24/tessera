@@ -96,6 +96,18 @@ memory = "session"
 [scenes]
 auto_apply = "on-connect"
 
+# Layout and zone modes a monitor starts with where nothing is remembered
+# for it. The first entry whose criteria (model, serial, internal) all fit
+# applies; model and serial as in the monitor's identifier.
+# [[monitors]]
+# model = "DELD12C"
+# layout = "columns-2"
+# zones = ["auto", "stack"]
+#
+# [[monitors]]
+# internal = true    # the laptop panel
+# zones = ["stack"]
+
 # Private windows, hidden while the screen is shared (e.g. in Teams) and
 # back when it ends. Nothing is hidden until windows are listed below.
 [privacy]

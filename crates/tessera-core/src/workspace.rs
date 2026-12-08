@@ -1,6 +1,8 @@
 //! Workspace of a monitor on a virtual desktop: the zones
 //! of a layout, each with its own tiling tree.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::action::Direction;
 use crate::geometry::Rect;
 use crate::nav;
@@ -61,7 +63,13 @@ pub struct Workspace {
     pub paused: bool,
     /// Last focused window; new windows go next to it.
     pub last_focus: Option<WindowId>,
+    /// How the windows were arranged in the other layouts used here, by
+    /// layout name: switching back brings that arrangement back.
+    other_layouts: HashMap<String, Vec<SavedZone>>,
 }
+
+/// Arrangement and mode of a zone, kept while another layout is used.
+type SavedZone = (Tree, ZoneMode);
 
 impl Workspace {
     pub fn new(layout: impl Into<String>, zones: &[Rect], gap: i32) -> Self {
@@ -79,6 +87,7 @@ impl Workspace {
             gap,
             paused: false,
             last_focus: None,
+            other_layouts: HashMap::new(),
         }
     }
 
@@ -122,6 +131,96 @@ impl Workspace {
             let zone = &mut self.zones[index];
             zone.tree
                 .insert_in_mode(id, zone.mode, None, zone.rect, gap);
+        }
+    }
+
+    /// Switches to layout `name` with the zones `rects`. The arrangement of
+    /// the current layout is kept; if `name` was used here before (with as
+    /// many zones as now), its arrangement comes back: zone modes, splits
+    /// and stacks, without the windows that left since. Windows that came
+    /// since go into the zone with their current zone's number (or the
+    /// last one). Otherwise the windows are distributed as by
+    /// [`set_zones`](Self::set_zones).
+    pub fn switch_layout(&mut self, name: impl Into<String>, rects: &[Rect], gap: i32) {
+        let name = name.into();
+        if name == self.layout {
+            self.set_zones(rects, gap);
+            return;
+        }
+        let current = self
+            .zones
+            .iter()
+            .map(|z| (z.tree.clone(), z.mode))
+            .collect();
+        let old = std::mem::replace(&mut self.layout, name.clone());
+        self.other_layouts.insert(old, current);
+        match self
+            .other_layouts
+            .remove(&name)
+            .filter(|saved| saved.len() == rects.len())
+        {
+            Some(saved) => self.restore_zones(saved, rects, gap),
+            None => self.set_zones(rects, gap),
+        }
+    }
+
+    /// Takes over the arrangement of `saved`, a copy of this workspace from
+    /// earlier (e.g. before the monitor setup changed): zone modes, splits
+    /// and stacks come back for the windows that are still here, as with
+    /// [`switch_layout`](Self::switch_layout). `false` (nothing changes) if
+    /// the layout is another one now.
+    pub fn restore_arrangement(&mut self, saved: &Workspace) -> bool {
+        if saved.layout != self.layout || saved.zones.len() != self.zones.len() {
+            return false;
+        }
+        let rects: Vec<Rect> = self.zones.iter().map(|z| z.rect).collect();
+        let zones = saved
+            .zones
+            .iter()
+            .map(|z| (z.tree.clone(), z.mode))
+            .collect();
+        self.restore_zones(zones, &rects, self.gap);
+        true
+    }
+
+    /// Puts back the arrangement `saved` (one entry per rect) for the
+    /// windows that are here; the others join by zone number. A zone that
+    /// is arranged that way already stays as it is, with what it remembers
+    /// for windows that are minimized.
+    fn restore_zones(&mut self, saved: Vec<SavedZone>, rects: &[Rect], gap: i32) {
+        let here: Vec<(WindowId, usize)> = self
+            .zones
+            .iter()
+            .enumerate()
+            .flat_map(|(index, z)| z.tree.windows().into_iter().map(move |id| (id, index)))
+            .collect();
+        let present: HashSet<WindowId> = here.iter().map(|(id, _)| *id).collect();
+        self.gap = gap;
+        let mut old = std::mem::take(&mut self.zones).into_iter();
+        self.zones = saved
+            .into_iter()
+            .zip(rects)
+            .map(|((tree, mode), rect)| {
+                let tree = tree.pruned(|w| present.contains(&w));
+                let remembered = old
+                    .next()
+                    .filter(|z| z.tree == tree && z.mode == mode)
+                    .and_then(|z| z.remembered);
+                Zone {
+                    rect: *rect,
+                    tree,
+                    mode,
+                    remembered,
+                }
+            })
+            .collect();
+        let last = self.zones.len().saturating_sub(1);
+        for (id, index) in here {
+            if !self.contains(id) {
+                let zone = &mut self.zones[index.min(last)];
+                zone.tree
+                    .insert_in_mode(id, zone.mode, None, zone.rect, gap);
+            }
         }
     }
 
@@ -833,6 +932,89 @@ mod tests {
         few.set_zones(&thirds, 10);
         assert_eq!(few.zone_of(1), Some(0));
         assert_eq!(few.zone_of(2), Some(1));
+    }
+
+    /// Windows of a monitor that went away pass through, the zone modes
+    /// change with the setup and back: the earlier copy brings the host's
+    /// own arrangement back, splits and the front of its stack included.
+    #[test]
+    fn the_arrangement_from_before_comes_back_after_guests_left() {
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(0), Some(1));
+        ws.with_tree(1, |tree, _, _| tree.resize(1, 0.2));
+        ws.set_zone_mode(1, ZoneMode::Stack, None);
+        for id in 3..=5 {
+            ws.insert(id, Some(1), None);
+        }
+        ws.with_tree(4, |tree, _, _| tree.activate(4));
+        let before = ws.clone();
+
+        ws.restore_modes(&[ZoneMode::Stack, ZoneMode::Stack]);
+        ws.insert(10, Some(1), None);
+        ws.insert(11, Some(0), None);
+        ws.remove(10);
+        ws.remove(11);
+        ws.restore_modes(&[ZoneMode::Auto, ZoneMode::Stack]);
+        assert_ne!(ws.zones(), before.zones());
+
+        assert!(ws.restore_arrangement(&before));
+        assert_eq!(ws.zones(), before.zones());
+
+        // A guest that stays joins by its zone number.
+        ws.insert(12, Some(0), None);
+        assert!(ws.restore_arrangement(&before));
+        assert_eq!(ws.zone_of(12), Some(0));
+
+        // Another layout now: nothing changes.
+        let mut other = Workspace::new("other", &[LEFT, RIGHT], 10);
+        other.insert(1, Some(0), None);
+        assert!(!other.restore_arrangement(&before));
+        assert_eq!(other.windows(), vec![1]);
+    }
+
+    #[test]
+    fn switching_back_to_a_layout_brings_its_arrangement_back() {
+        let thirds = [
+            Rect::new(0, 0, 333, 600),
+            Rect::new(333, 0, 333, 600),
+            Rect::new(666, 0, 334, 600),
+        ];
+        // Auto [1, 2] | Stack [3, 4, 5] with 4 in front and a hand-set split.
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(0), Some(1));
+        ws.set_zone_mode(1, ZoneMode::Stack, None);
+        for id in 3..=5 {
+            ws.insert(id, Some(1), None);
+        }
+        ws.with_tree(4, |tree, _, _| tree.activate(4));
+        ws.with_tree(1, |tree, _, _| tree.resize(1, 0.2));
+        let before = ws.zones().to_vec();
+
+        ws.switch_layout("thirds", &thirds, 10);
+        assert_eq!(ws.layout, "thirds");
+        assert!(ws.zones().iter().all(|z| z.mode == ZoneMode::Auto));
+        ws.switch_layout("columns-2", &[LEFT, RIGHT], 10);
+        assert_eq!(ws.layout, "columns-2");
+        assert_eq!(ws.zones(), &before[..]);
+
+        // Windows that left meanwhile are gone, those that came join by
+        // their zone's number; the other layout is remembered as it was left.
+        ws.switch_layout("thirds", &thirds, 10);
+        ws.remove(3);
+        ws.insert(6, Some(2), None);
+        ws.switch_layout("columns-2", &[LEFT, RIGHT], 10);
+        assert_eq!(ws.zones()[0].tree.windows(), vec![1, 2]);
+        assert_eq!(ws.zones()[1].mode, ZoneMode::Stack);
+        // 6 joins the stack like a new window, beside the one in front.
+        assert_eq!(ws.zones()[1].tree.windows(), vec![4, 6, 5]);
+        assert_eq!(ws.zones()[0].tree, before[0].tree);
+
+        // A layout whose zone count changed meanwhile: distributed anew.
+        ws.switch_layout("thirds", &[LEFT, RIGHT], 10);
+        assert_eq!(ws.layout, "thirds");
+        assert_eq!(ws.windows().len(), 5);
     }
 
     #[test]
