@@ -1,23 +1,24 @@
 //! The app launcher (action `launch`): a search field over the apps of the
-//! Start menu. Enter switches to an app that is running and starts it
-//! otherwise; its new window lands in the zone the launcher was opened
-//! from. `>` runs a command line.
+//! Start menu and the open windows of the current desktop. Enter switches
+//! to an app that is running and starts it otherwise; its new window lands
+//! in the zone the launcher was opened from. A window found by its title
+//! gets the focus. `>` runs a command line.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tessera_core::launcher::{self as search, History};
+use tessera_core::launcher::{self as search, History, Hit, OpenWindow};
 use tessera_core::scratchpad::expand_env;
 use tessera_win::apps::{self, App};
-use tessera_win::icon::Icon;
+use tessera_win::icon::{self, Icon};
 use tessera_win::launcher::{LauncherInput, LauncherKey, LauncherWindow, Row, View};
 use tessera_win::msgloop::Waker;
 use tessera_win::shell;
 use tessera_win::window::{self, Window};
 
-use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, position};
+use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, position, props};
 use crate::paths;
 use tessera_core::geometry::Rect;
 
@@ -35,7 +36,7 @@ const SLIDE: Duration = Duration::from_millis(150);
 const SLIDE_FRAME_MS: u32 = 10;
 /// Command lines remembered while Tessera runs (never written to disk).
 const MAX_COMMANDS: usize = 20;
-const PLACEHOLDER: &str = "Search apps  \u{b7}  > runs a command";
+const PLACEHOLDER: &str = "Search apps and windows  \u{b7}  > runs a command";
 
 /// What the thread reading the apps hands over, and whether it is done.
 type Delivery = (anyhow::Result<Vec<App>>, bool);
@@ -75,6 +76,12 @@ struct Session {
     previous: Option<Window>,
     /// The running apps (by index into `apps`) and their topmost window.
     running: HashMap<usize, Window>,
+    /// The windows that can be switched to, topmost first, with their app
+    /// (index into `apps`), and the same as the search sees them.
+    windows: Vec<(Window, Option<usize>)>,
+    window_entries: Vec<OpenWindow>,
+    /// Icons of windows whose app has none, read when they are shown.
+    window_icons: HashMap<Window, Option<Icon>>,
     /// Starting the selected command failed.
     error: Option<String>,
 }
@@ -82,6 +89,8 @@ struct Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     App(usize),
+    /// An open window, by index into the session's windows.
+    Window(usize),
     /// A command line; `recent` if it was run before.
     Command {
         line: String,
@@ -178,10 +187,7 @@ impl Wm {
         // Indexes into the old list are stale: the open launcher finds the
         // running apps again.
         if launcher.session.is_some() {
-            let running = self.running_apps();
-            if let Some(session) = &mut self.launcher.session {
-                session.running = running;
-            }
+            self.find_open_windows();
         }
     }
 
@@ -211,7 +217,6 @@ impl Wm {
         if stale {
             self.read_apps();
         }
-        let running = self.running_apps();
         let anchor = zone
             .and_then(|z| Some(self.workspaces.get(&key)?.zones().get(z)?.rect))
             .or_else(|| {
@@ -228,9 +233,13 @@ impl Wm {
             anchor,
             opened: Instant::now(),
             previous: position::foreground(),
-            running,
+            running: HashMap::new(),
+            windows: Vec::new(),
+            window_entries: Vec::new(),
+            window_icons: HashMap::new(),
             error: None,
         });
+        self.find_open_windows();
         self.update_launcher_results();
         self.draw_launcher();
         if !self.launcher.window.focus() {
@@ -261,11 +270,50 @@ impl Wm {
         }
     }
 
-    /// The apps with a window, by index into the apps, and their topmost
-    /// window: the window's AppUserModelID names the app, or else its
-    /// program is the program of exactly one app (`cmd.exe` belongs to
-    /// many prompts, `mmc.exe` to no app).
-    fn running_apps(&self) -> HashMap<usize, Window> {
+    /// Finds the windows of the current desktop for the open launcher, and
+    /// with them the running apps.
+    fn find_open_windows(&mut self) {
+        let (windows, titles): (Vec<_>, Vec<_>) = self
+            .open_windows()
+            .into_iter()
+            .map(|entry| (entry, entry.0.title()))
+            .filter(|(_, title)| !title.trim().is_empty())
+            .unzip();
+        let launcher = &self.launcher;
+        let mut running = HashMap::new();
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for (window, app) in &windows {
+            if let Some(app) = app {
+                running.entry(*app).or_insert(*window);
+                *counts.entry(*app).or_default() += 1;
+            }
+        }
+        let window_entries = windows
+            .iter()
+            .zip(titles)
+            .map(|((window, app), title)| OpenWindow {
+                title,
+                app: match app {
+                    Some(app) => Some(launcher.apps[*app].name.clone()),
+                    None => self.windows.get(window).map(|t| program_name(&t.exe)),
+                },
+                only_of: app.filter(|app| counts.get(app) == Some(&1)),
+            })
+            .collect();
+        if let Some(session) = &mut self.launcher.session {
+            session.running = running;
+            session.windows = windows;
+            session.window_entries = window_entries;
+        }
+    }
+
+    /// The windows of the current desktop that the launcher lists, topmost
+    /// first, and the app each belongs to (index into the apps): its
+    /// AppUserModelID names the app, or else its program is the program of
+    /// exactly one app (`cmd.exe` belongs to many prompts, `mmc.exe` to no
+    /// app). Scratchpads and hidden private windows are left out, and while
+    /// the private windows are hidden, also private ones that are not.
+    fn open_windows(&self) -> Vec<(Window, Option<usize>)> {
         let launcher = &self.launcher;
         let by_id: HashMap<&str, usize> = launcher
             .apps
@@ -282,14 +330,16 @@ impl Wm {
                     .or_insert(Some(i));
             }
         }
-        let mut running = HashMap::new();
+        let mut found = Vec::new();
         // Topmost first: the first window of an app is its topmost one.
         for window in window::enumerate() {
-            let listed = self
-                .windows
-                .get(&window)
-                .is_some_and(|t| t.mode != Mode::Scratchpad);
-            if !listed || self.is_on_other_desktop(window) {
+            let Some(tracked) = self.windows.get(&window) else {
+                continue;
+            };
+            let private = self.privacy.is_some()
+                && (self.is_hidden_private(window)
+                    || self.config.privacy.is_private(props(tracked)));
+            if tracked.mode == Mode::Scratchpad || private || self.is_on_other_desktop(window) {
                 continue;
             }
             let app_id = apps::window_app_id(window);
@@ -302,11 +352,9 @@ impl Wm {
                     .exe_path()
                     .and_then(|path| programs.get(&path.to_lowercase()).copied().flatten()),
             };
-            if let Some(i) = app {
-                running.entry(i).or_insert(window);
-            }
+            found.push((window, app));
         }
-        running
+        found
     }
 
     fn update_launcher_results(&mut self) {
@@ -335,14 +383,18 @@ impl Wm {
                     .take(search::MAX_RESULTS)
                     .collect()
             }
-            None => search::rank(
+            None => search::rank_with_windows(
                 &session.query,
                 &launcher.entries,
+                &session.window_entries,
                 &launcher.history,
                 now_secs(),
             )
             .into_iter()
-            .map(Entry::App)
+            .map(|hit| match hit {
+                Hit::App(i) => Entry::App(i),
+                Hit::Window(i) => Entry::Window(i),
+            })
             .collect(),
         };
         session.selected = 0;
@@ -351,7 +403,7 @@ impl Wm {
 
     fn draw_launcher(&mut self) {
         let launcher = &mut self.launcher;
-        let Some(session) = &launcher.session else {
+        let Some(session) = &mut launcher.session else {
             return;
         };
         let Some(monitor) = self
@@ -362,6 +414,21 @@ impl Wm {
         else {
             return;
         };
+        // Windows whose app has no icon show their own.
+        for entry in &session.results {
+            if let Entry::Window(i) = entry {
+                let (window, app) = session.windows[*i];
+                let has_app_icon =
+                    app.is_some_and(|app| launcher.icons.contains_key(&launcher.apps[app].id));
+                if !has_app_icon {
+                    session
+                        .window_icons
+                        .entry(window)
+                        .or_insert_with(|| icon::load(window, ICON_SIZE, monitor.dpi));
+                }
+            }
+        }
+        let session = &*session;
         let details: Vec<String> = session
             .results
             .iter()
@@ -371,6 +438,17 @@ impl Wm {
                     "Running \u{b7} Enter switches to it, Shift+Enter starts another".into()
                 }
                 Entry::App(_) => String::new(),
+                Entry::Window(index) => {
+                    let (window, _) = session.windows[*index];
+                    let mut detail = "Open window".to_owned();
+                    if let Some(app) = &session.window_entries[*index].app {
+                        detail.push_str(&format!(" \u{b7} {app}"));
+                    }
+                    if window.is_minimized() {
+                        detail.push_str(" \u{b7} minimized");
+                    }
+                    detail
+                }
                 Entry::Command { .. } if i == session.selected && session.error.is_some() => {
                     session.error.clone().unwrap_or_default()
                 }
@@ -391,6 +469,16 @@ impl Wm {
                         icon: launcher.icons.get(&app.id),
                     }
                 }
+                Entry::Window(index) => {
+                    let (window, app) = session.windows[*index];
+                    Row {
+                        title: &session.window_entries[*index].title,
+                        detail,
+                        icon: app
+                            .and_then(|app| launcher.icons.get(&launcher.apps[app].id))
+                            .or_else(|| session.window_icons.get(&window)?.as_ref()),
+                    }
+                }
                 Entry::Command { line, .. } => Row {
                     title: line,
                     detail,
@@ -405,7 +493,7 @@ impl Wm {
         } else if launcher.apps.is_empty() && launcher.reading {
             "Reading the apps\u{2026}"
         } else {
-            "No app found"
+            "Nothing found"
         };
         let appearance = &self.config.config.appearance;
         let t = (session.opened.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
@@ -511,6 +599,13 @@ impl Wm {
         };
         match entry {
             Entry::App(app) => self.choose_app(app, new),
+            Entry::Window(index) => {
+                let window = session.windows[index].0;
+                self.end_launcher(false);
+                if window.exists() {
+                    self.activate(window);
+                }
+            }
             Entry::Command { line, .. } => {
                 if let Err(message) = self.run_command(&line) {
                     tracing::info!("launcher: {message}");
@@ -619,6 +714,16 @@ impl Wm {
     }
 }
 
+/// What a window without an app is found by: its program's file name
+/// without `.exe`, e.g. `mmc`.
+fn program_name(exe: &str) -> String {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    match name.len().checked_sub(4) {
+        Some(stem) if name[stem..].eq_ignore_ascii_case(".exe") => name[..stem].to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
 /// File name of a program path if it is an `.exe`, e.g. `Code.exe`.
 fn program_file(path: &str) -> Option<String> {
     let path = Path::new(path);
@@ -641,5 +746,13 @@ mod tests {
         );
         assert_eq!(program_file(r"C:\WINDOWS\system32\eventvwr.msc"), None);
         assert_eq!(program_file("notepad"), None);
+    }
+
+    #[test]
+    fn program_name_drops_folder_and_exe() {
+        assert_eq!(program_name("mmc.exe"), "mmc");
+        assert_eq!(program_name(r"C:\Windows\System32\MMC.EXE"), "MMC");
+        assert_eq!(program_name("tool"), "tool");
+        assert_eq!(program_name("é.exe"), "é");
     }
 }

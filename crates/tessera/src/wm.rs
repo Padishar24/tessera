@@ -78,6 +78,8 @@ const CLOCK_TIMER: usize = 5;
 /// before Tessera looks whether it stayed behind.
 const DESKTOP_FOCUS_TIMER: usize = 6;
 const DESKTOP_FOCUS_MS: u32 = 150;
+/// Windows remembered for `focus-last`; older ones are dropped.
+const FOCUS_HISTORY: usize = 64;
 /// How long the pointer rests on an entry of a task bar before the picture
 /// of its window appears.
 const HOVER_TIMER: usize = 7;
@@ -480,6 +482,9 @@ pub struct Wm {
     attention: HashSet<Window>,
     /// The window that last had the focus on each desktop (by GUID).
     desktop_focus: HashMap<String, Window>,
+    /// Managed windows in the order they had the focus, the most recent
+    /// last (action `focus-last`).
+    focus_history: Vec<Window>,
     bar_drag: Option<BarDrag>,
     /// The task bar entry the pointer is on: the bar and the window.
     hover: Option<(usize, Window)>,
@@ -551,6 +556,7 @@ impl Wm {
             desktop_ids: Vec::new(),
             attention: HashSet::new(),
             desktop_focus: HashMap::new(),
+            focus_history: Vec::new(),
             hover: None,
             preview: None,
             bar_drag: None,
@@ -2331,6 +2337,7 @@ impl Wm {
         self.drifting.remove(&window);
         self.attention.remove(&window);
         self.desktop_focus.retain(|_, w| *w != window);
+        self.focus_history.retain(|w| *w != window);
         self.parked.forget_window(window.id());
         if let Some(session) = &mut self.privacy {
             session.hidden.remove(&window);
@@ -2641,6 +2648,7 @@ impl Wm {
         self.attention.remove(&window);
         self.update_border(Some(window));
         self.note_desktop_focus(window);
+        self.note_focus_history(window);
         let Some(key) = self.workspace_of(window) else {
             self.refresh_bars();
             return;
@@ -2657,6 +2665,45 @@ impl Wm {
             // Update the z-order of the tab bars.
             self.refresh_bars();
         }
+    }
+
+    /// Remembers in which order managed windows had the focus; scratchpads
+    /// do not count.
+    fn note_focus_history(&mut self, window: Window) {
+        if !self
+            .windows
+            .get(&window)
+            .is_some_and(|t| t.mode != Mode::Scratchpad)
+        {
+            return;
+        }
+        self.focus_history.retain(|w| *w != window);
+        self.focus_history.push(window);
+        if self.focus_history.len() > FOCUS_HISTORY {
+            self.focus_history.remove(0);
+        }
+    }
+
+    /// Action `focus-last`: the window that had the focus before the
+    /// current one, on this desktop; pressed again, back. Restores it if
+    /// it is minimized and brings it to the front of its stack.
+    fn focus_last(&mut self) -> Result<(), String> {
+        let current = self.focused();
+        let previous = self
+            .focus_history
+            .iter()
+            .rev()
+            .copied()
+            .filter(|w| Some(*w) != current)
+            .find(|w| {
+                w.exists()
+                    && self.windows.contains_key(w)
+                    && !self.is_hidden_private(*w)
+                    && !self.is_on_other_desktop(*w)
+            })
+            .ok_or("no window had the focus before on this desktop")?;
+        self.activate(previous);
+        Ok(())
     }
 
     /// Remembers a managed window as the one last focused on its desktop.
@@ -3033,6 +3080,7 @@ impl Wm {
             }
             Action::MoveToDesktop(n) => self.move_to_desktop(usize::from(n) - 1),
             Action::Hint => self.start_hints(),
+            Action::FocusLast => self.focus_last(),
             Action::Launch => self.toggle_launcher(),
             Action::ToggleScratchpad(n) => self.toggle_scratchpad(usize::from(n) - 1),
             Action::TogglePrivacy => self.toggle_privacy(),

@@ -1,6 +1,6 @@
-//! The app launcher's search: how well an app's name matches what was
-//! typed, what was picked before (`launcher.json`), and command lines after
-//! `>`.
+//! The app launcher's search: how well an app's name or an open window's
+//! title matches what was typed, what was picked before (`launcher.json`),
+//! and command lines after `>`.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +15,9 @@ const MAX_APPS: usize = 500;
 const MAX_QUERIES: usize = 500;
 /// The app picked last for exactly this text comes first.
 const PICKED_BONUS: i32 = 2000;
+/// A window matching as well as an app comes after it: the app's entry
+/// already switches to its window.
+const WINDOW_PENALTY: i32 = 50;
 
 /// An app the launcher can start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +28,26 @@ pub struct App {
     /// File name of its program without `.exe`, e.g. `code` for Visual
     /// Studio Code; matched like the name, but counts a little less.
     pub program: Option<String>,
+}
+
+/// An open window the launcher can switch to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenWindow {
+    pub title: String,
+    /// Name of its app, or its program; matched like the title, but counts
+    /// a little less.
+    pub app: Option<String>,
+    /// It is the only window of this app (index into the apps): if the
+    /// app is found further up, the window is left out, since the app's
+    /// entry switches to it.
+    pub only_of: Option<usize>,
+}
+
+/// A result of the search, as an index into the apps or the windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    App(usize),
+    Window(usize),
 }
 
 /// How often and when apps were started from the launcher, and which app
@@ -116,9 +139,33 @@ fn normalize(query: &str) -> String {
 /// The apps to show for `query`, best first, as indexes into `apps`. With
 /// nothing typed: the apps started most often and most recently.
 pub fn rank(query: &str, apps: &[App], history: &History, now: u64) -> Vec<usize> {
+    rank_with_windows(query, apps, &[], history, now)
+        .into_iter()
+        .filter_map(|hit| match hit {
+            Hit::App(i) => Some(i),
+            Hit::Window(_) => None,
+        })
+        .collect()
+}
+
+/// Apps and open windows to show for `query`, best first. Windows are
+/// found by their title or their app; they are only searched once
+/// something is typed. Equal windows keep their order in `windows`.
+pub fn rank_with_windows(
+    query: &str,
+    apps: &[App],
+    windows: &[OpenWindow],
+    history: &History,
+    now: u64,
+) -> Vec<Hit> {
     let query = normalize(query);
     let picked = history.queries.get(&query).map(|p| p.app.as_str());
-    let mut scored: Vec<(i32, usize)> = apps
+    let named = |name: &str, other: Option<&str>| {
+        let by_name = match_score(&query, name);
+        let by_other = other.and_then(|o| match_score(&query, o)).map(|s| s - 100);
+        by_name.max(by_other)
+    };
+    let mut scored: Vec<(i32, Hit)> = apps
         .iter()
         .enumerate()
         .filter_map(|(i, app)| {
@@ -126,13 +173,7 @@ pub fn rank(query: &str, apps: &[App], history: &History, now: u64) -> Vec<usize
                 let boost = history.boost(&app.id, now);
                 (boost > 0).then_some(boost)?
             } else {
-                let by_name = match_score(&query, &app.name);
-                let by_program = app
-                    .program
-                    .as_deref()
-                    .and_then(|p| match_score(&query, p))
-                    .map(|s| s - 100);
-                let base = by_name.max(by_program)?;
+                let base = named(&app.name, app.program.as_deref())?;
                 let bonus = if picked == Some(app.id.as_str()) {
                     PICKED_BONUS
                 } else {
@@ -140,17 +181,44 @@ pub fn rank(query: &str, apps: &[App], history: &History, now: u64) -> Vec<usize
                 };
                 base + bonus + history.boost(&app.id, now)
             };
-            Some((score, i))
+            Some((score, Hit::App(i)))
         })
         .collect();
-    // Equal scores: shorter names first, then alphabetically.
+    if !query.is_empty() {
+        scored.extend(windows.iter().enumerate().filter_map(|(i, window)| {
+            let base = named(&window.title, window.app.as_deref())?;
+            Some((base - WINDOW_PENALTY, Hit::Window(i)))
+        }));
+    }
+    // Equal scores: apps before windows; apps with shorter names first,
+    // then alphabetically; windows in their given order.
     scored.sort_by(|(sa, a), (sb, b)| {
-        sb.cmp(sa)
-            .then_with(|| apps[*a].name.len().cmp(&apps[*b].name.len()))
-            .then_with(|| apps[*a].name.cmp(&apps[*b].name))
+        sb.cmp(sa).then_with(|| match (a, b) {
+            (Hit::App(a), Hit::App(b)) => apps[*a]
+                .name
+                .len()
+                .cmp(&apps[*b].name.len())
+                .then_with(|| apps[*a].name.cmp(&apps[*b].name)),
+            (Hit::App(_), Hit::Window(_)) => std::cmp::Ordering::Less,
+            (Hit::Window(_), Hit::App(_)) => std::cmp::Ordering::Greater,
+            (Hit::Window(a), Hit::Window(b)) => a.cmp(b),
+        })
     });
-    scored.truncate(MAX_RESULTS);
-    scored.into_iter().map(|(_, i)| i).collect()
+    let mut found = Vec::new();
+    for (_, hit) in scored {
+        if let Hit::Window(i) = hit
+            && windows[i]
+                .only_of
+                .is_some_and(|app| found.contains(&Hit::App(app)))
+        {
+            continue;
+        }
+        found.push(hit);
+        if found.len() == MAX_RESULTS {
+            break;
+        }
+    }
+    found
 }
 
 /// How well `text` matches the lowercase `query`; `None`: not at all.
@@ -336,6 +404,63 @@ mod tests {
         assert_eq!(
             names(&apps, &rank("", &apps, &history, 10)),
             ["Microsoft Edge", "Rechner"]
+        );
+    }
+
+    fn window(title: &str, app: Option<&str>, only_of: Option<usize>) -> OpenWindow {
+        OpenWindow {
+            title: title.into(),
+            app: app.map(Into::into),
+            only_of,
+        }
+    }
+
+    #[test]
+    fn windows_are_found_by_title_and_app() {
+        let apps = apps();
+        let history = History::default();
+        let windows = vec![
+            window("Invoice 2026.pdf - Acrobat", Some("Acrobat"), None),
+            window("Notes - Obsidian", Some("Obsidian"), None),
+        ];
+        let ranked = rank_with_windows("invoice", &apps, &windows, &history, 0);
+        assert_eq!(ranked, [Hit::Window(0)]);
+        // By the app as well, but after an app that matches as well.
+        assert_eq!(
+            rank_with_windows("obsidian", &apps, &windows, &history, 0),
+            [Hit::Window(1)]
+        );
+        let windows = vec![window("Terminal", Some("Terminal"), None)];
+        assert_eq!(
+            rank_with_windows("terminal", &apps, &windows, &history, 0),
+            [Hit::App(2), Hit::Window(0)]
+        );
+        // Nothing typed: only apps.
+        let mut history = History::default();
+        history.record("", "term", 10);
+        assert_eq!(
+            rank_with_windows("", &apps, &windows, &history, 10),
+            [Hit::App(2)]
+        );
+    }
+
+    #[test]
+    fn the_only_window_of_a_found_app_is_left_out() {
+        let apps = apps();
+        let history = History::default();
+        let windows = vec![
+            window("Terminal", Some("Terminal"), Some(2)),
+            window("PowerShell", Some("Terminal"), None),
+        ];
+        assert_eq!(
+            rank_with_windows("terminal", &apps, &windows, &history, 0),
+            [Hit::App(2), Hit::Window(1)]
+        );
+        // Found only by its title: listed.
+        let windows = vec![window("build log", Some("Terminal"), Some(2))];
+        assert_eq!(
+            rank_with_windows("build", &apps, &windows, &history, 0),
+            [Hit::Window(0)]
         );
     }
 
