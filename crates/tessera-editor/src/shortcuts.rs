@@ -13,7 +13,7 @@ use tessera_core::shortcuts::{Binding, Entry, Invalid, Overview, Source};
 use tessera_win::hotkeys::key_exists;
 use tessera_win::recorder::{Recorded, Recorder};
 
-use crate::config_store;
+use crate::{config_store, widgets};
 
 /// Title of the window, also used to find it when it is opened again.
 pub const TITLE: &str = "Tessera – keyboard shortcuts";
@@ -21,6 +21,11 @@ pub const TITLE: &str = "Tessera – keyboard shortcuts";
 const RECORD_TIME: Duration = Duration::from_secs(10);
 /// How often `config.toml` is checked for changes made elsewhere.
 const FILE_CHECK: Duration = Duration::from_secs(1);
+/// Width of the column of action names, so that the shortcuts line up.
+const LABEL_WIDTH: f32 = 240.0;
+const COLUMN_GAP: f32 = 16.0;
+/// The groups are no wider than this, also in a wide window.
+const GROUP_WIDTH: f32 = 760.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -59,6 +64,8 @@ pub struct ShortcutsApp {
     overview: Result<Overview, String>,
     search: String,
     filter: Filter,
+    /// The group whose tab is chosen; `None`: all of them.
+    page: Option<Group>,
     /// "Find by keys": only the action of this combination is shown.
     found: Option<KeyCombo>,
     finding: Option<Recording>,
@@ -84,6 +91,7 @@ impl ShortcutsApp {
             overview: Ok(Overview::default()),
             search: String::new(),
             filter: Filter::All,
+            page: None,
             found: None,
             finding: None,
             edit: None,
@@ -225,6 +233,8 @@ impl ShortcutsApp {
                     self.finding = None;
                     self.found = Some(combo);
                     self.search.clear();
+                    // The action may be in any group.
+                    self.page = None;
                 }
                 Some(Recorded::Cancelled) => self.finding = None,
                 None if Instant::now() >= recording.until => self.finding = None,
@@ -273,9 +283,24 @@ impl ShortcutsApp {
                 }))
     }
 
+    /// The row of tabs: all groups or one of them.
+    fn page_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if widgets::tab(ui, self.page.is_none(), "All groups") {
+                self.page = None;
+            }
+            for group in Group::ALL {
+                if widgets::tab(ui, self.page == Some(group), group.title()) {
+                    self.page = Some(group);
+                }
+            }
+        });
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add(
+        ui.horizontal_wrapped(|ui| {
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("Search actions or keys, e.g. zone or win+alt+k")
                     .desired_width(300.0),
@@ -283,16 +308,28 @@ impl ShortcutsApp {
             if !self.search.is_empty() {
                 self.found = None;
             }
-            for (filter, text) in [
-                (Filter::All, "All"),
-                (Filter::Active, "Active"),
-                (Filter::Unbound, "Not bound"),
-            ] {
-                if ui.selectable_label(self.filter == filter, text).clicked() {
-                    self.filter = filter;
-                }
+            // Matches may be in any group.
+            if search.changed() && !self.search.trim().is_empty() {
+                self.page = None;
             }
-            ui.separator();
+            ui.add_space(8.0);
+            // The filter as buttons side by side, like the choices of the
+            // settings window.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (filter, text) in [
+                    (Filter::All, "All"),
+                    (Filter::Active, "Active"),
+                    (Filter::Unbound, "Not bound"),
+                ] {
+                    let button = egui::Button::selectable(self.filter == filter, text)
+                        .min_size(egui::vec2(72.0, 0.0));
+                    if ui.add(button).clicked() {
+                        self.filter = filter;
+                    }
+                }
+            });
+            ui.add_space(8.0);
             if self.finding.is_some() {
                 ui.label(RichText::new("Press the keys… (Esc cancels)").color(warning(ui)));
             } else if ui
@@ -326,16 +363,19 @@ impl ShortcutsApp {
         if invalid.is_empty() {
             return;
         }
-        ui.label(RichText::new("These shortcuts in config.toml cannot be used:").color(error(ui)));
-        for item in invalid {
-            ui.horizontal(|ui| {
-                ui.label(format!("{}: {}", item.place, item.error));
-                if ui.small_button("Remove").clicked() {
-                    commands.push(Command::Remove(item.source.clone()));
-                }
-            });
-        }
-        ui.separator();
+        widgets::group(ui, "Cannot be used", GROUP_WIDTH, |ui| {
+            ui.label(
+                RichText::new("These shortcuts in config.toml cannot be used:").color(error(ui)),
+            );
+            for item in invalid {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{}: {}", item.place, item.error));
+                    if ui.small_button("Remove").clicked() {
+                        commands.push(Command::Remove(item.source.clone()));
+                    }
+                });
+            }
+        });
     }
 
     fn list(&mut self, ui: &mut egui::Ui) -> Vec<Command> {
@@ -347,11 +387,16 @@ impl ShortcutsApp {
                 return commands;
             }
         };
-        Self::invalid_list(ui, &overview.invalid, &mut commands);
         egui::ScrollArea::vertical()
+            .id_salt(self.page)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                Self::invalid_list(ui, &overview.invalid, &mut commands);
+                let mut shown = false;
                 for group in Group::ALL {
+                    if self.page.is_some_and(|page| page != group) {
+                        continue;
+                    }
                     let entries: Vec<&Entry> = overview
                         .entries
                         .iter()
@@ -360,19 +405,27 @@ impl ShortcutsApp {
                     if entries.is_empty() {
                         continue;
                     }
-                    ui.add_space(8.0);
-                    ui.heading(group.title());
-                    egui::Grid::new(group.title())
-                        .num_columns(2)
-                        .striped(true)
-                        .min_col_width(240.0)
-                        .spacing([16.0, 6.0])
-                        .show(ui, |ui| {
-                            for entry in entries {
-                                self.row(ui, &overview, entry, &mut commands);
-                                ui.end_row();
-                            }
-                        });
+                    shown = true;
+                    widgets::group(ui, group.title(), GROUP_WIDTH, |ui| {
+                        // The shortcuts fill the rest of the frame, so that
+                        // the stripes of all rows end at its edge.
+                        let rest = (ui.available_width() - LABEL_WIDTH - COLUMN_GAP).max(0.0);
+                        egui::Grid::new(group.title())
+                            .num_columns(2)
+                            .striped(true)
+                            .min_col_width(LABEL_WIDTH)
+                            .spacing([COLUMN_GAP, 6.0])
+                            .show(ui, |ui| {
+                                for entry in entries {
+                                    self.row(ui, &overview, entry, rest, &mut commands);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+                if !shown {
+                    ui.add_space(10.0);
+                    ui.weak("No actions match.");
                 }
             });
         commands
@@ -383,6 +436,7 @@ impl ShortcutsApp {
         ui: &mut egui::Ui,
         overview: &Overview,
         entry: &Entry,
+        width: f32,
         commands: &mut Vec<Command>,
     ) {
         ui.label(&entry.label)
@@ -392,6 +446,7 @@ impl ShortcutsApp {
             .as_ref()
             .is_some_and(|edit| edit.action == entry.action);
         ui.vertical(|ui| {
+            ui.set_width(width);
             ui.horizontal_wrapped(|ui| {
                 if entry.bindings.is_empty() {
                     ui.weak("Not bound");
@@ -555,6 +610,10 @@ impl eframe::App for ShortcutsApp {
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(6.0);
+            self.page_tabs(ui);
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
             self.toolbar(ui);
             ui.add_space(6.0);
         });
@@ -586,8 +645,7 @@ impl eframe::App for ShortcutsApp {
     }
 }
 
-// Colors that work with the light and the dark theme (the window follows
-// the Windows setting).
+// Colors from the theme (the window is always dark, see `dark` in lib.rs).
 fn warning(ui: &egui::Ui) -> Color32 {
     ui.visuals().warn_fg_color
 }

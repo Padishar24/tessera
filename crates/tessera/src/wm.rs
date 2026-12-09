@@ -4421,6 +4421,14 @@ impl Wm {
             .collect();
         attention_desktops.sort_unstable();
         attention_desktops.dedup();
+        // The monitor that gets the indicators with `indicators_primary_only`:
+        // the first one if the primary one is not arranged (a Miracast
+        // screen that is left alone).
+        let primary = self
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or_else(|| self.monitors.first());
 
         let bars: Vec<(usize, Bar)> = self
             .taskbars
@@ -4456,6 +4464,10 @@ impl Wm {
                         segments[i].tasks.push(task);
                     }
                 }
+                // Optionally only the primary monitor shows the indicators
+                // and the power button.
+                let extras = !config.taskbar.indicators_primary_only
+                    || primary.is_some_and(|p| p.id == monitor.id);
                 let bar = Bar {
                     rect,
                     dpi: monitor.dpi,
@@ -4466,8 +4478,16 @@ impl Wm {
                     spare_desktop,
                     segments,
                     clock: clock.clone(),
-                    status: self.status.clone(),
-                    power_button: config.taskbar.power_button,
+                    status: if extras {
+                        self.status.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    power_button: if extras {
+                        config.taskbar.power_button
+                    } else {
+                        BarPosition::Off
+                    },
                     percentages: config.taskbar.percentages,
                     background: config.appearance.zone_color,
                     highlight: config.appearance.zone_highlight_color,

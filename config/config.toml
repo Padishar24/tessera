@@ -80,6 +80,10 @@ power_button = "right"
 # The readings in percent; false: as a picture only (the battery's fill, a
 # gauge for processor and memory).
 percentages = true
+# The indicators and the power button only on the task bar of the primary
+# monitor (the main display in the Windows display settings); false: on every
+# monitor.
+indicators_primary_only = false
 
 [drag]
 # Key held while dragging a window to make zones appear:
