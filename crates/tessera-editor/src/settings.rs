@@ -24,6 +24,41 @@ use crate::config_store;
 pub const TITLE: &str = "Tessera – settings";
 /// How often `config.toml` is checked for changes made elsewhere.
 const FILE_CHECK: Duration = Duration::from_secs(1);
+/// Width of the label column and of the controls, so that they line up.
+const LABEL_WIDTH: f32 = 190.0;
+const CONTROL_WIDTH: f32 = 200.0;
+/// The groups are no wider than this, also in a wide window.
+const GROUP_WIDTH: f32 = 560.0;
+
+/// The pages of the window, chosen at the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Page {
+    General,
+    Appearance,
+    TaskBar,
+    Monitors,
+    Sharing,
+}
+
+impl Page {
+    const ALL: [Page; 5] = [
+        Page::General,
+        Page::Appearance,
+        Page::TaskBar,
+        Page::Monitors,
+        Page::Sharing,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::TaskBar => "Task bar",
+            Page::Monitors => "Monitors",
+            Page::Sharing => "Screen sharing",
+        }
+    }
+}
 
 struct Status {
     text: String,
@@ -49,6 +84,7 @@ pub struct SettingsApp {
     /// The monitors Tessera arranges, asked for when the window opens.
     connected: Vec<Connected>,
     status: Option<Status>,
+    page: Page,
 }
 
 /// A connected monitor, for its row of defaults.
@@ -118,6 +154,7 @@ impl SettingsApp {
             zone_counts: HashMap::new(),
             connected: connected_monitors(),
             status: None,
+            page: Page::General,
         };
         app.reload();
         app
@@ -209,9 +246,49 @@ impl SettingsApp {
         }
     }
 
+    /// Takes over what is typed in the text fields, also without Enter: a
+    /// field that is no longer drawn (another page) cannot report that it
+    /// lost the focus.
+    fn take_text_fields(&mut self) {
+        let taskbar = &mut self.edited.taskbar;
+        taskbar.time_format = self.time_format.trim().to_owned();
+        taskbar.date_format = self.date_format.trim().to_owned();
+        taskbar.clock_command = self.clock_command.trim().to_owned();
+    }
+
+    /// The row of pages at the top.
+    fn page_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for page in Page::ALL {
+                let text = egui::RichText::new(page.title()).size(14.0);
+                if ui
+                    .add(egui::Button::selectable(self.page == page, text))
+                    .clicked()
+                    && self.page != page
+                {
+                    self.take_text_fields();
+                    self.page = page;
+                }
+            }
+        });
+    }
+
     fn form(&mut self, ui: &mut egui::Ui) {
+        // Sliders with their value box as wide as the other controls.
+        ui.spacing_mut().slider_width = CONTROL_WIDTH - 64.0;
+        match self.page {
+            Page::General => self.general_page(ui),
+            Page::Appearance => self.appearance_page(ui),
+            Page::TaskBar => self.taskbar_page(ui),
+            Page::Monitors => self.monitors_page(ui),
+            Page::Sharing => self.sharing_page(ui),
+        }
+    }
+
+    fn general_page(&mut self, ui: &mut egui::Ui) {
         let c = &mut self.edited;
-        section(ui, "General", |ui| {
+        section(ui, "Windows", |ui| {
             row(
                 ui,
                 "Tile new windows",
@@ -228,7 +305,7 @@ impl SettingsApp {
                 |ui| {
                     egui::ComboBox::from_id_salt("default_layout")
                         .selected_text(&c.general.default_layout)
-                        .width(220.0)
+                        .width(CONTROL_WIDTH)
                         .show_ui(ui, |ui| {
                             for name in &self.layouts {
                                 ui.selectable_value(
@@ -266,17 +343,48 @@ impl SettingsApp {
                     ui.checkbox(&mut c.general.explorer_tabs, "");
                 },
             );
+        });
+        section(ui, "Dragging", |ui| {
             row(
                 ui,
-                "Arrange Miracast screens",
-                "Tile windows and show the task bar also on a screen that is cast via \
-                 Miracast (Win+K, extended). Off: Tessera leaves it alone, windows there \
-                 stay where you put them.",
+                "Show zones while",
+                "Key held while dragging a window to show the zones it can go into.",
                 |ui| {
-                    ui.checkbox(&mut c.general.miracast_screens, "");
+                    egui::ComboBox::from_id_salt("drag_modifier")
+                        .selected_text(modifier_label(c.drag.modifier))
+                        .width(CONTROL_WIDTH)
+                        .show_ui(ui, |ui| {
+                            for modifier in [
+                                DragModifier::Shift,
+                                DragModifier::Ctrl,
+                                DragModifier::Alt,
+                                DragModifier::Always,
+                            ] {
+                                ui.selectable_value(
+                                    &mut c.drag.modifier,
+                                    modifier,
+                                    modifier_label(modifier),
+                                );
+                            }
+                        });
                 },
             );
         });
+        ui.add_space(12.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Shortcuts: Keyboard shortcuts window. Layouts: zone editor.\n\
+                     Rules and scratchpads: config.toml.",
+                )
+                .weak(),
+            )
+            .wrap(),
+        );
+    }
+
+    fn appearance_page(&mut self, ui: &mut egui::Ui) {
+        let c = &mut self.edited;
         section(ui, "Gaps", |ui| {
             row(
                 ui,
@@ -295,7 +403,7 @@ impl SettingsApp {
                 },
             );
         });
-        section(ui, "Appearance", |ui| {
+        section(ui, "Focus and zones", |ui| {
             row(
                 ui,
                 "Active window border",
@@ -331,23 +439,35 @@ impl SettingsApp {
                         .clamping(egui::SliderClamping::Edits),
                 );
             });
-            row(
+        });
+        // With the task bar, stacks have no tab bar of their own.
+        let tabs = !c.taskbar.enabled;
+        section(ui, "Stacks", |ui| {
+            row_if(
                 ui,
+                tabs,
                 "Tab bar above stacks",
                 "Height of the tab bar above stacks, in pixels. Without the task bar only.",
                 |ui| {
                     pixels(ui, &mut c.appearance.stack_bar_height, 16..=64);
                 },
             );
-            row(
+            row_if(
                 ui,
+                tabs,
                 "Close buttons on tabs",
-                "A close button on each tab above a stack (middle-click closes too).",
+                "A close button on each tab above a stack (middle-click closes too). \
+                 Without the task bar only.",
                 |ui| {
                     ui.checkbox(&mut c.appearance.stack_close_button, "");
                 },
             );
         });
+    }
+
+    fn taskbar_page(&mut self, ui: &mut egui::Ui) {
+        let c = &mut self.edited;
+        let on = c.taskbar.enabled;
         section(ui, "Task bar", |ui| {
             row(
                 ui,
@@ -358,7 +478,6 @@ impl SettingsApp {
                     ui.checkbox(&mut c.taskbar.enabled, "");
                 },
             );
-            let on = c.taskbar.enabled;
             row_if(
                 ui,
                 on,
@@ -366,42 +485,6 @@ impl SettingsApp {
                 "Height of the task bar, in pixels.",
                 |ui| {
                     pixels(ui, &mut c.taskbar.height, TaskBar::HEIGHTS);
-                },
-            );
-            row_if(
-                ui,
-                on,
-                "Time",
-                "Windows format picture, e.g. HH:mm or h:mm tt. Empty hides the time.",
-                |ui| {
-                    if format_field(ui, &mut self.time_format) {
-                        c.taskbar.time_format = self.time_format.trim().to_owned();
-                    }
-                },
-            );
-            row_if(
-                ui,
-                on,
-                "Date",
-                "Windows format picture, e.g. ddd d MMM or dddd d MMMM yyyy. Empty \
-                 hides the date.",
-                |ui| {
-                    if format_field(ui, &mut self.date_format) {
-                        c.taskbar.date_format = self.date_format.trim().to_owned();
-                    }
-                },
-            );
-            row_if(
-                ui,
-                on,
-                "Attention marks",
-                "Marks windows that ask for attention (their button in the Windows \
-                 taskbar flashes) until they get the focus.",
-                |ui| {
-                    ui.checkbox(&mut c.taskbar.attention, "");
-                    ui.add_enabled_ui(c.taskbar.attention, |ui| {
-                        color(ui, &mut c.taskbar.attention_color);
-                    });
                 },
             );
             row_if(
@@ -425,15 +508,55 @@ impl SettingsApp {
             row_if(
                 ui,
                 on,
+                "Attention marks",
+                "Marks windows that ask for attention (their button in the Windows \
+                 taskbar flashes) until they get the focus.",
+                |ui| {
+                    ui.checkbox(&mut c.taskbar.attention, "");
+                    ui.add_enabled_ui(c.taskbar.attention, |ui| {
+                        color(ui, &mut c.taskbar.attention_color);
+                    });
+                },
+            );
+        });
+        section(ui, "Clock", |ui| {
+            row_if(
+                ui,
+                on,
+                "Time",
+                "Windows format picture, e.g. HH:mm or h:mm tt. Empty hides the time.",
+                |ui| {
+                    if text_field(ui, &mut self.time_format) {
+                        c.taskbar.time_format = self.time_format.trim().to_owned();
+                    }
+                },
+            );
+            row_if(
+                ui,
+                on,
+                "Date",
+                "Windows format picture, e.g. ddd d MMM or dddd d MMMM yyyy. Empty \
+                 hides the date.",
+                |ui| {
+                    if text_field(ui, &mut self.date_format) {
+                        c.taskbar.date_format = self.date_format.trim().to_owned();
+                    }
+                },
+            );
+            row_if(
+                ui,
+                on,
                 "Click on the clock opens",
                 "A program, file or link, or a Store app as shell:AppsFolder\\<AppID> \
                  (PowerShell: Get-StartApps lists them). Empty: nothing.",
                 |ui| {
-                    if format_field(ui, &mut self.clock_command) {
+                    if text_field(ui, &mut self.clock_command) {
                         c.taskbar.clock_command = self.clock_command.trim().to_owned();
                     }
                 },
             );
+        });
+        section(ui, "Indicators", |ui| {
             let placed = " Right: next to the clock. Left: at the left edge, before the \
                           desktop buttons.";
             row_if(
@@ -444,21 +567,21 @@ impl SettingsApp {
                     "The charge of the battery, only if the computer has one. A click \
                      opens the power settings.{placed}"
                 ),
-                |ui| position(ui, "taskbar_battery", &mut c.taskbar.battery),
+                |ui| position(ui, &mut c.taskbar.battery),
             );
             row_if(
                 ui,
                 on,
                 "CPU",
                 &format!("The processor load. A click opens the Task Manager.{placed}"),
-                |ui| position(ui, "taskbar_cpu", &mut c.taskbar.cpu),
+                |ui| position(ui, &mut c.taskbar.cpu),
             );
             row_if(
                 ui,
                 on,
                 "Memory",
                 &format!("The memory in use. A click opens the Task Manager.{placed}"),
-                |ui| position(ui, "taskbar_memory", &mut c.taskbar.memory),
+                |ui| position(ui, &mut c.taskbar.memory),
             );
             row_if(
                 ui,
@@ -467,7 +590,7 @@ impl SettingsApp {
                 "A button that opens a menu to lock, sign out, sleep, restart or shut \
                  down the computer. Right: in the corner after the clock. Left: at the \
                  left edge.",
-                |ui| position(ui, "taskbar_power", &mut c.taskbar.power_button),
+                |ui| position(ui, &mut c.taskbar.power_button),
             );
             let readings = [c.taskbar.battery, c.taskbar.cpu, c.taskbar.memory]
                 .iter()
@@ -486,7 +609,7 @@ impl SettingsApp {
             row_if(
                 ui,
                 on && extras,
-                "Indicators on primary monitor only",
+                "Primary monitor only",
                 "The indicators and the power button only on the task bar of the \
                  primary monitor (the main display in the Windows display settings). \
                  Off: on every monitor.",
@@ -495,33 +618,11 @@ impl SettingsApp {
                 },
             );
         });
-        section(ui, "Dragging", |ui| {
-            row(
-                ui,
-                "Show zones while",
-                "Key held while dragging a window to show the zones it can go into.",
-                |ui| {
-                    egui::ComboBox::from_id_salt("drag_modifier")
-                        .selected_text(modifier_label(c.drag.modifier))
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for modifier in [
-                                DragModifier::Shift,
-                                DragModifier::Ctrl,
-                                DragModifier::Alt,
-                                DragModifier::Always,
-                            ] {
-                                ui.selectable_value(
-                                    &mut c.drag.modifier,
-                                    modifier,
-                                    modifier_label(modifier),
-                                );
-                            }
-                        });
-                },
-            );
-        });
-        section(ui, "Monitors", |ui| {
+    }
+
+    fn monitors_page(&mut self, ui: &mut egui::Ui) {
+        let c = &mut self.edited;
+        section(ui, "Arrangement", |ui| {
             row(
                 ui,
                 "Remember the arrangement",
@@ -534,7 +635,7 @@ impl SettingsApp {
                 |ui| {
                     egui::ComboBox::from_id_salt("restore_memory")
                         .selected_text(memory_label(c.restore.memory))
-                        .width(220.0)
+                        .width(CONTROL_WIDTH)
                         .show_ui(ui, |ui| {
                             for memory in [Memory::Session, Memory::Disk] {
                                 ui.selectable_value(
@@ -555,7 +656,7 @@ impl SettingsApp {
                 |ui| {
                     egui::ComboBox::from_id_salt("scenes_auto_apply")
                         .selected_text(auto_apply_label(c.scenes.auto_apply))
-                        .width(220.0)
+                        .width(CONTROL_WIDTH)
                         .show_ui(ui, |ui| {
                             for when in
                                 [AutoApply::OnConnect, AutoApply::NewSetup, AutoApply::Never]
@@ -569,6 +670,18 @@ impl SettingsApp {
                         });
                 },
             );
+            row(
+                ui,
+                "Arrange Miracast screens",
+                "Tile windows and show the task bar also on a screen that is cast via \
+                 Miracast (Win+K, extended). Off: Tessera leaves it alone, windows there \
+                 stay where you put them.",
+                |ui| {
+                    ui.checkbox(&mut c.general.miracast_screens, "");
+                },
+            );
+        });
+        section(ui, "Detection", |ui| {
             row(
                 ui,
                 "Wait after a change",
@@ -599,6 +712,8 @@ impl SettingsApp {
                     );
                 },
             );
+        });
+        group(ui, "Start layout per monitor", |ui| {
             let choices = LayoutChoices {
                 names: &self.layouts,
                 zone_counts: &self.zone_counts,
@@ -607,6 +722,12 @@ impl SettingsApp {
             const HELP: &str = "Layout and zone modes this monitor starts with where \
                  Tessera remembers nothing for it ([[monitors]] in config.toml).";
             let mut gone = drop_stale_modes(&mut c.monitors, &self.zone_counts, choices.default);
+            let mut first = true;
+            let mut separate = |ui: &mut egui::Ui| {
+                if !std::mem::take(&mut first) {
+                    ui.separator();
+                }
+            };
             for monitor in &self.connected {
                 let fits = |e: &MonitorConfig| {
                     e.fits(
@@ -616,16 +737,16 @@ impl SettingsApp {
                     )
                 };
                 let index = c.monitors.iter().position(fits);
-                row(ui, &monitor.name, HELP, |ui| {
-                    gone.extend(monitor_defaults(
-                        ui,
-                        &monitor.name,
-                        &mut c.monitors,
-                        index,
-                        &choices,
-                        || monitor.entry(),
-                    ));
-                });
+                separate(ui);
+                monitor_heading(ui, &monitor.name, HELP);
+                gone.extend(monitor_defaults(
+                    ui,
+                    &monitor.name,
+                    &mut c.monitors,
+                    index,
+                    &choices,
+                    || monitor.entry(),
+                ));
             }
             // Entries for monitors that are not connected now.
             let elsewhere: Vec<usize> = (0..c.monitors.len())
@@ -637,16 +758,19 @@ impl SettingsApp {
                 .collect();
             for index in elsewhere {
                 let label = format!("{} (not connected)", describe(&c.monitors[index]));
-                row(ui, &label, HELP, |ui| {
-                    gone.extend(monitor_defaults(
-                        ui,
-                        &label,
-                        &mut c.monitors,
-                        Some(index),
-                        &choices,
-                        MonitorConfig::default,
-                    ));
-                });
+                separate(ui);
+                monitor_heading(ui, &label, HELP);
+                gone.extend(monitor_defaults(
+                    ui,
+                    &label,
+                    &mut c.monitors,
+                    Some(index),
+                    &choices,
+                    MonitorConfig::default,
+                ));
+            }
+            if first {
+                ui.weak("No monitors known: Tessera does not run.");
             }
             // Set back to the defaults: the entry is not needed. Entries the
             // window did not touch stay as written.
@@ -656,7 +780,11 @@ impl SettingsApp {
                 c.monitors.remove(index);
             }
         });
-        section(ui, "Screen sharing", |ui| {
+    }
+
+    fn sharing_page(&mut self, ui: &mut egui::Ui) {
+        let c = &mut self.edited;
+        section(ui, "Private windows", |ui| {
             let windows = c.privacy.windows.len();
             row(
                 ui,
@@ -691,7 +819,7 @@ impl SettingsApp {
                 |ui| {
                     egui::ComboBox::from_id_salt("privacy_hide")
                         .selected_text(hide_label(c.privacy.hide))
-                        .width(220.0)
+                        .width(CONTROL_WIDTH)
                         .show_ui(ui, |ui| {
                             for mode in [HideMode::Desktop, HideMode::Minimize] {
                                 ui.selectable_value(&mut c.privacy.hide, mode, hide_label(mode));
@@ -709,17 +837,6 @@ impl SettingsApp {
                 },
             );
         });
-        ui.add_space(12.0);
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(
-                    "Shortcuts: Keyboard shortcuts window. Layouts: zone editor.\n\
-                     Rules and scratchpads: config.toml.",
-                )
-                .weak(),
-            )
-            .wrap(),
-        );
     }
 }
 
@@ -743,6 +860,13 @@ impl eframe::App for SettingsApp {
             }
             ui.add_space(4.0);
         });
+        if self.saved.is_ok() {
+            egui::Panel::top("pages").show(ui, |ui| {
+                ui.add_space(6.0);
+                self.page_tabs(ui);
+                ui.add_space(4.0);
+            });
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             if let Err(e) = &self.saved {
                 ui.colored_label(error(ui), e);
@@ -750,6 +874,7 @@ impl eframe::App for SettingsApp {
                 return;
             }
             egui::ScrollArea::vertical()
+                .id_salt(self.page)
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.form(ui));
         });
@@ -763,14 +888,36 @@ impl eframe::App for SettingsApp {
     }
 }
 
+/// A group of settings under a heading, in a frame, as rows of label and
+/// control (see [`row`]).
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(8.0);
-    ui.heading(title);
-    egui::Grid::new(title)
-        .num_columns(2)
-        .min_col_width(200.0)
-        .spacing([16.0, 8.0])
-        .show(ui, add);
+    group(ui, title, |ui| {
+        egui::Grid::new(title)
+            .num_columns(2)
+            .min_col_width(LABEL_WIDTH)
+            .spacing([16.0, 10.0])
+            .show(ui, add);
+    });
+}
+
+/// A heading and a frame of the same width as every other group.
+fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(title).strong().size(15.0));
+    ui.add_space(2.0);
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            // The frame's margins and stroke come on top.
+            ui.set_width((ui.available_width()).min(GROUP_WIDTH));
+            add(ui);
+        });
+}
+
+/// The name of a monitor above its layout and zone modes.
+fn monitor_heading(ui: &mut egui::Ui, name: &str, help: &str) {
+    ui.label(egui::RichText::new(name).strong())
+        .on_hover_text(help);
 }
 
 /// The layouts a monitor can start with.
@@ -798,10 +945,11 @@ fn monitor_defaults(
         .unwrap_or_default();
     let default = format!("default ({})", choices.default);
     let mut layout = old_layout.clone();
-    ui.horizontal(|ui| {
+    // The zone modes wrap below the layout in a narrow window.
+    ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(("monitor_layout", id))
             .selected_text(if layout.is_empty() { &default } else { &layout })
-            .width(180.0)
+            .width(CONTROL_WIDTH)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut layout, String::new(), &default);
                 for name in choices.names {
@@ -964,9 +1112,12 @@ fn color(ui: &mut egui::Ui, value: &mut Color) {
     ui.weak(value.to_string());
 }
 
-/// A text field for a format picture; `true` once an edit is complete.
-fn format_field(ui: &mut egui::Ui, text: &mut String) -> bool {
-    let response = ui.add(egui::TextEdit::singleline(text).desired_width(220.0));
+/// A text field, as wide as the other controls; `true` once an edit is
+/// complete.
+fn text_field(ui: &mut egui::Ui, text: &mut String) -> bool {
+    // The field's margins come on top of the desired width.
+    let margin = ui.spacing().button_padding.x * 2.0;
+    let response = ui.add(egui::TextEdit::singleline(text).desired_width(CONTROL_WIDTH - margin));
     response.lost_focus() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
 }
 
@@ -992,21 +1143,22 @@ fn auto_apply_label(when: AutoApply) -> &'static str {
     }
 }
 
-/// Choice of where an item of the task bar sits: right, left or nowhere.
-fn position(ui: &mut egui::Ui, id: &str, value: &mut BarPosition) {
-    let label = |at: BarPosition| match at {
-        BarPosition::Right => "Right",
-        BarPosition::Left => "Left",
-        BarPosition::Off => "Off",
-    };
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(label(*value))
-        .width(120.0)
-        .show_ui(ui, |ui| {
-            for at in [BarPosition::Right, BarPosition::Left, BarPosition::Off] {
-                ui.selectable_value(value, at, label(at));
-            }
-        });
+/// Choice of where an item of the task bar sits: left, right or nowhere,
+/// as three buttons side by side that line up from row to row.
+fn position(ui: &mut egui::Ui, value: &mut BarPosition) {
+    const GAP: f32 = 2.0;
+    ui.spacing_mut().item_spacing.x = GAP;
+    let width = (CONTROL_WIDTH - 2.0 * GAP) / 3.0;
+    for (at, label) in [
+        (BarPosition::Left, "Left"),
+        (BarPosition::Right, "Right"),
+        (BarPosition::Off, "Off"),
+    ] {
+        let button = egui::Button::selectable(*value == at, label).min_size(egui::vec2(width, 0.0));
+        if ui.add(button).clicked() {
+            *value = at;
+        }
+    }
 }
 
 fn modifier_label(modifier: DragModifier) -> &'static str {
@@ -1018,8 +1170,7 @@ fn modifier_label(modifier: DragModifier) -> &'static str {
     }
 }
 
-// Colors that work with the light and the dark theme (the window follows
-// the Windows setting).
+// Colors from the theme (the window is always dark, see `dark` in lib.rs).
 fn error(ui: &egui::Ui) -> Color32 {
     ui.visuals().error_fg_color
 }

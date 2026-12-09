@@ -586,8 +586,7 @@ impl eframe::App for ShortcutsApp {
     }
 }
 
-// Colors that work with the light and the dark theme (the window follows
-// the Windows setting).
+// Colors from the theme (the window is always dark, see `dark` in lib.rs).
 fn warning(ui: &egui::Ui) -> Color32 {
     ui.visuals().warn_fg_color
 }

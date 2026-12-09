@@ -143,7 +143,8 @@ pub fn run_shortcuts(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Res
     eframe::run_native(
         "Tessera shortcuts",
         native,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            dark(cc);
             Ok(Box::new(shortcuts::ShortcutsApp::new(
                 config_path,
                 layouts_path,
@@ -179,7 +180,8 @@ pub fn run_settings(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Resu
     eframe::run_native(
         "Tessera settings",
         native,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
+            dark(cc);
             Ok(Box::new(settings::SettingsApp::new(
                 config_path,
                 layouts_path,
@@ -187,4 +189,12 @@ pub fn run_settings(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Resu
         }),
     )
     .map_err(|e| anyhow::anyhow!("settings window: {e}"))
+}
+
+/// The settings and shortcuts windows are dark like the zone editor,
+/// whatever app mode Windows is set to; the title bar too.
+fn dark(cc: &eframe::CreationContext<'_>) {
+    cc.egui_ctx.set_theme(egui::Theme::Dark);
+    cc.egui_ctx
+        .send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
 }
