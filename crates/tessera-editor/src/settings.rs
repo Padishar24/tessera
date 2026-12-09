@@ -482,6 +482,18 @@ impl SettingsApp {
                     ui.checkbox(&mut c.taskbar.percentages, "");
                 },
             );
+            let extras = readings || c.taskbar.power_button != BarPosition::Off;
+            row_if(
+                ui,
+                on && extras,
+                "Indicators on primary monitor only",
+                "The indicators and the power button only on the task bar of the \
+                 primary monitor (the main display in the Windows display settings). \
+                 Off: on every monitor.",
+                |ui| {
+                    ui.checkbox(&mut c.taskbar.indicators_primary_only, "");
+                },
+            );
         });
         section(ui, "Dragging", |ui| {
             row(

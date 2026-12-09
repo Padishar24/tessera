@@ -173,6 +173,9 @@ pub struct TaskBar {
     /// The indicators show their readings in percent; otherwise as a
     /// picture only (the battery's fill, a gauge for processor and memory).
     pub percentages: bool,
+    /// The indicators and the power button only on the task bar of the
+    /// primary monitor; the other task bars leave them out.
+    pub indicators_primary_only: bool,
 }
 
 /// Where an indicator or the power button of the task bar sits.
@@ -211,6 +214,7 @@ impl Default for TaskBar {
             memory: BarPosition::Right,
             power_button: BarPosition::Right,
             percentages: true,
+            indicators_primary_only: false,
         }
     }
 }

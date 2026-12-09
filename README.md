@@ -373,7 +373,9 @@ lightning bolt next to it while plugged in, and marked in `attention_color` at 1
 battery; processor load and memory are marked from 90 %. The menu only acts once an entry is
 chosen. On computers with modern standby (S0), *Sleep* switches the display off, which lets
 Windows enter standby; on others it suspends the computer. *Restart* and *Shut down* ask
-running applications to close first.
+running applications to close first. With several monitors, `indicators_primary_only = true`
+shows the indicators and the power button only on the task bar of the primary monitor (the
+main display in the Windows display settings); the other task bars leave them out.
 
 ```toml
 [taskbar]
