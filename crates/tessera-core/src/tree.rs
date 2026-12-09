@@ -105,6 +105,42 @@ pub struct Placement {
 pub struct Tree {
     root: Option<Node>,
     monocle: Option<WindowId>,
+    recent: Recent,
+}
+
+/// Windows in the order they were last in front of their stack, the most
+/// recent last. When the front window of a stack goes, the one that was in
+/// front before it comes back, not its neighbor in the stack. Not part of
+/// the arrangement, so two trees are equal regardless of it.
+#[derive(Debug, Clone, Default)]
+struct Recent(Vec<WindowId>);
+
+impl PartialEq for Recent {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Recent {
+    /// `incoming` replaces `outgoing` in front of a stack.
+    fn shown(&mut self, outgoing: WindowId, incoming: WindowId) {
+        for id in [outgoing, incoming] {
+            self.0.retain(|w| *w != id);
+            self.0.push(id);
+        }
+    }
+
+    /// Of `windows`, the one most recently in front.
+    fn latest(&self, windows: &[WindowId]) -> Option<usize> {
+        self.0
+            .iter()
+            .rev()
+            .find_map(|id| windows.iter().position(|w| w == id))
+    }
+
+    fn forget(&mut self, id: WindowId) {
+        self.0.retain(|w| *w != id);
+    }
 }
 
 /// A [`Tree`] as it is saved: windows by their position in a list kept
@@ -206,8 +242,10 @@ impl Tree {
         let node = self.node_mut(&path);
         match node {
             Node::Stack { windows, active } => {
+                let outgoing = windows[*active];
                 *active += 1;
                 windows.insert(*active, id);
+                self.recent.shown(outgoing, id);
             }
             Node::Window(existing) => {
                 let existing = *existing;
@@ -284,19 +322,24 @@ impl Tree {
         };
         self.monocle = None;
         let node = self.node_mut(&path);
-        match node {
+        let outgoing = match node {
             Node::Stack { windows, active } => {
+                let outgoing = windows[*active];
                 *active += 1;
                 windows.insert(*active, id);
+                outgoing
             }
             Node::Window(existing) => {
+                let outgoing = *existing;
                 *node = Node::Stack {
-                    windows: vec![*existing, id],
+                    windows: vec![outgoing, id],
                     active: 1,
                 };
+                outgoing
             }
             Node::Split { .. } => unreachable!("path ends at a window or stack"),
-        }
+        };
+        self.recent.shown(outgoing, id);
         true
     }
 
@@ -311,8 +354,9 @@ impl Tree {
         };
         self.monocle = None;
         let node = self.node_mut(&path);
-        match node {
+        let outgoing = match node {
             Node::Stack { windows, active } => {
+                let outgoing = windows[*active];
                 let at = windows
                     .iter()
                     .position(|w| *w == target)
@@ -320,20 +364,24 @@ impl Tree {
                     + usize::from(after);
                 windows.insert(at, id);
                 *active = at;
+                outgoing
             }
             Node::Window(existing) => {
+                let outgoing = *existing;
                 let windows = if after {
-                    vec![*existing, id]
+                    vec![outgoing, id]
                 } else {
-                    vec![id, *existing]
+                    vec![id, outgoing]
                 };
                 *node = Node::Stack {
                     windows,
                     active: usize::from(after),
                 };
+                outgoing
             }
             Node::Split { .. } => unreachable!("path ends at a window or stack"),
-        }
+        };
+        self.recent.shown(outgoing, id);
         true
     }
 
@@ -345,12 +393,20 @@ impl Tree {
         if self.monocle == Some(id) {
             self.monocle = None;
         }
+        self.recent.forget(id);
+        let recent = self.recent.clone();
         if let Node::Stack { windows, active } = self.node_mut(&path)
             && windows.len() > 1
         {
             let index = windows.iter().position(|w| *w == id).expect("in the stack");
             windows.remove(index);
-            if index < *active || *active >= windows.len() {
+            if index == *active
+                && let Some(latest) = recent.latest(windows)
+            {
+                // The window in front goes: the one in front before it
+                // comes back.
+                *active = latest;
+            } else if index < *active || *active >= windows.len() {
                 *active = active.saturating_sub(1);
             }
             return true;
@@ -529,12 +585,15 @@ impl Tree {
             return None;
         };
         let n = windows.len();
+        let outgoing = windows[*active];
         *active = if forward {
             (*active + 1) % n
         } else {
             (*active + n - 1) % n
         };
-        Some(windows[*active])
+        let incoming = windows[*active];
+        self.recent.shown(outgoing, incoming);
+        Some(incoming)
     }
 
     /// Makes `id` visible in its stack (e.g. after a click in the taskbar).
@@ -544,8 +603,12 @@ impl Tree {
         };
         if let Node::Stack { windows, active } = self.node_mut(&path) {
             let index = windows.iter().position(|w| *w == id).expect("in the stack");
+            let outgoing = windows[*active];
             let changed = *active != index;
             *active = index;
+            if changed {
+                self.recent.shown(outgoing, id);
+            }
             return changed;
         }
         false
@@ -835,7 +898,7 @@ impl Tree {
         };
         let mut tree = Tree {
             root,
-            monocle: None,
+            ..Tree::default()
         };
         tree.monocle = saved
             .monocle
@@ -1301,6 +1364,50 @@ mod tests {
         assert_eq!(rects(&t), vec![(1, AREA)]);
     }
 
+    fn in_front(tree: &Tree) -> Vec<WindowId> {
+        tree.stacks()
+            .iter()
+            .map(|(windows, active)| windows[*active])
+            .collect()
+    }
+
+    #[test]
+    fn closing_the_front_window_brings_back_the_one_before() {
+        // Stack 1, 2 with 1 in front; a new window goes in after 1.
+        let mut t = Tree::default();
+        t.insert(1, None, AREA, GAP);
+        t.toggle_stack(1, AREA, GAP);
+        t.insert(2, Some(1), AREA, GAP);
+        assert!(t.activate(1));
+        t.insert(3, Some(1), AREA, GAP);
+        assert_eq!(t.stacks(), vec![(&[1, 3, 2][..], 1)]);
+        assert!(t.remove(3));
+        assert_eq!(in_front(&t), vec![1]);
+
+        // The same with the other ways a window comes to the front.
+        assert!(t.insert_stacked(4, 1));
+        assert!(t.remove(4));
+        assert_eq!(in_front(&t), vec![1]);
+        assert!(t.insert_stacked_beside(5, 1, false));
+        assert!(t.remove(5));
+        assert_eq!(in_front(&t), vec![1]);
+        assert_eq!(t.cycle_stack(1, true), Some(2));
+        assert!(t.remove(2));
+        assert_eq!(in_front(&t), vec![1]);
+    }
+
+    #[test]
+    fn closing_a_window_behind_keeps_the_front_one() {
+        let mut t = Tree::default();
+        t.insert(1, None, AREA, GAP);
+        t.toggle_stack(1, AREA, GAP);
+        t.insert(2, Some(1), AREA, GAP);
+        t.insert(3, Some(2), AREA, GAP);
+        assert!(t.activate(1));
+        assert!(t.remove(3));
+        assert_eq!(in_front(&t), vec![1]);
+    }
+
     #[test]
     fn insert_beside_reuses_parent_split() {
         let mut t = three();
@@ -1474,7 +1581,7 @@ mod tests {
                 children: (1..=3).map(Node::Window).collect(),
                 ratios: vec![0.0625, 0.0625, 0.875],
             }),
-            monocle: None,
+            ..Tree::default()
         };
         assert!(!t.resize_edge(1, Direction::Right, 10, AREA, GAP));
         assert!(!t.resize_edge(2, Direction::Left, -99, AREA, GAP));
@@ -1577,7 +1684,7 @@ mod tests {
                 children: vec![Node::Window(1), Node::Window(2)],
                 ratios: vec![0.1, 0.9],
             }),
-            monocle: None,
+            ..Tree::default()
         };
         t.insert_in_mode(3, ZoneMode::Columns, None, AREA, GAP);
         let r = ratios(&t);
