@@ -21,6 +21,12 @@ explorer_tabs = false
 # Tile windows and show the task bar also on a screen that is cast via
 # Miracast (Win+K, extended). Off: Tessera leaves it alone.
 miracast_screens = false
+# Smallest tile in logical pixels. A window that would make a tile narrower or
+# lower than that (or smaller than its program allows) does not split one: it
+# joins the zone's overflow stack, which spreads out again when there is room.
+# 0 = no limit (then only the minimum sizes of the programs count).
+min_tile_width = 400
+min_tile_height = 300
 
 [gaps]
 # Gaps in logical pixels.

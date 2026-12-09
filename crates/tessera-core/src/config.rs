@@ -59,6 +59,10 @@ pub struct General {
     /// Arrange windows and show the task bar also on screens that are cast
     /// via Miracast (extended). Off: Tessera leaves them alone.
     pub miracast_screens: bool,
+    /// Smallest tile in logical pixels: a window that would make a tile
+    /// narrower or lower than that joins a stack instead. 0: no limit.
+    pub min_tile_width: u32,
+    pub min_tile_height: u32,
 }
 
 impl Default for General {
@@ -70,6 +74,8 @@ impl Default for General {
             restore_on_exit: true,
             explorer_tabs: false,
             miracast_screens: false,
+            min_tile_width: 400,
+            min_tile_height: 300,
         }
     }
 }

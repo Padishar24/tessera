@@ -24,7 +24,7 @@ use tessera_core::scratchpad::expand_env;
 use tessera_core::state::{
     RestoredStacks, SavedStack, SavedState, SavedWindow, SavedWorkspace, StackPlace,
 };
-use tessera_core::tree::{Node, Orientation, Placement, WindowId, ZoneMode};
+use tessera_core::tree::{Fit, MinSize, Node, Orientation, Placement, WindowId, ZoneMode};
 use tessera_core::workspace::Zone;
 use tessera_core::workspace::{DropSide, DropTarget, Workspace};
 use tessera_win::clock;
@@ -294,6 +294,9 @@ struct Tracked {
     /// was restored elsewhere: it goes back there when that monitor is
     /// back, like the windows that were moved away from it.
     home: Option<Slot>,
+    /// Smallest size its program allows, if it sets one: its tile is not
+    /// made smaller than that (see [`Fit`]).
+    min_size: Option<MinSize>,
 }
 
 /// The workspace and zone a minimized window left; the zone remembers the
@@ -860,9 +863,11 @@ impl Wm {
             if fresh.contains(&key.0) || self.area_for(&key.0).is_none() {
                 continue;
             }
-            let Some(ws) = self.workspaces.get_mut(&key) else {
+            if !self.workspaces.contains_key(&key) {
                 continue;
-            };
+            }
+            // (With the minimum sizes of the windows as they are now.)
+            let ws = self.workspace_mut(&key);
             if ws.restore_arrangement(&saved) {
                 tracing::info!(monitor = key.0, "Arrangement of these monitors back");
                 self.apply(&key);
@@ -964,7 +969,8 @@ impl Wm {
                 })
                 .collect();
             let ids = saved.match_windows(&live);
-            let ws = self.workspaces.get_mut(&ws_key).expect("checked");
+            // (With the minimum sizes of the windows as they are now.)
+            let ws = self.workspace_mut(&ws_key);
             if ws.restore_saved(&saved, |index| ids.get(&index).copied()) {
                 tracing::info!(monitor = ws_key.0, "Splits and stacks back");
                 self.apply(&ws_key);
@@ -1031,16 +1037,20 @@ impl Wm {
     fn saved_window(&self, window: Window, ws: &Workspace, zone: usize) -> Option<SavedWindow> {
         let tracked = self.windows.get(&window)?;
         let id = window.id();
-        let stack = ws.zones()[zone].tree.stacks().iter().enumerate().find_map(
-            |(group, (windows, active))| {
+        let tree = &ws.zones()[zone].tree;
+        let stack = tree
+            .stacks()
+            .iter()
+            .enumerate()
+            .find_map(|(group, (windows, active))| {
                 let index = windows.iter().position(|w| *w == id)?;
                 Some(SavedStack {
                     group,
                     index,
                     active: index == *active,
+                    overflow: tree.in_overflow(id),
                 })
-            },
-        );
+            });
         Some(SavedWindow {
             exe: tracked.exe.clone(),
             class: tracked.class.clone(),
@@ -2269,6 +2279,9 @@ impl Wm {
             drift: None,
             slot: None,
             home: None,
+            min_size: window
+                .min_size()
+                .map(|(width, height)| MinSize::new(width, height)),
         };
         tracked.rule = self.config.rules.find(props(&tracked));
         if let Some(index) = self.config.scratchpads.find(props(&tracked))
@@ -2365,6 +2378,13 @@ impl Wm {
             "Window released"
         );
         self.untile(window);
+        // Minimized: its zone no longer keeps its room.
+        if let Some(slot) = tracked.slot
+            && let Some(ws) = self.workspaces.get_mut(&slot.key)
+        {
+            ws.remove(window.id());
+            self.apply(&slot.key);
+        }
     }
 
     /// Inserts a window into its workspace (or into `target`).
@@ -3070,14 +3090,16 @@ impl Wm {
                     _ => ZoneMode::Rows,
                 },
             }),
-            Action::Resize(resize) => self.with_focused_tree(|tree, id, _, _| {
+            Action::Resize(resize) => {
                 let delta = match resize {
                     Resize::Grow => RESIZE_STEP,
                     Resize::Shrink => -RESIZE_STEP,
                 };
-                tree.resize(id, delta);
-                None
-            }),
+                let (window, key) = self.focused_tiled()?;
+                self.workspace_mut(&key).resize(window.id(), delta);
+                self.apply(&key);
+                Ok(())
+            }
             Action::ToggleMonocle => self.with_focused_tree(|tree, id, _, _| {
                 tree.toggle_monocle(id);
                 None
@@ -4095,7 +4117,6 @@ impl Wm {
             return;
         }
         let placements = ws.placements();
-        let offset = self.stack_offset(&key.0);
         for p in &placements {
             let window = Window::from_id(p.id);
             // Windows the user maximized stay maximized until the user restores
@@ -4103,7 +4124,7 @@ impl Wm {
             if window.is_maximized() {
                 continue;
             }
-            let rect = with_stack_offset(p, offset);
+            let rect = self.room(key, p);
             if window.rect() != rect {
                 position::set_rect(window, rect);
             }
@@ -4128,16 +4149,25 @@ impl Wm {
             .placements()
             .into_iter()
             .find(|p| p.id == id)?;
-        Some(with_stack_offset(&placement, self.stack_offset(&key.0)))
+        Some(self.room(key, &placement))
     }
 
-    /// Space above stack windows for the tab bar, DPI-scaled:
-    /// (height of the bar, gap to the window). None while the task bars
-    /// stand in for the tab bars.
-    fn stack_offset(&self, monitor_id: &str) -> (i32, i32) {
-        if self.config.config.taskbar.enabled {
-            return (0, 0);
+    /// Where the window at `p` goes: below the tab bar if its stack has one.
+    fn room(&self, key: &WsKey, p: &Placement) -> Rect {
+        let alone = || {
+            self.workspaces
+                .get(key)
+                .is_some_and(|ws| ws.zones().iter().any(|z| z.rect == p.rect))
+        };
+        if !p.stacked || (self.config.config.taskbar.enabled && alone()) {
+            return p.rect;
         }
+        with_stack_offset(p, self.stack_offset(&key.0))
+    }
+
+    /// Space above the windows of a stack for its tab bar, DPI-scaled:
+    /// (height of the bar, gap to the windows).
+    fn stack_offset(&self, monitor_id: &str) -> (i32, i32) {
         let dpi = self
             .monitors
             .iter()
@@ -4150,7 +4180,8 @@ impl Wm {
     }
 
     /// Shows a tab bar above every stack on the current desktop. With task
-    /// bars there are none: those list the windows of the stacks.
+    /// bars only above stacks that share their zone with other tiles: the
+    /// task bar lists the windows of a stack that fills its zone.
     fn refresh_bars(&mut self) {
         self.taskbars_dirty = true;
         let current = self.current_desktop();
@@ -4159,7 +4190,7 @@ impl Wm {
         let mut wanted: Vec<(Tabs, Window, Vec<WindowId>)> = Vec::new();
 
         for ((monitor_id, desktop), ws) in &self.workspaces {
-            if *desktop != current || ws.paused || !tab_bars {
+            if *desktop != current || ws.paused {
                 continue;
             }
             let Some(monitor) = self.monitors.iter().find(|m| m.id == *monitor_id) else {
@@ -4172,6 +4203,10 @@ impl Wm {
                 let Some(first) = group.first().filter(|p| p.stacked) else {
                     continue;
                 };
+                let alone = ws.zones().iter().any(|z| z.rect == first.rect);
+                if alone && !tab_bars {
+                    continue;
+                }
                 let active = group.iter().position(|p| p.visible).unwrap_or(0);
                 let top = Window::from_id(group[active].id);
                 if top.is_maximized() {
@@ -4917,20 +4952,22 @@ impl Wm {
             if !stacks.insert((place.key.clone(), place.zone, stack.group)) {
                 continue;
             }
-            let Some((members, active)) = self.workspaces[&place.key].zones()[place.zone]
-                .tree
+            let tree = &self.workspaces[&place.key].zones()[place.zone].tree;
+            let Some((members, active)) = tree
                 .stacks()
                 .get(stack.group)
                 .map(|(members, active)| (members.to_vec(), *active))
             else {
                 continue;
             };
+            let overflow = members.first().is_some_and(|id| tree.in_overflow(*id));
             for (index, id) in members.into_iter().enumerate() {
                 if !private.contains(&id) {
                     let member = SavedStack {
                         group: stack.group,
                         index,
                         active: index == active,
+                        overflow,
                     };
                     self.private_stacks
                         .join(place.key.clone(), place.zone, member, id, |_| true);
@@ -4953,16 +4990,20 @@ impl Wm {
         let ws = &self.workspaces[&key];
         let id = window.id();
         let zone = ws.zone_of(id)?;
-        let stack = ws.zones()[zone].tree.stacks().iter().enumerate().find_map(
-            |(group, (windows, active))| {
+        let tree = &ws.zones()[zone].tree;
+        let stack = tree
+            .stacks()
+            .iter()
+            .enumerate()
+            .find_map(|(group, (windows, active))| {
                 let index = windows.iter().position(|w| *w == id)?;
                 Some(SavedStack {
                     group,
                     index,
                     active: index == *active,
+                    overflow: tree.in_overflow(id),
                 })
-            },
-        );
+            });
         Some(PrivatePlace { key, zone, stack })
     }
 
@@ -5446,7 +5487,38 @@ impl Wm {
             workspace.restore_modes(&modes);
             self.workspaces.insert(key.clone(), workspace);
         }
-        self.workspaces.get_mut(key).expect("just created")
+        // Up to date before anything changes there: the windows that may
+        // join, the monitor's DPI and the configuration.
+        let fit = self.fit_for(&key.0);
+        let workspace = self.workspaces.get_mut(key).expect("just created");
+        workspace.set_fit(fit);
+        workspace
+    }
+
+    /// How small tiles may get on the monitor `monitor_id`: the smallest
+    /// tile of the configuration, scaled for its DPI, and the minimum sizes
+    /// of the windows.
+    fn fit_for(&self, monitor_id: &str) -> Fit {
+        let general = &self.config.config.general;
+        let (bar, spacing) = self.stack_offset(monitor_id);
+        let dpi = self
+            .monitors
+            .iter()
+            .find(|m| m.id == monitor_id)
+            .map_or(96, |m| m.dpi);
+        Fit {
+            tile: MinSize::new(
+                scale_px(general.min_tile_width, dpi),
+                scale_px(general.min_tile_height, dpi),
+            ),
+            windows: self
+                .windows
+                .iter()
+                .filter_map(|(window, tracked)| Some((window.id(), tracked.min_size?)))
+                .collect(),
+            stack_bar: bar + spacing,
+            stack_bar_alone: !self.config.config.taskbar.enabled,
+        }
     }
 
     /// The first `[[monitors]]` entry that fits the connected monitor `id`.

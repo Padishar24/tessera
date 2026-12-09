@@ -4,7 +4,8 @@
 //! side. Windows can be grouped into stacks (tabs); in
 //! monocle mode one window fills the whole zone.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +66,11 @@ pub enum Node {
     Stack {
         windows: Vec<WindowId>,
         active: usize,
+        /// Formed because the zone had no room for another tile (see
+        /// [`Fit`]): it takes further windows, gives them back as tiles once
+        /// there is room again, and turns back into a plain tile when only
+        /// one window is left.
+        overflow: bool,
     },
     Split {
         orientation: Orientation,
@@ -88,6 +94,146 @@ pub enum ZoneMode {
     Columns,
     /// All windows one above the other.
     Rows,
+}
+
+/// Smallest size of a tile or a window, in pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MinSize {
+    pub width: i32,
+    pub height: i32,
+}
+
+impl MinSize {
+    pub const fn new(width: i32, height: i32) -> Self {
+        Self { width, height }
+    }
+
+    fn max(self, other: Self) -> Self {
+        Self::new(self.width.max(other.width), self.height.max(other.height))
+    }
+}
+
+/// How small tiles may get when windows join a zone. A new window that
+/// would make a tile smaller than that goes into an overflow stack instead
+/// (see [`Node::Stack`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fit {
+    /// Smallest tile for any window.
+    pub tile: MinSize,
+    /// Smallest size of single windows, as their programs report it.
+    pub windows: HashMap<WindowId, MinSize>,
+    /// Room the tab bar of a stack takes above its windows, with the gap
+    /// below it.
+    pub stack_bar: i32,
+    /// A stack that fills its zone has a tab bar, too (without task bars,
+    /// which otherwise list its windows).
+    pub stack_bar_alone: bool,
+}
+
+impl Fit {
+    fn min_of(&self, id: WindowId) -> MinSize {
+        self.windows
+            .get(&id)
+            .map_or(self.tile, |own| own.max(self.tile))
+    }
+
+    /// Only what the programs require. The smallest tile is a rule for
+    /// windows that join; it is no reason to change an arrangement or a
+    /// size set by hand.
+    pub fn programs_only(&self) -> Fit {
+        Fit {
+            tile: MinSize::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Smallest size of a subtree: its windows side by side or on top of
+    /// each other as its splits arrange them, with the gaps.
+    fn min_of_node(&self, node: &Node, gap: i32) -> MinSize {
+        match node {
+            Node::Window(id) => self.min_of(*id),
+            // (Never the whole zone here: that is no part of a split.)
+            Node::Stack { windows, .. } => {
+                let min = windows
+                    .iter()
+                    .fold(MinSize::default(), |m, w| m.max(self.min_of(*w)));
+                MinSize::new(min.width, min.height + self.stack_bar)
+            }
+            Node::Split {
+                orientation,
+                children,
+                ..
+            } => {
+                let mins: Vec<MinSize> =
+                    children.iter().map(|c| self.min_of_node(c, gap)).collect();
+                let gaps = gap * (children.len() as i32 - 1);
+                let widths = mins.iter().map(|m| m.width);
+                let heights = mins.iter().map(|m| m.height);
+                match orientation {
+                    Orientation::Horizontal => {
+                        MinSize::new(widths.sum::<i32>() + gaps, heights.max().unwrap_or(0))
+                    }
+                    Orientation::Vertical => {
+                        MinSize::new(widths.max().unwrap_or(0), heights.sum::<i32>() + gaps)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Smallest extent of `node` along `axis`.
+    fn extent_of_node(&self, node: &Node, axis: Orientation, gap: i32) -> i32 {
+        let min = self.min_of_node(node, gap);
+        match axis {
+            Orientation::Horizontal => min.width,
+            Orientation::Vertical => min.height,
+        }
+    }
+
+    /// Does the arrangement `after` (the one `before` with windows added or
+    /// moved) give every window the room it needs? No window may be made
+    /// smaller than its minimum (one that is smaller already may stay as
+    /// small as it is), and a window that was not there needs its minimum.
+    pub(crate) fn allows(&self, before: &[Placement], after: &[Placement], area: Rect) -> bool {
+        let old: HashMap<WindowId, Rect> =
+            before.iter().map(|p| (p.id, self.room(p, area))).collect();
+        after.iter().all(|p| {
+            let min = self.min_of(p.id);
+            let Rect { width, height, .. } = self.room(p, area);
+            match old.get(&p.id) {
+                None => width >= min.width && height >= min.height,
+                Some(was) => {
+                    (width >= min.width || width >= was.width)
+                        && (height >= min.height || height >= was.height)
+                }
+            }
+        })
+    }
+}
+
+impl Fit {
+    /// Room of the window at `p` in zone `area`: below the tab bar if it is
+    /// in a stack that has one.
+    fn room(&self, p: &Placement, area: Rect) -> Rect {
+        if p.stacked && (p.rect != area || self.stack_bar_alone) {
+            let r = p.rect;
+            Rect::new(
+                r.x,
+                r.y + self.stack_bar,
+                r.width,
+                r.height - self.stack_bar,
+            )
+        } else {
+            p.rect
+        }
+    }
+}
+
+/// A tile that a new window may split: a window or an overflow stack.
+struct Tile {
+    path: Vec<usize>,
+    rect: Rect,
+    overflow: bool,
 }
 
 /// Target position of a window.
@@ -161,12 +307,18 @@ pub enum SavedNode {
     Stack {
         windows: Vec<usize>,
         active: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        overflow: bool,
     },
     Split {
         orientation: Orientation,
         children: Vec<SavedNode>,
         ratios: Vec<f32>,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Tree {
@@ -204,7 +356,9 @@ impl Tree {
         fn collect<'a>(node: &'a Node, out: &mut Vec<(&'a [WindowId], usize)>) {
             match node {
                 Node::Window(_) => {}
-                Node::Stack { windows, active } => out.push((windows, *active)),
+                Node::Stack {
+                    windows, active, ..
+                } => out.push((windows, *active)),
                 Node::Split { children, .. } => children.iter().for_each(|c| collect(c, out)),
             }
         }
@@ -219,9 +373,41 @@ impl Tree {
         self.monocle
     }
 
+    /// Makes the stack of `id` an overflow stack (it was one when it was
+    /// saved, see [`Node::Stack`]).
+    pub fn mark_overflow(&mut self, id: WindowId) {
+        if let Some(path) = self.path(id)
+            && let Node::Stack { overflow, .. } = self.node_mut(&path)
+        {
+            *overflow = true;
+        }
+    }
+
+    /// Is `id` in an overflow stack?
+    pub fn in_overflow(&self, id: WindowId) -> bool {
+        self.path(id)
+            .is_some_and(|path| matches!(self.node(&path), Node::Stack { overflow: true, .. }))
+    }
+
     /// Inserts `id` next to `focus` (or next to the last window). If the
     /// target is part of a stack, the new window goes into the stack.
     pub fn insert(&mut self, id: WindowId, focus: Option<WindowId>, area: Rect, gap: i32) {
+        self.insert_fitting(id, focus, area, gap, &Fit::default());
+    }
+
+    /// Like [`insert`](Self::insert), but only where the tiles keep the
+    /// room `fit` asks for: the tile of `focus` is split (along its longer
+    /// side, otherwise along the shorter one), otherwise the largest tile
+    /// that has room. Where none has, the window goes into the zone's
+    /// overflow stack, or the tile of `focus` becomes one.
+    pub fn insert_fitting(
+        &mut self,
+        id: WindowId,
+        focus: Option<WindowId>,
+        area: Rect,
+        gap: i32,
+        fit: &Fit,
+    ) {
         if self.contains(id) {
             return;
         }
@@ -233,30 +419,143 @@ impl Tree {
             self.root = Some(Node::Window(id));
             return;
         };
-        let target_rect = self
-            .layout(area, gap)
-            .into_iter()
-            .find(|p| p.id == target)
-            .map_or(area, |p| p.rect);
         let path = self.path(target).expect("target is in the tree");
-        let node = self.node_mut(&path);
-        match node {
-            Node::Stack { windows, active } => {
+        if matches!(
+            self.node_mut(&path),
+            Node::Stack {
+                overflow: false,
+                ..
+            }
+        ) {
+            self.stack_onto(&path, id, false);
+            return;
+        }
+        if !self.split_somewhere(id, &path, area, gap, fit) {
+            self.overflow(id, target, area, gap, fit);
+        }
+    }
+
+    /// Splits a tile for `id` where `fit` allows it, `preferred` (a path)
+    /// first, then the larger tiles. `false` if no tile has room.
+    fn split_somewhere(
+        &mut self,
+        id: WindowId,
+        preferred: &[usize],
+        area: Rect,
+        gap: i32,
+        fit: &Fit,
+    ) -> bool {
+        let before = self.layout(area, gap);
+        let mut tiles = self.tiles(area, gap);
+        // Stable: of equal ones, the first in the tree comes first.
+        tiles.sort_by_key(|t| (t.path != preferred, Reverse(t.rect.area())));
+        for tile in tiles {
+            let longer = Orientation::for_rect(tile.rect);
+            for orientation in [longer, longer.flipped()] {
+                let mut candidate = self.clone();
+                let node = candidate.node_mut(&tile.path);
+                let existing = std::mem::replace(node, Node::Window(id));
+                *node = Node::Split {
+                    orientation,
+                    children: vec![existing, Node::Window(id)],
+                    ratios: vec![0.5, 0.5],
+                };
+                // Halves unless one side needs more (and the other can
+                // spare it).
+                candidate.fit_split(&tile.path, area, gap, fit);
+                if fit.allows(&before, &candidate.layout(area, gap), area) {
+                    *self = candidate;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// No room for another tile: `id` goes into the overflow stack of
+    /// `target` or, if that has none, the largest one of the tree; without
+    /// one the tile of `target` becomes the overflow stack. Boundaries then
+    /// move where the stack needs more room for what its programs require
+    /// and the zone has it.
+    fn overflow(&mut self, id: WindowId, target: WindowId, area: Rect, gap: i32, fit: &Fit) {
+        let own = self.path(target).expect("target is in the tree");
+        let path = self
+            .tiles(area, gap)
+            .into_iter()
+            .filter(|t| t.overflow)
+            .max_by_key(|t| (t.path == own, t.rect.area()))
+            .map_or(own, |t| t.path);
+        self.stack_onto(&path, id, true);
+        self.fit_all(area, gap, &fit.programs_only());
+    }
+
+    /// Puts `id` in front of the stack at `path`, right after the window
+    /// that was in front; a window there becomes a stack with it.
+    fn stack_onto(&mut self, path: &[usize], id: WindowId, overflow: bool) {
+        let node = self.node_mut(path);
+        let outgoing = match node {
+            Node::Stack {
+                windows, active, ..
+            } => {
                 let outgoing = windows[*active];
                 *active += 1;
                 windows.insert(*active, id);
-                self.recent.shown(outgoing, id);
+                outgoing
             }
             Node::Window(existing) => {
-                let existing = *existing;
-                *node = Node::Split {
-                    orientation: Orientation::for_rect(target_rect),
-                    children: vec![Node::Window(existing), Node::Window(id)],
-                    ratios: vec![0.5, 0.5],
+                let outgoing = *existing;
+                *node = Node::Stack {
+                    windows: vec![outgoing, id],
+                    active: 1,
+                    overflow,
                 };
+                outgoing
             }
             Node::Split { .. } => unreachable!("path ends at a window or stack"),
+        };
+        self.recent.shown(outgoing, id);
+    }
+
+    /// The windows and overflow stacks with their areas, in tree order.
+    fn tiles(&self, area: Rect, gap: i32) -> Vec<Tile> {
+        fn collect(node: &Node, path: &mut Vec<usize>, rect: Rect, gap: i32, out: &mut Vec<Tile>) {
+            match node {
+                Node::Window(_) => out.push(Tile {
+                    path: path.clone(),
+                    rect,
+                    overflow: false,
+                }),
+                Node::Stack { overflow, .. } => {
+                    if *overflow {
+                        out.push(Tile {
+                            path: path.clone(),
+                            rect,
+                            overflow: true,
+                        });
+                    }
+                }
+                Node::Split {
+                    orientation,
+                    children,
+                    ratios,
+                } => {
+                    for (i, (child, child_rect)) in children
+                        .iter()
+                        .zip(split_rects(*orientation, ratios, rect, gap))
+                        .enumerate()
+                    {
+                        path.push(i);
+                        collect(child, path, child_rect, gap, out);
+                        path.pop();
+                    }
+                }
+            }
         }
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            collect(root, &mut Vec::new(), area, gap, &mut out);
+        }
+        out
     }
 
     /// Inserts `id` on side `side` of `target`. If `target` lies in a split
@@ -321,25 +620,7 @@ impl Tree {
             return false;
         };
         self.monocle = None;
-        let node = self.node_mut(&path);
-        let outgoing = match node {
-            Node::Stack { windows, active } => {
-                let outgoing = windows[*active];
-                *active += 1;
-                windows.insert(*active, id);
-                outgoing
-            }
-            Node::Window(existing) => {
-                let outgoing = *existing;
-                *node = Node::Stack {
-                    windows: vec![outgoing, id],
-                    active: 1,
-                };
-                outgoing
-            }
-            Node::Split { .. } => unreachable!("path ends at a window or stack"),
-        };
-        self.recent.shown(outgoing, id);
+        self.stack_onto(&path, id, false);
         true
     }
 
@@ -355,7 +636,9 @@ impl Tree {
         self.monocle = None;
         let node = self.node_mut(&path);
         let outgoing = match node {
-            Node::Stack { windows, active } => {
+            Node::Stack {
+                windows, active, ..
+            } => {
                 let outgoing = windows[*active];
                 let at = windows
                     .iter()
@@ -376,6 +659,7 @@ impl Tree {
                 *node = Node::Stack {
                     windows,
                     active: usize::from(after),
+                    overflow: false,
                 };
                 outgoing
             }
@@ -395,7 +679,12 @@ impl Tree {
         }
         self.recent.forget(id);
         let recent = self.recent.clone();
-        if let Node::Stack { windows, active } = self.node_mut(&path)
+        let node = self.node_mut(&path);
+        if let Node::Stack {
+            windows,
+            active,
+            overflow,
+        } = node
             && windows.len() > 1
         {
             let index = windows.iter().position(|w| *w == id).expect("in the stack");
@@ -408,6 +697,11 @@ impl Tree {
                 *active = latest;
             } else if index < *active || *active >= windows.len() {
                 *active = active.saturating_sub(1);
+            }
+            // An overflow stack is no stack of its own: with one window
+            // left, it is a plain tile again.
+            if *overflow && windows.len() == 1 {
+                *node = Node::Window(windows[0]);
             }
             return true;
         }
@@ -497,6 +791,22 @@ impl Tree {
         true
     }
 
+    /// Like [`resize`](Self::resize), but no window gets less room than
+    /// `fit` asks for, where the minimums fit together.
+    pub fn resize_fitting(
+        &mut self,
+        id: WindowId,
+        delta: f32,
+        area: Rect,
+        gap: i32,
+        fit: &Fit,
+    ) -> bool {
+        let before = self.clone();
+        self.resize(id, delta);
+        self.fit_all(area, gap, fit);
+        !self.same_arrangement(&before)
+    }
+
     /// Stack on/off. A stack is dissolved back into side-by-side windows.
     /// A single window is grouped into a stack with its window siblings in
     /// the same split (or becomes a stack on its own, into which new windows
@@ -530,6 +840,7 @@ impl Tree {
             *self.node_mut(&path) = Node::Stack {
                 windows: vec![id],
                 active: 0,
+                overflow: false,
             };
             return true;
         };
@@ -549,6 +860,7 @@ impl Tree {
             children[index] = Node::Stack {
                 windows: vec![id],
                 active: 0,
+                overflow: false,
             };
             return true;
         }
@@ -569,6 +881,7 @@ impl Tree {
         children[first] = Node::Stack {
             active: windows.iter().position(|w| *w == id).expect("present"),
             windows,
+            overflow: false,
         };
         ratios[first] = ratio;
         if children.len() == 1 {
@@ -581,7 +894,10 @@ impl Tree {
     /// Switches to the next/previous window in the stack of `id` and returns it.
     pub fn cycle_stack(&mut self, id: WindowId, forward: bool) -> Option<WindowId> {
         let path = self.path(id)?;
-        let Node::Stack { windows, active } = self.node_mut(&path) else {
+        let Node::Stack {
+            windows, active, ..
+        } = self.node_mut(&path)
+        else {
             return None;
         };
         let n = windows.len();
@@ -601,7 +917,10 @@ impl Tree {
         let Some(path) = self.path(id) else {
             return false;
         };
-        if let Node::Stack { windows, active } = self.node_mut(&path) {
+        if let Node::Stack {
+            windows, active, ..
+        } = self.node_mut(&path)
+        {
             let index = windows.iter().position(|w| *w == id).expect("in the stack");
             let outgoing = windows[*active];
             let changed = *active != index;
@@ -612,6 +931,90 @@ impl Tree {
             return changed;
         }
         false
+    }
+
+    /// Moves the shares of the split at `path` so that each child gets the
+    /// size `fit` asks for along the split, taken from those that have more
+    /// than they need. Nothing changes if all have it already or if the
+    /// minimums do not fit together. `true` if the shares changed.
+    fn fit_split(&mut self, path: &[usize], area: Rect, gap: i32, fit: &Fit) -> bool {
+        let rect = self.rect_at(path, area, gap);
+        let Node::Split {
+            orientation,
+            children,
+            ratios,
+        } = self.node_mut(path)
+        else {
+            return false;
+        };
+        let mins: Vec<i32> = children
+            .iter()
+            .map(|c| fit.extent_of_node(c, *orientation, gap))
+            .collect();
+        let space = available(*orientation, children.len(), rect, gap);
+        fit_shares(ratios, &mins, space)
+    }
+
+    /// [`fit_split`](Self::fit_split) for every split, from the outside in.
+    fn fit_all(&mut self, area: Rect, gap: i32, fit: &Fit) -> bool {
+        let mut changed = false;
+        let mut pending = vec![Vec::new()];
+        while let Some(path) = pending.pop() {
+            if self.root.is_none() {
+                break;
+            }
+            let Node::Split { children, .. } = self.node(&path) else {
+                continue;
+            };
+            let n = children.len();
+            changed |= self.fit_split(&path, area, gap, fit);
+            pending.extend((0..n).map(|i| [path.as_slice(), &[i]].concat()));
+        }
+        changed
+    }
+
+    /// Gives every window the room its program requires (`fit` without
+    /// the smallest tile, see [`Fit::programs_only`]), for arrangements that
+    /// were made without it, e.g. saved ones: shares move where the
+    /// minimums fit together; a window that still has too little room
+    /// joins again like a new window (`fit` with the smallest tile), into
+    /// another tile with room or the overflow stack. Windows of stacks made
+    /// by hand stay where they are. `true` if anything changed.
+    pub fn repair(&mut self, mode: ZoneMode, area: Rect, gap: i32, fit: &Fit) -> bool {
+        if self.monocle.is_some() || mode == ZoneMode::Stack {
+            return false;
+        }
+        let required = fit.programs_only();
+        let mut changed = false;
+        let mut moved = HashSet::new();
+        loop {
+            changed |= self.fit_all(area, gap, &required);
+            let tiles = self.tiles(area, gap);
+            if tiles.len() < 2 {
+                return changed;
+            }
+            let cramped = tiles.iter().rev().find_map(|tile| {
+                let Node::Window(id) = self.node(&tile.path) else {
+                    return None;
+                };
+                let min = required.min_of(*id);
+                let short = tile.rect.width < min.width || tile.rect.height < min.height;
+                (short && !moved.contains(id)).then_some(*id)
+            });
+            let Some(id) = cramped else {
+                return changed;
+            };
+            let windows = self.windows();
+            let at = windows.iter().position(|w| *w == id).expect("in the tree");
+            let neighbor = at
+                .checked_sub(1)
+                .map(|i| windows[i])
+                .or_else(|| windows.get(at + 1).copied());
+            self.remove(id);
+            self.insert_in_mode(id, mode, neighbor, area, gap, fit);
+            moved.insert(id);
+            changed = true;
+        }
     }
 
     /// Moves edge `edge` of window `id` by `delta` pixels
@@ -627,6 +1030,21 @@ impl Tree {
         delta: i32,
         area: Rect,
         gap: i32,
+    ) -> bool {
+        self.resize_edge_fitting(id, edge, delta, area, gap, &Fit::default())
+    }
+
+    /// Like [`resize_edge`](Self::resize_edge), but no side gets smaller
+    /// than `fit` asks for (one that is smaller already does not shrink
+    /// further).
+    pub fn resize_edge_fitting(
+        &mut self,
+        id: WindowId,
+        edge: Direction,
+        delta: i32,
+        area: Rect,
+        gap: i32,
+        fit: &Fit,
     ) -> bool {
         if delta == 0 || self.monocle.is_some() {
             return false;
@@ -646,7 +1064,7 @@ impl Tree {
             let Node::Split {
                 orientation,
                 ratios,
-                ..
+                children,
             } = self.node_mut(parent)
             else {
                 unreachable!("parents are splits");
@@ -662,12 +1080,17 @@ impl Tree {
             };
             let space = available(axis, n, rect, gap).max(1) as f32;
             let min = min_ratio(n);
+            let needs = |i: usize| {
+                let pixels = fit.extent_of_node(&children[i], axis, gap);
+                // One pixel more against rounding.
+                min.max((pixels + i32::from(pixels > 0)) as f32 / space)
+            };
             // The boundary between `before` and `after` moves by `delta`.
             let shift = clamp_from(
                 0.0,
                 delta as f32 / space,
-                min - ratios[before],
-                ratios[after] - min,
+                needs(before) - ratios[before],
+                ratios[after] - needs(after),
             );
             ratios[before] += shift;
             ratios[after] -= shift;
@@ -676,8 +1099,11 @@ impl Tree {
         false
     }
 
-    /// Inserts `id` as the zone's mode requires (see
-    /// [`ZoneMode`]); `focus` is the neighbor for `Auto`.
+    /// Inserts `id` as the zone's mode requires (see [`ZoneMode`]);
+    /// `focus` is the neighbor for `Auto`. A window that would leave a tile
+    /// smaller than `fit` allows goes into an overflow stack instead (see
+    /// [`insert_fitting`](Self::insert_fitting)); with `Columns` and `Rows`,
+    /// the last tile becomes that stack.
     pub fn insert_in_mode(
         &mut self,
         id: WindowId,
@@ -685,12 +1111,13 @@ impl Tree {
         focus: Option<WindowId>,
         area: Rect,
         gap: i32,
+        fit: &Fit,
     ) {
         if self.contains(id) {
             return;
         }
         let orientation = match mode {
-            ZoneMode::Auto => return self.insert(id, focus, area, gap),
+            ZoneMode::Auto => return self.insert_fitting(id, focus, area, gap, fit),
             ZoneMode::Stack => {
                 let target = focus
                     .filter(|f| self.contains(*f))
@@ -703,6 +1130,7 @@ impl Tree {
                         self.root = Some(Node::Stack {
                             windows: vec![id],
                             active: 0,
+                            overflow: false,
                         });
                     }
                 }
@@ -712,6 +1140,37 @@ impl Tree {
             ZoneMode::Rows => Orientation::Vertical,
         };
         self.monocle = None;
+        let Some(last) = self.windows().last().copied() else {
+            self.root = Some(Node::Window(id));
+            return;
+        };
+        if !self.append_fitting(id, orientation, area, gap, fit) {
+            self.overflow(id, last, area, gap, fit);
+        }
+    }
+
+    /// Appends `id` as a new column or row if `fit` allows it.
+    fn append_fitting(
+        &mut self,
+        id: WindowId,
+        orientation: Orientation,
+        area: Rect,
+        gap: i32,
+        fit: &Fit,
+    ) -> bool {
+        let before = self.layout(area, gap);
+        let mut candidate = self.clone();
+        candidate.append(id, orientation);
+        candidate.fit_split(&[], area, gap, fit);
+        let fits = fit.allows(&before, &candidate.layout(area, gap), area);
+        if fits {
+            *self = candidate;
+        }
+        fits
+    }
+
+    /// Appends `id` as a new column (`Horizontal`) or row (`Vertical`).
+    fn append(&mut self, id: WindowId, orientation: Orientation) {
         match self.root.take() {
             None => self.root = Some(Node::Window(id)),
             // Flat split in the desired direction: append. The new window
@@ -749,9 +1208,69 @@ impl Tree {
         }
     }
 
+    /// Gives windows of overflow stacks a tile of their own again where
+    /// `fit` allows it now (after a window left or the zone grew), placed as
+    /// the zone's `mode` places new windows; the window in front of a stack
+    /// stays where it is. `true` if anything changed.
+    pub fn spread(&mut self, mode: ZoneMode, area: Rect, gap: i32, fit: &Fit) -> bool {
+        if self.monocle.is_some() {
+            return false;
+        }
+        let mut changed = false;
+        while self.spread_one(mode, area, gap, fit) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// One step of [`spread`](Self::spread): one window leaves its
+    /// overflow stack. `false` if none can.
+    fn spread_one(&mut self, mode: ZoneMode, area: Rect, gap: i32, fit: &Fit) -> bool {
+        for tile in self.tiles(area, gap).into_iter().filter(|t| t.overflow) {
+            let Node::Stack {
+                windows, active, ..
+            } = self.node(&tile.path)
+            else {
+                unreachable!("overflow tiles are stacks");
+            };
+            let stays = windows[*active];
+            let Some(leaves) = windows.iter().rev().copied().find(|w| *w != stays) else {
+                continue;
+            };
+            let mut candidate = self.clone();
+            candidate.remove(leaves);
+            let placed = match mode {
+                ZoneMode::Auto => {
+                    let path = candidate.path(stays).expect("still there");
+                    candidate.split_somewhere(leaves, &path, area, gap, fit)
+                }
+                ZoneMode::Columns => {
+                    candidate.append_fitting(leaves, Orientation::Horizontal, area, gap, fit)
+                }
+                ZoneMode::Rows => {
+                    candidate.append_fitting(leaves, Orientation::Vertical, area, gap, fit)
+                }
+                ZoneMode::Stack => false,
+            };
+            if placed {
+                *self = candidate;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Rearranges all windows according to `mode` (order is kept); with
-    /// `Stack`, `focus` becomes the visible window.
-    pub fn rebuild(&mut self, mode: ZoneMode, focus: Option<WindowId>, area: Rect, gap: i32) {
+    /// `Stack`, `focus` becomes the visible window. Tiles keep the room
+    /// `fit` asks for, as with [`insert_in_mode`](Self::insert_in_mode).
+    pub fn rebuild(
+        &mut self,
+        mode: ZoneMode,
+        focus: Option<WindowId>,
+        area: Rect,
+        gap: i32,
+        fit: &Fit,
+    ) {
         let windows = self.windows();
         self.root = None;
         self.monocle = None;
@@ -763,7 +1282,7 @@ impl Tree {
                 // As when opened one after another: each window splits the previous one.
                 let mut previous = None;
                 for id in windows {
-                    self.insert(id, previous, area, gap);
+                    self.insert_fitting(id, previous, area, gap, fit);
                     previous = Some(id);
                 }
             }
@@ -771,23 +1290,21 @@ impl Tree {
                 let active = focus
                     .and_then(|f| windows.iter().position(|w| *w == f))
                     .unwrap_or(0);
-                self.root = Some(Node::Stack { windows, active });
-            }
-            ZoneMode::Columns | ZoneMode::Rows if windows.len() == 1 => {
-                self.root = Some(Node::Window(windows[0]));
-            }
-            ZoneMode::Columns | ZoneMode::Rows => {
-                let n = windows.len();
-                self.root = Some(Node::Split {
-                    orientation: if mode == ZoneMode::Columns {
-                        Orientation::Horizontal
-                    } else {
-                        Orientation::Vertical
-                    },
-                    children: windows.into_iter().map(Node::Window).collect(),
-                    ratios: vec![1.0 / n as f32; n],
+                self.root = Some(Node::Stack {
+                    windows,
+                    active,
+                    overflow: false,
                 });
             }
+            ZoneMode::Columns | ZoneMode::Rows => {
+                for id in windows {
+                    self.insert_in_mode(id, mode, None, area, gap, fit);
+                }
+            }
+        }
+        // In front of the overflow stack if it landed there.
+        if let Some(focus) = focus {
+            self.activate(focus);
         }
     }
 
@@ -797,12 +1314,17 @@ impl Tree {
         fn node(saved: &Node, index_of: &impl Fn(WindowId) -> Option<usize>) -> SavedNode {
             match saved {
                 Node::Window(id) => SavedNode::Window(index_of(*id).expect("pruned")),
-                Node::Stack { windows, active } => SavedNode::Stack {
+                Node::Stack {
+                    windows,
+                    active,
+                    overflow,
+                } => SavedNode::Stack {
                     windows: windows
                         .iter()
                         .map(|id| index_of(*id).expect("pruned"))
                         .collect(),
                     active: *active,
+                    overflow: *overflow,
                 },
                 Node::Split {
                     orientation,
@@ -850,7 +1372,11 @@ impl Tree {
             fn node(&mut self, saved: &SavedNode) -> Option<Node> {
                 Some(match saved {
                     SavedNode::Window(index) => Node::Window(self.window(*index)?),
-                    SavedNode::Stack { windows, active } => {
+                    SavedNode::Stack {
+                        windows,
+                        active,
+                        overflow,
+                    } => {
                         if *active >= windows.len() {
                             return None;
                         }
@@ -860,6 +1386,7 @@ impl Tree {
                                 .map(|i| self.window(*i))
                                 .collect::<Option<_>>()?,
                             active: *active,
+                            overflow: *overflow,
                         }
                     }
                     SavedNode::Split {
@@ -925,7 +1452,18 @@ impl Tree {
         fn alike(a: &Node, b: &Node) -> bool {
             match (a, b) {
                 (Node::Window(a), Node::Window(b)) => a == b,
-                (Node::Stack { windows: a, .. }, Node::Stack { windows: b, .. }) => a == b,
+                (
+                    Node::Stack {
+                        windows: a,
+                        overflow: oa,
+                        ..
+                    },
+                    Node::Stack {
+                        windows: b,
+                        overflow: ob,
+                        ..
+                    },
+                ) => a == b && oa == ob,
                 (
                     Node::Split {
                         orientation: oa,
@@ -1032,6 +1570,17 @@ impl Tree {
         rect
     }
 
+    fn node(&self, path: &[usize]) -> &Node {
+        let mut node = self.root.as_ref().expect("tree not empty");
+        for &i in path {
+            node = match node {
+                Node::Split { children, .. } => &children[i],
+                _ => unreachable!("path only leads through splits"),
+            };
+        }
+        node
+    }
+
     fn node_mut(&mut self, path: &[usize]) -> &mut Node {
         let mut node = self.root.as_mut().expect("tree not empty");
         for &i in path {
@@ -1080,6 +1629,51 @@ pub(crate) fn clamp_from(current: f32, value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+/// Shares for the children of a split (`ratios`) so that each gets at
+/// least `mins[i]` of the `available` pixels, taken from those with more than
+/// they need in proportion to what they can spare. Unchanged if all have
+/// their minimum or the minimums do not fit together. `true` if changed.
+fn fit_shares(ratios: &mut [f32], mins: &[i32], available: i32) -> bool {
+    if available <= 0 || mins.iter().sum::<i32>() > available {
+        return false;
+    }
+    // One pixel more against rounding, where there is room for it.
+    let slack = i32::from(mins.iter().map(|m| m + i32::from(*m > 0)).sum::<i32>() <= available);
+    let total = available as f32;
+    let want: Vec<f32> = mins
+        .iter()
+        .map(|m| if *m > 0 { (m + slack) as f32 } else { 0.0 })
+        .collect();
+    let extents: Vec<f32> = ratios.iter().map(|r| r * total).collect();
+    let missing: f32 = extents
+        .iter()
+        .zip(&want)
+        .map(|(e, w)| (w - e).max(0.0))
+        .sum();
+    // Below a pixel: rounding, no reason to move anything.
+    if missing < 1.0 {
+        return false;
+    }
+    let spare: f32 = extents
+        .iter()
+        .zip(&want)
+        .map(|(e, w)| (e - w).max(0.0))
+        .sum();
+    if spare < missing {
+        return false;
+    }
+    for (r, (e, w)) in ratios.iter_mut().zip(extents.iter().zip(&want)) {
+        let extent = if e < w {
+            *w
+        } else {
+            e - (e - w) * missing / spare
+        };
+        *r = extent / total;
+    }
+    normalize(ratios);
+    true
+}
+
 fn normalize(ratios: &mut [f32]) {
     let sum: f32 = ratios.iter().sum();
     if sum > 0.0 {
@@ -1119,14 +1713,14 @@ fn place(node: &Node, rect: Rect, gap: i32, out: &mut Vec<Placement>) {
             visible: true,
             stacked: false,
         }),
-        Node::Stack { windows, active } => {
-            out.extend(windows.iter().enumerate().map(|(i, &id)| Placement {
-                id,
-                rect,
-                visible: i == *active,
-                stacked: true,
-            }))
-        }
+        Node::Stack {
+            windows, active, ..
+        } => out.extend(windows.iter().enumerate().map(|(i, &id)| Placement {
+            id,
+            rect,
+            visible: i == *active,
+            stacked: true,
+        })),
         Node::Split {
             orientation,
             children,
@@ -1624,7 +2218,7 @@ mod tests {
         // Stack: all windows in the same rectangle, the newest visible.
         let mut t = Tree::default();
         for id in 1..=3 {
-            t.insert_in_mode(id, ZoneMode::Stack, None, AREA, GAP);
+            t.insert_in_mode(id, ZoneMode::Stack, None, AREA, GAP, &Fit::default());
         }
         assert!(rects(&t).iter().all(|(_, r)| *r == AREA));
         assert_eq!(visible(&t), vec![3]);
@@ -1632,7 +2226,7 @@ mod tests {
         // Columns: flat side by side, equally wide.
         let mut t = Tree::default();
         for id in 1..=3 {
-            t.insert_in_mode(id, ZoneMode::Columns, Some(1), AREA, GAP);
+            t.insert_in_mode(id, ZoneMode::Columns, Some(1), AREA, GAP, &Fit::default());
         }
         let r = rects(&t);
         assert!(r.iter().all(|(_, r)| r.y == 0 && r.height == 600));
@@ -1644,7 +2238,7 @@ mod tests {
         // Rows in a wide area: still one above the other.
         let mut t = Tree::default();
         for id in 1..=2 {
-            t.insert_in_mode(id, ZoneMode::Rows, None, AREA, GAP);
+            t.insert_in_mode(id, ZoneMode::Rows, None, AREA, GAP, &Fit::default());
         }
         assert_eq!(
             rects(&t),
@@ -1661,11 +2255,11 @@ mod tests {
     fn columns_keep_their_shares_when_a_window_joins_and_leaves() {
         let mut t = Tree::default();
         for id in 1..=3 {
-            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP);
+            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP, &Fit::default());
         }
         assert!(t.resize(1, 0.2));
         let before = ratios(&t);
-        t.insert_in_mode(4, ZoneMode::Columns, None, AREA, GAP);
+        t.insert_in_mode(4, ZoneMode::Columns, None, AREA, GAP, &Fit::default());
         let joined = ratios(&t);
         assert!((joined[3] - 0.25).abs() < 1e-6, "{joined:?}");
         assert!((joined[0] / joined[1] - before[0] / before[1]).abs() < 1e-4);
@@ -1686,7 +2280,7 @@ mod tests {
             }),
             ..Tree::default()
         };
-        t.insert_in_mode(3, ZoneMode::Columns, None, AREA, GAP);
+        t.insert_in_mode(3, ZoneMode::Columns, None, AREA, GAP, &Fit::default());
         let r = ratios(&t);
         assert!(r.iter().all(|r| *r >= MIN_RATIO - 1e-6), "{r:?}");
         assert!((r.iter().sum::<f32>() - 1.0).abs() < 1e-5);
@@ -1697,7 +2291,7 @@ mod tests {
     fn pruned_trees_compare_by_arrangement() {
         let mut t = Tree::default();
         for id in 1..=4 {
-            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP);
+            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP, &Fit::default());
         }
         t.resize(1, 0.15);
         t.resize(3, 0.05);
@@ -1724,19 +2318,19 @@ mod tests {
     #[test]
     fn rebuild_switches_arrangement_and_keeps_order() {
         let mut t = three();
-        t.rebuild(ZoneMode::Stack, Some(2), AREA, GAP);
+        t.rebuild(ZoneMode::Stack, Some(2), AREA, GAP, &Fit::default());
         assert_eq!(t.windows(), vec![1, 2, 3]);
         assert_eq!(visible(&t), vec![2]);
 
-        t.rebuild(ZoneMode::Rows, None, AREA, GAP);
+        t.rebuild(ZoneMode::Rows, None, AREA, GAP, &Fit::default());
         assert!(rects(&t).iter().all(|(_, r)| r.width == 1000));
         assert_eq!(visible(&t), vec![1, 2, 3]);
 
-        t.rebuild(ZoneMode::Auto, None, AREA, GAP);
+        t.rebuild(ZoneMode::Auto, None, AREA, GAP, &Fit::default());
         assert_eq!(rects(&t), rects(&three()));
 
         let mut empty = Tree::default();
-        empty.rebuild(ZoneMode::Stack, None, AREA, GAP);
+        empty.rebuild(ZoneMode::Stack, None, AREA, GAP, &Fit::default());
         assert!(empty.is_empty());
     }
 
@@ -1811,6 +2405,7 @@ mod tests {
                 root: Some(SavedNode::Stack {
                     windows: vec![0, 1],
                     active: 2,
+                    overflow: false,
                 }),
                 monocle: None,
             },
@@ -1818,6 +2413,7 @@ mod tests {
                 root: Some(SavedNode::Stack {
                     windows: vec![],
                     active: 0,
+                    overflow: false,
                 }),
                 monocle: None,
             },
@@ -1832,5 +2428,317 @@ mod tests {
             Tree::from_saved(&SavedTree::default(), id),
             Some(Tree::default())
         );
+    }
+
+    fn fit(width: i32, height: i32) -> Fit {
+        Fit {
+            tile: MinSize::new(width, height),
+            ..Fit::default()
+        }
+    }
+
+    /// 1 4 | 2 / 3 (1 above 4, 2 above 3) with tiles of at least 300×250.
+    fn crowded(fit: &Fit) -> Tree {
+        let mut t = Tree::default();
+        for (id, focus) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(3))] {
+            t.insert_fitting(id, focus, AREA, GAP, fit);
+        }
+        t
+    }
+
+    #[test]
+    fn a_tile_too_small_to_split_leaves_it_to_the_largest() {
+        let fit = fit(300, 250);
+        let t = crowded(&fit);
+        // 3 (495×295) has no room; 1 (495×600) is split instead.
+        assert_eq!(rect_of(&t, 1), Rect::new(0, 0, 495, 295));
+        assert_eq!(rect_of(&t, 4), Rect::new(0, 305, 495, 295));
+        assert_eq!(rect_of(&t, 3), Rect::new(505, 305, 495, 295));
+        assert!(t.stacks().is_empty());
+    }
+
+    #[test]
+    fn without_room_windows_go_into_one_overflow_stack() {
+        let fit = fit(300, 250);
+        let mut t = crowded(&fit);
+        t.insert_fitting(5, Some(4), AREA, GAP, &fit);
+        assert_eq!(t.stacks(), vec![(&[4, 5][..], 1)]);
+        assert!(t.in_overflow(4) && t.in_overflow(5));
+        assert_eq!(rect_of(&t, 5), Rect::new(0, 305, 495, 295));
+        // Focus elsewhere: the zone's overflow stack takes it, no second one.
+        t.insert_fitting(6, Some(1), AREA, GAP, &fit);
+        assert_eq!(t.stacks(), vec![(&[4, 5, 6][..], 2)]);
+        // A stack made by hand still takes windows as before.
+        t.toggle_stack(2, AREA, GAP);
+        t.insert_fitting(7, Some(2), AREA, GAP, &fit);
+        assert!(!t.in_overflow(7));
+        assert_eq!(t.stacks().len(), 2);
+    }
+
+    #[test]
+    fn overflow_stack_spreads_when_room_frees() {
+        let fit = fit(300, 250);
+        let mut t = crowded(&fit);
+        for id in [5, 6] {
+            t.insert_fitting(id, Some(4), AREA, GAP, &fit);
+        }
+        assert_eq!(t.stacks(), vec![(&[4, 5, 6][..], 2)]);
+        t.remove(2);
+        assert!(t.spread(ZoneMode::Auto, AREA, GAP, &fit));
+        // 5 gets half of 3's grown tile; then no tile has room, so 4 stays
+        // stacked with 6, which stays in front.
+        assert_eq!(rect_of(&t, 3), Rect::new(505, 0, 495, 295));
+        assert_eq!(rect_of(&t, 5), Rect::new(505, 305, 495, 295));
+        assert_eq!(t.stacks(), vec![(&[4, 6][..], 1)]);
+        assert!(!t.spread(ZoneMode::Auto, AREA, GAP, &fit));
+        // Down to one window it is a plain tile again: new windows split it.
+        t.remove(6);
+        assert!(t.stacks().is_empty());
+        t.remove(5);
+        t.insert_fitting(8, Some(4), AREA, GAP, &fit);
+        assert!(t.stacks().is_empty());
+    }
+
+    #[test]
+    fn splits_along_the_shorter_side_if_only_that_has_room() {
+        let fit = fit(300, 250);
+        let mut t = Tree::default();
+        t.insert_fitting(1, None, Rect::new(0, 0, 600, 590), GAP, &fit);
+        // Side by side, each would be 295 wide.
+        t.insert_fitting(2, Some(1), Rect::new(0, 0, 600, 590), GAP, &fit);
+        assert_eq!(
+            t.layout(Rect::new(0, 0, 600, 590), GAP)[1].rect,
+            Rect::new(0, 300, 600, 290)
+        );
+    }
+
+    #[test]
+    fn a_window_is_not_made_smaller_than_its_program_allows() {
+        let mut fit = Fit::default();
+        fit.windows.insert(1, MinSize::new(600, 0));
+        let mut t = Tree::default();
+        t.insert_fitting(1, None, AREA, GAP, &fit);
+        t.insert_fitting(2, Some(1), AREA, GAP, &fit);
+        // Side by side all the same: 1 keeps what it needs, 2 gets the rest.
+        assert_eq!(rect_of(&t, 1), Rect::new(0, 0, 601, 600));
+        assert_eq!(rect_of(&t, 2), Rect::new(611, 0, 389, 600));
+        // The new window needs its own minimum, too.
+        fit.windows.insert(3, MinSize::new(0, 700));
+        t.insert_fitting(3, Some(2), AREA, GAP, &fit);
+        assert!(t.in_overflow(3));
+    }
+
+    #[test]
+    fn columns_stack_on_the_last_one_when_full() {
+        let fit = fit(300, 0);
+        let mut t = Tree::default();
+        for id in 1..=5 {
+            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP, &fit);
+        }
+        // Four columns would be 242 wide.
+        assert_eq!(t.stacks(), vec![(&[3, 4, 5][..], 2)]);
+        assert_eq!(rect_of(&t, 3), Rect::new(673, 0, 327, 600));
+        t.remove(1);
+        assert!(t.spread(ZoneMode::Columns, AREA, GAP, &fit));
+        assert_eq!(t.windows(), vec![2, 3, 5, 4]);
+        assert_eq!(t.stacks(), vec![(&[3, 5][..], 1)]);
+        // Rebuilding keeps the minimum, too.
+        t.rebuild(ZoneMode::Rows, None, AREA, GAP, &fit);
+        assert!(t.stacks().is_empty());
+        t.rebuild(ZoneMode::Columns, None, AREA, GAP, &fit);
+        assert_eq!(t.stacks(), vec![(&[5, 4][..], 1)]);
+        // The focused window stays in front.
+        t.rebuild(ZoneMode::Columns, Some(5), AREA, GAP, &fit);
+        assert_eq!(t.stacks(), vec![(&[5, 4][..], 0)]);
+    }
+
+    #[test]
+    fn overflow_stacks_are_saved_as_such() {
+        let fit = fit(300, 250);
+        let mut t = crowded(&fit);
+        t.insert_fitting(5, Some(4), AREA, GAP, &fit);
+        let saved = t.to_saved(|id| Some(id as usize));
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains("overflow"));
+        let back = Tree::from_saved(&saved, |i| Some(i as WindowId)).unwrap();
+        assert!(back.same_arrangement(&t) && back.in_overflow(5));
+        // Saved before overflow stacks existed: a stack made by hand.
+        let old = r#"{"root":{"stack":{"windows":[0,1],"active":0}}}"#;
+        let old: SavedTree = serde_json::from_str(old).unwrap();
+        let tree = Tree::from_saved(&old, |i| Some(i as WindowId + 1)).unwrap();
+        assert!(!tree.in_overflow(1));
+        // A stack made by hand is not one.
+        let mut manual = Tree::default();
+        manual.insert(1, None, AREA, GAP);
+        manual.insert_stacked(2, 1);
+        let json = serde_json::to_string(&manual.to_saved(|id| Some(id as usize))).unwrap();
+        assert!(!json.contains("overflow"));
+    }
+
+    /// Obsidian 1, Outlook 2, Teams 3, Claude 4 with the minimum sizes they
+    /// report, on a laptop zone, tiles of at least 400×300.
+    const LAPTOP: Rect = Rect::new(8, 40, 1904, 1152);
+
+    fn laptop_fit() -> Fit {
+        let mut fit = fit(400, 300);
+        for (id, w, h) in [(1, 202, 151), (2, 646, 641), (3, 361, 360), (4, 602, 401)] {
+            fit.windows.insert(id, MinSize::new(w, h));
+        }
+        fit
+    }
+
+    fn assert_roomy(t: &Tree, fit: &Fit) {
+        for p in t.layout(LAPTOP, 8) {
+            let min = fit.programs_only().min_of(p.id);
+            assert!(
+                p.rect.width >= min.width && p.rect.height >= min.height,
+                "{} has {:?}, needs {min:?}",
+                p.id,
+                p.rect
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_gives_a_side_what_its_program_needs() {
+        let fit = laptop_fit();
+        // In a stack, as on your laptop, then Win+Alt+S.
+        let mut t = Tree::default();
+        t.insert(1, None, LAPTOP, 8);
+        for id in 2..=4 {
+            t.insert_stacked(id, 1);
+        }
+        t.rebuild(ZoneMode::Auto, Some(4), LAPTOP, 8, &fit);
+        // Teams goes below Outlook, which keeps the 641 it needs; Claude
+        // below Obsidian. Nothing is stacked.
+        assert!(t.stacks().is_empty());
+        assert_eq!(rect_of_in(&t, 2), Rect::new(964, 40, 948, 642));
+        assert_eq!(rect_of_in(&t, 3), Rect::new(964, 690, 948, 502));
+        assert_roomy(&t, &fit);
+    }
+
+    fn rect_of_in(t: &Tree, id: WindowId) -> Rect {
+        t.layout(LAPTOP, 8)
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .rect
+    }
+
+    #[test]
+    fn repair_makes_room_for_what_the_programs_need() {
+        let fit = laptop_fit();
+        // As saved without minimums: Obsidian | Outlook / (Teams | Claude).
+        let mut t = Tree::default();
+        t.insert(1, None, LAPTOP, 8);
+        t.insert(2, Some(1), LAPTOP, 8);
+        t.insert(3, Some(2), LAPTOP, 8);
+        t.insert(4, Some(3), LAPTOP, 8);
+        assert_eq!(rect_of_in(&t, 2).height, 572);
+        assert_eq!(rect_of_in(&t, 4).width, 470);
+        assert!(t.repair(ZoneMode::Auto, LAPTOP, 8, &fit));
+        assert_roomy(&t, &fit);
+        assert!(t.stacks().is_empty());
+        // Only boundaries moved: the right column got wider for Teams and
+        // Claude side by side, Outlook higher.
+        assert_eq!(rect_of_in(&t, 1), Rect::new(8, 40, 924, 1152));
+        assert_eq!(rect_of_in(&t, 2), Rect::new(940, 40, 972, 642));
+        assert_eq!(rect_of_in(&t, 3).y, 690);
+        assert_eq!(rect_of_in(&t, 4).y, 690);
+
+        // Where boundaries are not enough, the window goes elsewhere: Claude
+        // needs 600 high now, which does not fit below Outlook.
+        let mut fit = fit;
+        fit.windows.insert(4, MinSize::new(602, 600));
+        assert!(t.repair(ZoneMode::Auto, LAPTOP, 8, &fit));
+        assert_roomy(&t, &fit);
+        assert!(t.stacks().is_empty());
+        assert_eq!(rect_of_in(&t, 4).x, 8);
+        assert!(!t.repair(ZoneMode::Auto, LAPTOP, 8, &fit));
+    }
+
+    #[test]
+    fn repair_leaves_tiles_that_are_only_smaller_than_the_smallest_tile() {
+        let fit = fit(400, 300);
+        let mut t = Tree::default();
+        for id in 1..=4 {
+            t.insert_in_mode(id, ZoneMode::Columns, None, AREA, GAP, &Fit::default());
+        }
+        let before = t.clone();
+        assert!(!t.repair(ZoneMode::Columns, AREA, GAP, &fit));
+        assert_eq!(t, before);
+    }
+
+    #[test]
+    fn resizing_stops_at_what_the_program_needs() {
+        let mut fit = Fit::default();
+        fit.windows.insert(1, MinSize::new(400, 0));
+        let mut t = Tree::default();
+        t.insert(1, None, AREA, GAP);
+        t.insert(2, Some(1), AREA, GAP);
+        // Dragging 1's right edge far to the left stops at 400 (and a pixel).
+        assert!(t.resize_edge_fitting(1, Direction::Right, -300, AREA, GAP, &fit));
+        assert_eq!(rect_of(&t, 1).width, 401);
+        assert!(!t.resize_edge_fitting(1, Direction::Right, -50, AREA, GAP, &fit));
+        // Growing is free; by keyboard 1 cannot shrink below it either.
+        assert!(t.resize_edge_fitting(1, Direction::Right, 99, AREA, GAP, &fit));
+        assert!(t.resize_fitting(1, -0.3, AREA, GAP, &fit));
+        assert!(rect_of(&t, 1).width >= 400);
+        assert!(!t.resize_fitting(1, -0.3, AREA, GAP, &fit));
+    }
+
+    #[test]
+    fn an_overflow_stack_gets_the_room_its_programs_need_where_the_zone_has_it() {
+        let mut fit = fit(400, 300);
+        fit.windows.insert(3, MinSize::new(986, 693));
+        let mut t = Tree::default();
+        t.insert_fitting(1, None, LAPTOP, 8, &fit);
+        t.insert_fitting(2, Some(1), LAPTOP, 8, &fit);
+        // No tile can be split for 3: it joins 2, whose column widens.
+        t.insert_fitting(3, Some(2), LAPTOP, 8, &fit);
+        assert!(t.in_overflow(3));
+        assert_eq!(rect_of_in(&t, 3), Rect::new(925, 40, 987, 1152));
+        assert_eq!(rect_of_in(&t, 1).width, 909);
+    }
+
+    #[test]
+    fn a_stack_beside_other_tiles_needs_room_for_its_tab_bar() {
+        let tall = Rect::new(0, 0, 600, 1000);
+        let mut fit = Fit {
+            stack_bar: 30,
+            ..Fit::default()
+        };
+        fit.windows.insert(2, MinSize::new(0, 300));
+        let mut t = Tree::default();
+        t.insert(1, None, tall, GAP);
+        t.insert(2, Some(1), tall, GAP);
+        assert!(t.insert_stacked(3, 2));
+        assert!(t.resize_edge_fitting(1, Direction::Down, 400, tall, GAP, &fit));
+        let stack = t.layout(tall, GAP).into_iter().find(|p| p.id == 2).unwrap();
+        // 2 keeps its 300 (and a pixel) below the tab bar.
+        assert_eq!(fit.room(&stack, tall).height, 301);
+    }
+
+    #[test]
+    fn a_stack_that_fills_its_zone_has_a_tab_bar_only_without_task_bars() {
+        let mut fit = Fit {
+            stack_bar: 30,
+            ..Fit::default()
+        };
+        let p = Placement {
+            id: 1,
+            rect: AREA,
+            visible: true,
+            stacked: true,
+        };
+        assert_eq!(fit.room(&p, AREA), AREA);
+        fit.stack_bar_alone = true;
+        assert_eq!(fit.room(&p, AREA).height, AREA.height - 30);
+        let beside = Placement {
+            rect: Rect::new(0, 0, 495, 600),
+            ..p
+        };
+        fit.stack_bar_alone = false;
+        assert_eq!(fit.room(&beside, AREA).height, 570);
     }
 }

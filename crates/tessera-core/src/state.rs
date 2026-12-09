@@ -117,6 +117,9 @@ pub struct SavedStack {
     pub index: usize,
     /// The visible window of the stack.
     pub active: bool,
+    /// The stack is an overflow stack (see [`crate::tree::Node::Stack`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub overflow: bool,
 }
 
 impl SavedState {
@@ -237,6 +240,8 @@ pub struct StackPlace {
     /// included), otherwise the first of those that are: the same one in
     /// whatever order they return.
     pub front: Option<WindowId>,
+    /// It was an overflow stack.
+    pub overflow: bool,
 }
 
 /// A member of a saved stack that is back.
@@ -296,6 +301,7 @@ impl<K: std::hash::Hash + Eq> RestoredStacks<K> {
             target,
             after,
             front,
+            overflow: stack.overflow,
         })
     }
 }
@@ -489,6 +495,7 @@ mod tests {
                 group: 1,
                 index: 2,
                 active: true,
+                overflow: false,
             }),
             ..saved("b.exe", "s", 0)
         };
@@ -519,6 +526,7 @@ mod tests {
             group,
             index,
             active,
+            overflow: false,
         }
     }
 
@@ -535,6 +543,7 @@ mod tests {
                 target: 12,
                 after: false,
                 front: Some(10),
+                overflow: false,
             })
         );
         // Between the two: after its predecessor; the visible one stays.
@@ -544,6 +553,7 @@ mod tests {
                 target: 10,
                 after: true,
                 front: Some(10),
+                overflow: false,
             })
         );
         // At the end.
@@ -553,6 +563,7 @@ mod tests {
                 target: 12,
                 after: true,
                 front: Some(10),
+                overflow: false,
             })
         );
     }
