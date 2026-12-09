@@ -1,5 +1,6 @@
 //! Win32 platform layer for Tessera.
 
+pub mod apps;
 pub mod autostart;
 pub mod clock;
 pub mod events;
@@ -9,6 +10,7 @@ pub mod hints;
 pub mod hotkeys;
 pub mod icon;
 pub mod instance;
+pub mod launcher;
 pub mod layered;
 pub mod menu;
 pub mod monitor;

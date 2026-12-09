@@ -66,6 +66,12 @@ pub fn placement_file_for(config: &Path) -> PathBuf {
     config.with_file_name("placement.json")
 }
 
+/// `launcher.json` (which apps the launcher started, and for what was
+/// typed) lives next to `config.toml`.
+pub fn launcher_file_for(config: &Path) -> PathBuf {
+    config.with_file_name("launcher.json")
+}
+
 /// Writes `content` to `path` via a temporary file next to it: a crash or
 /// a power cut leaves the old file or the new one, never half of one.
 pub fn write_atomically(path: &Path, content: &str) -> io::Result<()> {

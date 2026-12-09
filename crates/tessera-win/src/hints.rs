@@ -52,6 +52,7 @@ impl HintOverlay {
                 title: w!("Tessera Hint"),
                 click_through: true,
                 topmost: true,
+                activatable: false,
                 wndproc: Some(wndproc),
                 user_data: 0,
             })?);

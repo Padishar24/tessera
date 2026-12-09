@@ -43,6 +43,7 @@ impl ZoneOverlay {
                 title: w!("Tessera Zones"),
                 click_through: true,
                 topmost: true,
+                activatable: false,
                 wndproc: Some(wndproc),
                 user_data: 0,
             })?,

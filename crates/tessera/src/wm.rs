@@ -46,6 +46,8 @@ use tessera_win::taskbar::{
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{self, Cloak, Window};
 
+mod launcher;
+
 /// Step size for `resize grow/shrink`.
 const RESIZE_STEP: f32 = 0.05;
 
@@ -97,6 +99,8 @@ const RESTORE_FALLBACK_MS: u32 = 3000;
 /// read again.
 const STATUS_TIMER: usize = 11;
 const STATUS_MS: u32 = 2000;
+/// Timer: the launcher slides out of the task bar.
+const LAUNCHER_TIMER: usize = 12;
 /// A monitor setup is remembered once it has lasted this long: when the
 /// monitors of a dock come or go one after the other, the setups in between
 /// last only a moment.
@@ -153,14 +157,34 @@ struct ScratchSlot {
     monitor: Option<String>,
 }
 
-/// A window started by a scene: lands in its zone when it appears.
+/// A window started by a scene or the launcher: lands in its zone when it
+/// appears.
 struct PendingWindow {
     monitor: String,
     /// 0-based.
     zone: usize,
+    /// File name of its program; empty: any.
     exe: String,
-    class: String,
+    /// `None`: any (the launcher does not know it).
+    class: Option<String>,
+    /// AppUserModelID of the app the launcher started; its window may
+    /// belong to another program (a Store app's frame).
+    app_id: Option<String>,
+    /// From the launcher: if the app only brings an existing window to the
+    /// front, no new one comes, and the entry is dropped. Not for this
+    /// window, which gets the focus back when the launcher closes.
+    focus_ignored: Option<Window>,
     until: Instant,
+}
+
+impl PendingWindow {
+    fn matches(&self, exe: &str, class: &str, app_id: Option<&str>) -> bool {
+        let by_app = self.app_id.is_some() && self.app_id.as_deref() == app_id;
+        let by_program = !self.exe.is_empty()
+            && self.exe.eq_ignore_ascii_case(exe)
+            && self.class.as_ref().is_none_or(|c| c == class);
+        by_app || by_program
+    }
 }
 
 /// State of a window before Tessera tiled it.
@@ -461,6 +485,7 @@ pub struct Wm {
     hover: Option<(usize, Window)>,
     /// Shows the window of `hover`; created when first needed.
     preview: Option<Preview>,
+    launcher: launcher::Launcher,
 }
 
 impl Wm {
@@ -529,6 +554,7 @@ impl Wm {
             hover: None,
             preview: None,
             bar_drag: None,
+            launcher: launcher::Launcher::default(),
         };
         wm.sync_scratchpads();
         wm.refresh_monitors();
@@ -592,6 +618,7 @@ impl Wm {
                 self.refresh_bars();
             }
             WindowEvent::Foreground => {
+                self.forget_relaunched(window);
                 self.manage(window);
                 self.on_foreground(window);
             }
@@ -1783,6 +1810,7 @@ impl Wm {
             DRAG_TIMER => self.drag_tick(),
             DRIFT_TIMER => self.correct_drift(),
             HINT_TIMER => self.end_hints(),
+            LAUNCHER_TIMER => self.slide_launcher(),
             CLOCK_TIMER => {
                 self.arm_clock();
                 self.taskbars_dirty = true;
@@ -1835,6 +1863,8 @@ impl Wm {
     /// changed) and rearrange everything. Returns whether a monitor was
     /// connected or disconnected (not at the first call).
     pub fn refresh_monitors(&mut self) -> MonitorsRefreshed {
+        // Its monitor may be gone.
+        self.end_launcher(false);
         // The setup as Tessera arranged it, before anything here moves:
         // windows that Windows moved off a monitor that is gone are still
         // in its trees, and those it minimized are at their slots.
@@ -2096,6 +2126,7 @@ impl Wm {
     pub fn config_changed(&mut self) -> Option<MonitorsRefreshed> {
         let mut refreshed = None;
         self.end_hints();
+        self.end_launcher(false);
         // The pictures and the attention marks may have been switched off.
         self.hide_preview();
         if !self.config.config.taskbar.attention && !self.attention.is_empty() {
@@ -2179,6 +2210,7 @@ impl Wm {
     pub fn shutdown(&mut self) {
         self.end_privacy();
         self.end_hints();
+        self.end_launcher(false);
         self.hide_zones();
         for slot in &mut self.bars {
             slot.bar.hide();
@@ -3001,6 +3033,7 @@ impl Wm {
             }
             Action::MoveToDesktop(n) => self.move_to_desktop(usize::from(n) - 1),
             Action::Hint => self.start_hints(),
+            Action::Launch => self.toggle_launcher(),
             Action::ToggleScratchpad(n) => self.toggle_scratchpad(usize::from(n) - 1),
             Action::TogglePrivacy => self.toggle_privacy(),
             Action::OpenEditor
@@ -3864,7 +3897,9 @@ impl Wm {
                     monitor: monitor.id.clone(),
                     zone: entry.zone.saturating_sub(1),
                     exe: entry.exe.clone(),
-                    class: entry.class.clone(),
+                    class: Some(entry.class.clone()),
+                    app_id: None,
+                    focus_ignored: None,
                     until,
                 });
             }
@@ -3872,21 +3907,67 @@ impl Wm {
         launched
     }
 
-    /// Monitor and zone a scene started this window for, if any (same
-    /// program). The entry is consumed.
+    /// Monitor and zone a scene or the launcher started this window for, if
+    /// any (same program or app). The entry is consumed.
     fn take_pending(&mut self, window: Window) -> Option<(String, usize)> {
         let now = Instant::now();
         self.pending.retain(|p| p.until > now);
+        if self.pending.is_empty() {
+            return None;
+        }
         let tracked = self.windows.get(&window)?;
+        let app_id = self
+            .pending
+            .iter()
+            .any(|p| p.app_id.is_some())
+            .then(|| tessera_win::apps::window_app_id(window))
+            .flatten();
         let index = self
             .pending
             .iter()
-            .position(|p| p.exe.eq_ignore_ascii_case(&tracked.exe) && p.class == tracked.class)?;
+            .position(|p| p.matches(&tracked.exe, &tracked.class, app_id.as_deref()))?;
         let pending = self.pending.remove(index);
+        if pending.class.is_none() {
+            tracing::info!(
+                hwnd = window.id(),
+                exe = tracked.exe,
+                by_app = pending.app_id.is_some() && pending.app_id == app_id,
+                zone = pending.zone + 1,
+                "Window of an app started by the launcher, into its zone"
+            );
+        }
         self.monitors
             .iter()
             .any(|m| m.id == pending.monitor)
             .then_some((pending.monitor, pending.zone))
+    }
+
+    /// A window that was already there got the focus: if the launcher
+    /// started its app, the app brought it to the front instead of opening
+    /// a new one, and the next window of that app must not be taken for
+    /// the one it was started for.
+    fn forget_relaunched(&mut self, window: Window) {
+        if !self.pending.iter().any(|p| p.class.is_none()) {
+            return;
+        }
+        let Some(tracked) = self.windows.get(&window) else {
+            return;
+        };
+        let app_id = tessera_win::apps::window_app_id(window);
+        let (exe, class) = (tracked.exe.clone(), tracked.class.clone());
+        self.pending.retain(|p| {
+            let keep = p.class.is_some()
+                || p.focus_ignored == Some(window)
+                || !p.matches(&exe, &class, app_id.as_deref());
+            if !keep {
+                tracing::info!(
+                    hwnd = window.id(),
+                    exe,
+                    "The app started by the launcher showed an existing window"
+                );
+            }
+            keep
+        });
     }
 
     fn toggle_pause(&mut self) -> Result<(), String> {

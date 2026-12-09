@@ -162,7 +162,7 @@ miracast = true
 #          toggle-float, toggle-stack, cycle-stack <next|prev>,
 #          toggle-orientation, resize <grow|shrink>, toggle-monocle,
 #          cycle-layout <next|prev>, toggle-pause, switch-desktop <n>,
-#          move-to-desktop <n>, hint, toggle-scratchpad <n>, toggle-privacy,
+#          move-to-desktop <n>, hint, launch, toggle-scratchpad <n>, toggle-privacy,
 #          open-editor, open-shortcuts, open-settings, open-explorer,
 #          reload-config, quit
 #
@@ -215,6 +215,9 @@ miracast = true
 # Letters on every window: type one to jump there, Shift+letter swaps it
 # with the focused window, Ctrl+letter pulls it into the focused stack.
 "win+alt+w" = "hint"
+# Search the apps of the Start menu: Enter starts one (or switches to it if
+# it runs), Ctrl+1..9 picks a result, "> command" runs a command line.
+"win+alt+r" = "launch"                 # ⚠ Start/stop recording (Xbox Game Bar)
 
 "win+ctrl+alt+1" = "switch-desktop 1"
 "win+ctrl+alt+2" = "switch-desktop 2"

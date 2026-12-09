@@ -40,6 +40,23 @@ pub fn open(target: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Starts `program` (a program, file, folder or link, as in [`open`]) with
+/// `parameters`, as the Run dialog would.
+pub fn run(program: &str, parameters: &str) -> anyhow::Result<()> {
+    let program = HSTRING::from(program);
+    let parameters = HSTRING::from(parameters);
+    // SAFETY: valid, null-terminated strings.
+    let result =
+        unsafe { ShellExecuteW(None, w!("open"), &program, &parameters, None, SW_SHOWNORMAL) };
+    // Per the docs, values <= 32 indicate an error.
+    anyhow::ensure!(
+        result.0 as usize > 32,
+        "cannot be started (error {})",
+        result.0 as usize
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum MessageKind {
     Info,

@@ -102,6 +102,7 @@ impl TabBar {
                 title: w!("Tessera Tabs"),
                 click_through: false,
                 topmost: false,
+                activatable: false,
                 wndproc: Some(wndproc),
                 user_data: id as isize,
             })?,

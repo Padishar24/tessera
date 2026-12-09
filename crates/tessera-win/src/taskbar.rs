@@ -585,6 +585,7 @@ impl TaskBar {
                 title: w!("Tessera Task Bar"),
                 click_through: false,
                 topmost: false,
+                activatable: false,
                 wndproc: Some(wndproc),
                 user_data: id as isize,
             })?,

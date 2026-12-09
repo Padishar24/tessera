@@ -147,6 +147,43 @@ fn pixels(color: HBITMAP, mask: HBITMAP) -> Option<Icon> {
     })
 }
 
+/// Pixels of a 32-bit bitmap from the shell (`IShellItemImageFactory`),
+/// which is released here. Its alpha channel may or may not be
+/// premultiplied already.
+pub(crate) fn from_shell_bitmap(bitmap: HBITMAP) -> Option<Icon> {
+    let mut info = BITMAP::default();
+    // SAFETY: the buffer has the size passed in; the bitmap is ours and is
+    // released once its pixels are read.
+    let icon = unsafe {
+        let read = GetObjectW(
+            bitmap.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&raw mut info).cast()),
+        );
+        let (width, height) = (info.bmWidth, info.bmHeight.abs());
+        let pixels = (read != 0 && width > 0 && height > 0)
+            .then(|| dib_bits(bitmap, width, height))
+            .flatten();
+        let _ = DeleteObject(bitmap.into());
+        pixels.map(|pixels| Icon {
+            width: width as u32,
+            height: height as u32,
+            pixels,
+        })
+    };
+    let mut icon = icon?;
+    let straight = icon
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[..3].iter().any(|&c| c > p[3]));
+    if straight {
+        premultiply(&mut icon.pixels, None);
+    }
+    Some(icon)
+}
+
 /// Contents of `bitmap` as 32-bit top-down pixels.
 fn dib_bits(bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
     let mut info = BITMAPINFO {

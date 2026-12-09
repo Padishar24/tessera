@@ -48,6 +48,9 @@ pub enum Action {
     MoveToDesktop(u8),
     /// Label every visible window with letters; typing them jumps there.
     Hint,
+    /// Search the apps of the Start menu: start one, or switch to it if it
+    /// is running.
+    Launch,
     /// Show or hide a scratchpad, 1-based position in `[[scratchpads]]`.
     ToggleScratchpad(u8),
     /// Hide the private windows (`[[privacy.windows]]`) or show them again.
@@ -102,9 +105,11 @@ pub const CATALOG_NUMBERS: u8 = 9;
 impl Action {
     pub fn group(self) -> Group {
         match self {
-            Action::Focus(_) | Action::Move(_) | Action::Swap(_) | Action::Hint => {
-                Group::FocusAndMove
-            }
+            Action::Focus(_)
+            | Action::Move(_)
+            | Action::Swap(_)
+            | Action::Hint
+            | Action::Launch => Group::FocusAndMove,
             Action::MoveToZone(_) | Action::ToggleFloat | Action::TogglePause => Group::Zones,
             Action::ToggleStack
             | Action::CycleStack(_)
@@ -144,6 +149,7 @@ impl Action {
             Action::SwitchDesktop(n) => format!("Switch to desktop {n}"),
             Action::MoveToDesktop(n) => format!("Move window to desktop {n}"),
             Action::Hint => "Window hints (letters on every window)".into(),
+            Action::Launch => "App launcher (start or switch to an app)".into(),
             Action::ToggleScratchpad(n) => format!("Scratchpad {n}"),
             Action::TogglePrivacy => "Hide or show the private windows".into(),
             Action::OpenEditor => "Open the zone editor".into(),
@@ -167,6 +173,7 @@ impl Action {
         all.extend(directions.map(Action::Move));
         all.extend(directions.map(Action::Swap));
         all.push(Action::Hint);
+        all.push(Action::Launch);
         all.extend(numbers.clone().map(Action::MoveToZone));
         all.extend([Action::ToggleFloat, Action::TogglePause]);
         all.extend([
@@ -282,6 +289,7 @@ impl FromStr for Action {
             "switch-desktop" => Ok(Action::SwitchDesktop(number()?)),
             "move-to-desktop" => Ok(Action::MoveToDesktop(number()?)),
             "hint" => none(Action::Hint),
+            "launch" => none(Action::Launch),
             "toggle-scratchpad" => Ok(Action::ToggleScratchpad(number()?)),
             "toggle-privacy" => none(Action::TogglePrivacy),
             "open-editor" => none(Action::OpenEditor),
@@ -334,6 +342,7 @@ impl fmt::Display for Action {
             Action::SwitchDesktop(n) => write!(f, "switch-desktop {n}"),
             Action::MoveToDesktop(n) => write!(f, "move-to-desktop {n}"),
             Action::Hint => f.write_str("hint"),
+            Action::Launch => f.write_str("launch"),
             Action::ToggleScratchpad(n) => write!(f, "toggle-scratchpad {n}"),
             Action::TogglePrivacy => f.write_str("toggle-privacy"),
             Action::OpenEditor => f.write_str("open-editor"),
@@ -364,6 +373,7 @@ mod tests {
             "switch-desktop 2",
             "move-to-desktop 9",
             "hint",
+            "launch",
             "toggle-scratchpad 2",
             "toggle-privacy",
             "open-shortcuts",

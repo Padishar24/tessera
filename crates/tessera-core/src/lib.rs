@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod hint;
 pub mod ipc;
 pub mod keys;
+pub mod launcher;
 pub mod layout;
 pub mod layout_edit;
 pub mod monitor_id;

@@ -54,6 +54,9 @@ pub struct Options {
     /// Mouse clicks pass through the window.
     pub click_through: bool,
     pub topmost: bool,
+    /// The window can take the keyboard focus (the launcher); otherwise
+    /// clicks and showing it never take it from other windows.
+    pub activatable: bool,
     pub wndproc: WNDPROC,
     /// Ends up in `GWLP_USERDATA`, e.g. for lookup in the window procedure.
     pub user_data: isize,
@@ -130,7 +133,10 @@ pub struct LayeredWindow {
 
 impl LayeredWindow {
     pub fn new(options: Options) -> anyhow::Result<Self> {
-        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        if !options.activatable {
+            ex_style |= WS_EX_NOACTIVATE;
+        }
         if options.click_through {
             ex_style |= WS_EX_TRANSPARENT;
         }

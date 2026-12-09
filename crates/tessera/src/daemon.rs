@@ -221,6 +221,9 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         displays: DisplayWatcher::default(),
     };
     daemon.apply_bindings();
+    daemon
+        .wm
+        .init_launcher(waker, paths::launcher_file_for(&daemon.config_path));
     daemon.displays.set_timing(daemon.wm.config.config.displays);
     let placement = daemon.load_placement();
     daemon.wm.restore_placement(placement);
@@ -362,8 +365,10 @@ impl Daemon {
                         self.timers.set(TASKBAR_TIMER, TASKBAR_DELAY_MS);
                     }
                 }
+                Event::Launcher(input) => self.wm.on_launcher_input(input),
             }
         }
+        self.wm.poll_launcher();
         self.wm.flush_taskbars();
         // Hints end on their own (timeout, a window was chosen): release the
         // keyboard then.

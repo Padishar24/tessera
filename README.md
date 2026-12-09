@@ -63,6 +63,7 @@ Logs are written to `%LOCALAPPDATA%\Tessera\logs`.
 | `Win+Alt+Space` | Monocle (window fills the zone) |
 | `Win+Alt+P` | Pause tiling on this monitor |
 | `Win+Alt+W` | Window hints: jump to any window by typing its letters (see below) |
+| `Win+Alt+R` | App launcher: start an app or switch to it (see below) |
 | `Win+Ctrl+Alt+1..4` / `+Shift` | Switch desktop / move the window there |
 | `Win+Alt+E` | Zone editor |
 | `Win+Alt+Shift+C` | Reload the configuration |
@@ -150,6 +151,43 @@ visible window on all monitors. Type the letters to act on that window:
 
 While the badges are shown, Tessera captures the keyboard. The capture ends after 8 seconds
 without typing at the latest (the keyboard hook ends it by itself after 10 seconds).
+
+### App launcher
+
+`Win+Alt+R` (action `launch`) slides a search field out of the top of the monitor you are
+working on (out of Tessera's task bar, if it is on), over the zone you are working in. It finds the apps of the Start menu: desktop programs, Store apps and installed web apps.
+Matches at the start of the name come first, then the start of a word, the initials (`vsc` finds
+Visual Studio Code), any part of the name, and the letters in order. The app you picked last
+for exactly what you typed comes first; with nothing typed, the apps you start most often are
+listed.
+
+| Key | Effect |
+|---|---|
+| `Enter` | Start the selected app; if it is running, switch to its window |
+| `Shift+Enter` | Start it even if it is running (a new window, if the app makes one) |
+| `Ctrl+1` … `Ctrl+9` | The same as `Enter` on the first … ninth result; a click works too |
+| `Up` / `Down`, `Tab` | Select a result |
+| `Backspace`, `Ctrl+Backspace` | Delete a character, a word |
+| `Ctrl+V` | Paste |
+| `Esc`, the shortcut again | Close; the window that had the focus gets it back |
+
+The window of an app you start goes into the zone of the window that had the focus (or the
+zone under the mouse pointer), unless a rule puts it elsewhere. An app that only brings its
+existing window to the front stays where it is. An app counts as running if it has a window on
+the current virtual desktop; programs that several Start menu entries share (`cmd.exe` behind
+the developer prompts, say) are always started anew.
+
+The search field only grows and shrinks at its end: there is no text cursor to move.
+
+**Command lines.** Type `>` and a command line to run it as the Run dialog (`Win+R`) would, e.g.
+`> notepad %APPDATA%\Tessera\config.toml` or `> https://example.com`. The program goes in
+quotes if its path has spaces. Command lines run since Tessera started are offered again; they
+are not saved.
+
+Which app you started for what you typed is kept in `launcher.json` next to `config.toml`,
+which the launcher uses to rank its results. The app list is read when Tessera starts and again
+when the launcher opens and it is older than two minutes, so new apps show up without a
+restart.
 
 ### Scratchpads
 

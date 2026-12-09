@@ -300,7 +300,11 @@ fn handle(message: u32, vk: u16) -> bool {
             if mods.contains(Modifiers::WIN) || mods.contains(Modifiers::ALT) {
                 tap_dummy_key();
             }
-            shared.swallowed.insert(vk);
+            // The launcher opens and closes with the same key: holding it
+            // must not do both over and over.
+            if !shared.swallowed.insert(vk) && action == Action::Launch {
+                return true;
+            }
             if action == Action::Hint {
                 shared.capture_until = Some(capture_deadline());
             }

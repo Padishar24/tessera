@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
+use crate::launcher::LauncherInput;
 use crate::msgloop::Waker;
 use crate::window::Window;
 
@@ -116,6 +117,9 @@ pub enum Event {
     TaskBarsDisplaced {
         restarted: bool,
     },
+    /// Typed into the [`LauncherWindow`](crate::launcher::LauncherWindow)
+    /// while it has the focus, or it lost the focus.
+    Launcher(LauncherInput),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
