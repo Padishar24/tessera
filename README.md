@@ -86,6 +86,8 @@ Windows you maximize yourself stay maximized and return to their tile when resto
 
 - `config.toml`:
   - Gaps, colors, the key that shows the zones while dragging
+  - The smallest tile (`min_tile_width`, `min_tile_height` under `[general]`, see
+    [Overflow stacks](#overflow-stacks))
   - The task bar (`[taskbar]`, see below)
   - When the monitors are read after docking, closing the lid or waking up (`[displays]`)
   - What Tessera remembers of your arrangement (`[restore]`) and when automatic scenes apply
@@ -349,9 +351,11 @@ of that zone, followed by floating and minimized windows that are over it. Only 
 by the desktop buttons, the clock, the indicators and the power button is left out. The focused window is highlighted, windows
 hidden in a stack or behind a monocle window are dimmed, minimized ones more so.
 
-While the task bar is on, **stacks have no tab bar of their own**: their windows look like
-any others in the task bar, but are stretched over the whole width of the zone, like the tabs
-were, and a click brings one to the front of the stack. Turning the **mouse wheel** over the
+While the task bar is on, **a stack that fills its zone has no tab bar of its own**: its
+windows look like any others in the task bar, but are stretched over the whole width of the
+zone, like the tabs were, and a click brings one to the front of the stack. A stack that
+shares its zone with other tiles, like an [overflow stack](#overflow-stacks), keeps its tab
+bar, so you can see which tile it is. Turning the **mouse wheel** over the
 entries of a stack goes through its windows (this needs the Windows setting *Scroll inactive
 windows when hovering over them*, which is on by default).
 
@@ -420,6 +424,38 @@ clock_command = "shell:AppsFolder\\Microsoft.M365Companions_8wekyb3d8bbwe!Calend
 ```
 Scratchpads are not listed. The desktop buttons need the desktop interface described under
 [Limitations](#limitations).
+
+### Overflow stacks
+
+A zone does not split its tiles endlessly. When a new window would make a tile smaller than
+**400×300** logical pixels (`min_tile_width`, `min_tile_height` under `[general]`, also in the
+settings window; 0 = no limit), or smaller than a window's program allows (many programs set
+a minimum size, e.g. browsers or Outlook), it goes elsewhere:
+
+1. It splits the focused tile, along the longer side or, if only that has room, the shorter one.
+   A split gives both halves the same size, unless one side needs more: Outlook, which needs
+   650 pixels of height, keeps them, and the window below it gets the rest.
+2. Otherwise it splits the largest tile of the zone that still has room.
+3. Otherwise it joins the zone's **overflow stack**, an ordinary stack with tabs. If there is
+   none yet, the focused tile becomes one. Further windows go there as long as the zone is
+   full.
+
+With the zone modes `columns` and `rows` (below), a window that does not fit as another
+column or row joins the last tile, which becomes the overflow stack.
+
+When a window closes or leaves the zone, or the zone grows (e.g. a higher resolution or a
+smaller minimum), windows of the overflow stack get their own tile again where there is room;
+the one in front stays. With one window left, it is a plain tile again. A minimized window
+keeps its room, so it returns to its place; while one is minimized, the zone waits with this
+until it is back. Stacks you make yourself (`Win+Alt+S`, dragging) are not overflow stacks and
+never spread out on their own.
+
+The minimum sizes of the programs also count for arrangements that come back (after a restart,
+on another monitor, when switching back to a layout) and when a zone shrinks: the boundaries
+between tiles move until each window has the room its program needs, and a window for which
+that is not enough goes elsewhere like a new one. Resizing tiles with the mouse or the
+keyboard stops there, too. The smallest tile of the settings only applies to windows that
+join: tiles you made smaller by hand stay as they are.
 
 ### Zone modes
 
@@ -555,8 +591,9 @@ and `MSIX_PUBLISHER_DISPLAY_NAME`. How to submit it, test it locally and publish
 - **Virtual desktops** rely on an undocumented Windows interface (`winvd`, tested with build
   26200). If it breaks after an update, tiling and zones keep working; only the desktop
   shortcuts report an error.
-- A window with a **minimum size** can extend beyond its tile. In that case, let it float with a
-  rule (`float = true`).
+- A window with a **minimum size** extends beyond its tile only if the zone itself is too
+  small for it (see [Overflow stacks](#overflow-stacks)). A program whose minimum Tessera
+  cannot read can still extend beyond its tile; let it float with a rule (`float = true`).
 - The editor shows **canvas layouts** but they can only be changed in `layouts.toml`.
 
 ## License

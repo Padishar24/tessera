@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use tessera_core::geometry::Rect;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -21,9 +21,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WINDOWPLACEMENT, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MINMAXINFO,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos,
+    WINDOWPLACEMENT, WM_GETMINMAXINFO, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -291,6 +293,42 @@ impl Window {
             let _ = unsafe { GetWindowRect(self.0, &mut r) };
         }
         Rect::from_ltrb(r.left, r.top, r.right, r.bottom)
+    }
+
+    /// Smallest size (width, height) its program lets the window be
+    /// resized to, of the visible area like [`rect`](Self::rect); `None`
+    /// if it sets none or does not answer in time. Asks the program
+    /// (`WM_GETMINMAXINFO`, which Windows passes on to other processes).
+    pub fn min_size(self) -> Option<(i32, i32)> {
+        /// A program that takes longer is not waited for.
+        const TIMEOUT_MS: u32 = 100;
+        // Zero: what a program that does not handle the message leaves.
+        let mut info = MINMAXINFO::default();
+        let mut result = 0;
+        // SAFETY: message with timeout; `info` and `result` live for the
+        // duration of the call.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                self.0,
+                WM_GETMINMAXINFO,
+                WPARAM(0),
+                LPARAM((&raw mut info) as isize),
+                SMTO_NORMAL | SMTO_ABORTIFHUNG,
+                TIMEOUT_MS,
+                Some(&mut result),
+            )
+        };
+        if sent.0 == 0 {
+            return None;
+        }
+        // The size applies to the window with its invisible borders.
+        let outer = self.outer_rect()?;
+        let visible = self.rect();
+        let (width, height) = (
+            info.ptMinTrackSize.x - (outer.width - visible.width).max(0),
+            info.ptMinTrackSize.y - (outer.height - visible.height).max(0),
+        );
+        (width > 0 || height > 0).then_some((width.max(0), height.max(0)))
     }
 
     /// Window rectangle including the invisible borders.

@@ -312,6 +312,13 @@ impl SettingsApp {
                         });
                 },
             );
+            const SMALLEST_TILE: &str = "A window that would make a tile narrower or lower than                  this (or smaller than its program allows) joins a stack instead, which                  spreads out again when there is room. 0: no limit.";
+            row(ui, "Smallest tile width", SMALLEST_TILE, |ui| {
+                pixels(ui, &mut c.general.min_tile_width, 0..=1600);
+            });
+            row(ui, "Smallest tile height", SMALLEST_TILE, |ui| {
+                pixels(ui, &mut c.general.min_tile_height, 0..=1200);
+            });
             row(
                 ui,
                 "Float fixed-size windows",

@@ -7,7 +7,7 @@ use crate::action::Direction;
 use crate::geometry::Rect;
 use crate::nav;
 use crate::state::{SavedLayout, SavedWorkspace, StackPlace};
-use crate::tree::{Orientation, Placement, SavedTree, Tree, WindowId, ZoneMode};
+use crate::tree::{Fit, Orientation, Placement, SavedTree, Tree, WindowId, ZoneMode};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Zone {
@@ -21,6 +21,16 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// Are windows taken out (minimized) that keep their room for when
+    /// they return? The windows of an overflow stack do not take it.
+    fn has_windows_out(&self) -> bool {
+        self.remains_of_remembered()
+            && self
+                .remembered
+                .as_ref()
+                .is_some_and(|memory| memory.windows().into_iter().any(|w| !self.tree.contains(w)))
+    }
+
     /// Is the tree what is left of the remembered one, i.e. only windows
     /// were taken out since?
     fn remains_of_remembered(&self) -> bool {
@@ -59,6 +69,8 @@ pub struct Workspace {
     zones: Vec<Zone>,
     /// Gap between windows in pixels.
     gap: i32,
+    /// How small tiles may get before new windows are stacked instead.
+    fit: Fit,
     /// Paused: windows are still sorted in, but not positioned.
     pub paused: bool,
     /// Last focused window; new windows go next to it.
@@ -85,6 +97,7 @@ impl Workspace {
                 })
                 .collect(),
             gap,
+            fit: Fit::default(),
             paused: false,
             last_focus: None,
             other_layouts: HashMap::new(),
@@ -104,6 +117,12 @@ impl Workspace {
         self.gap
     }
 
+    /// Sets how small tiles may get (smallest tile, smallest size of the
+    /// windows); applies to windows that join from now on.
+    pub fn set_fit(&mut self, fit: Fit) {
+        self.fit = fit;
+    }
+
     /// New zone areas. With the same zone count the trees are kept;
     /// otherwise the windows are distributed in order across the new zones.
     pub fn set_zones(&mut self, rects: &[Rect], gap: i32) {
@@ -111,6 +130,12 @@ impl Workspace {
         if rects.len() == self.zones.len() {
             for (zone, rect) in self.zones.iter_mut().zip(rects) {
                 zone.rect = *rect;
+            }
+            // A zone that shrank may be too small for its windows; one that
+            // grew has room for windows of its overflow stack.
+            for index in 0..self.zones.len() {
+                self.repair(index);
+                self.spread(index);
             }
             return;
         }
@@ -130,7 +155,7 @@ impl Workspace {
             let index = if m <= n { i } else { i * n / m };
             let zone = &mut self.zones[index];
             zone.tree
-                .insert_in_mode(id, zone.mode, None, zone.rect, gap);
+                .insert_in_mode(id, zone.mode, None, zone.rect, gap, &self.fit);
         }
     }
 
@@ -283,8 +308,13 @@ impl Workspace {
             if !self.contains(id) {
                 let zone = &mut self.zones[index.min(last)];
                 zone.tree
-                    .insert_in_mode(id, zone.mode, None, zone.rect, gap);
+                    .insert_in_mode(id, zone.mode, None, zone.rect, gap, &self.fit);
             }
+        }
+        // Saved without the minimum sizes of the windows, or for another
+        // monitor.
+        for index in 0..self.zones.len() {
+            self.repair(index);
         }
     }
 
@@ -294,7 +324,7 @@ impl Workspace {
         let gap = self.gap;
         if let Some(zone) = self.zones.get_mut(zone) {
             zone.mode = mode;
-            zone.tree.rebuild(mode, focus, zone.rect, gap);
+            zone.tree.rebuild(mode, focus, zone.rect, gap, &self.fit);
             zone.remembered = None;
         }
     }
@@ -345,7 +375,7 @@ impl Workspace {
         let gap = self.gap;
         let zone = &mut self.zones[index];
         zone.tree
-            .insert_in_mode(id, zone.mode, focus, zone.rect, gap);
+            .insert_in_mode(id, zone.mode, focus, zone.rect, gap, &self.fit);
     }
 
     /// Inserts a window that returns to where it was in the last run:
@@ -378,6 +408,10 @@ impl Workspace {
             if let Some(front) = place.front.filter(|front| *front != id) {
                 self.with_tree(front, |tree, _, _| tree.activate(front));
             }
+            // A stack that formed again as it was: an overflow stack stays one.
+            if place.overflow {
+                self.with_tree(id, |tree, _, _| tree.mark_overflow(id));
+            }
             return;
         }
         let focus = next_to.or(self.last_focus);
@@ -397,31 +431,95 @@ impl Workspace {
                     .iter()
                     .any(|(windows, _)| windows.contains(target))
             };
-            if let Some(target) = target.filter(stacked) {
-                let rect = zone
-                    .tree
-                    .layout(zone.rect, gap)
-                    .into_iter()
+            if let Some(target) = target.filter(stacked)
+                && !zone.tree.in_overflow(target)
+            {
+                let before = zone.tree.layout(zone.rect, gap);
+                let rect = before
+                    .iter()
                     .find(|p| p.id == target)
                     .map_or(zone.rect, |p| p.rect);
                 let side = match Orientation::for_rect(rect) {
                     Orientation::Horizontal => Direction::Right,
                     Orientation::Vertical => Direction::Down,
                 };
-                if zone.tree.insert_beside(id, target, side) {
+                // Only where there is room; otherwise as a new window goes.
+                let mut beside = zone.tree.clone();
+                if beside.insert_beside(id, target, side)
+                    && self
+                        .fit
+                        .allows(&before, &beside.layout(zone.rect, gap), zone.rect)
+                {
+                    zone.tree = beside;
                     return;
                 }
             }
         }
         zone.tree
-            .insert_in_mode(id, zone.mode, focus, zone.rect, gap);
+            .insert_in_mode(id, zone.mode, focus, zone.rect, gap, &self.fit);
     }
 
+    /// Removes a window for good (closed, floating, gone elsewhere); the
+    /// windows of an overflow stack in its zone may take its room.
+    /// Also for a window that is taken out (minimized) and does not come
+    /// back: its zone no longer keeps its room.
     pub fn remove(&mut self, id: WindowId) -> bool {
+        let mut freed = Vec::new();
+        for (index, zone) in self.zones.iter_mut().enumerate() {
+            if let Some(memory) = zone.remembered.as_mut()
+                && memory.contains(id)
+            {
+                *memory = memory.pruned(|w| w != id);
+                freed.push(index);
+            }
+        }
+        let removed = self.detach(id);
+        freed.extend(removed);
+        for index in freed {
+            self.spread(index);
+        }
+        removed.is_some()
+    }
+
+    /// Removes a window, nothing else changes; returns its zone.
+    fn detach(&mut self, id: WindowId) -> Option<usize> {
         if self.last_focus == Some(id) {
             self.last_focus = None;
         }
-        self.zones.iter_mut().any(|z| z.tree.remove(id))
+        let index = self.zone_of(id)?;
+        self.zones[index].tree.remove(id);
+        Some(index)
+    }
+
+    /// Gives the windows of zone `index` the room their programs require
+    /// (see [`Tree::repair`]) - not while windows are taken out of the zone:
+    /// they would not find their place when they return.
+    fn repair(&mut self, index: usize) {
+        let zone = &mut self.zones[index];
+        if !zone.has_windows_out() {
+            zone.tree.repair(zone.mode, zone.rect, self.gap, &self.fit);
+        }
+    }
+
+    /// Grows (`delta > 0`) or shrinks the share of window `id` in its split,
+    /// but not below the room the programs require.
+    pub fn resize(&mut self, id: WindowId, delta: f32) -> bool {
+        let required = self.fit.programs_only();
+        let gap = self.gap;
+        self.with_tree(id, |tree, area, _| {
+            tree.resize_fitting(id, delta, area, gap, &required)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Gives windows of the overflow stacks of zone `index` a tile of their
+    /// own where there is room now - not while windows are taken out of the
+    /// zone: they would not find their place when they return.
+    fn spread(&mut self, index: usize) {
+        let zone = &mut self.zones[index];
+        if !zone.has_windows_out() {
+            zone.tree.spread(zone.mode, zone.rect, self.gap, &self.fit);
+        }
     }
 
     /// Takes a window out for a while (it was minimized) and returns its
@@ -436,7 +534,8 @@ impl Workspace {
         if !zone.remains_of_remembered() {
             zone.remembered = Some(zone.tree.clone());
         }
-        self.remove(id);
+        // Not `remove`: its room stays free for when it returns.
+        self.detach(id);
         Some(index)
     }
 
@@ -444,11 +543,11 @@ impl Workspace {
     /// in `zone`: same splits, shares and stack, and visible. `false`
     /// (nothing is inserted) if the zone was rearranged in the meantime;
     /// the caller then inserts the window like a new one.
-    pub fn put_back(&mut self, id: WindowId, zone: usize) -> bool {
+    pub fn put_back(&mut self, id: WindowId, index: usize) -> bool {
         if self.contains(id) {
             return false;
         }
-        let Some(zone) = self.zones.get_mut(zone) else {
+        let Some(zone) = self.zones.get_mut(index) else {
             return false;
         };
         if !zone.remains_of_remembered() {
@@ -470,6 +569,8 @@ impl Workspace {
             zone.remembered = Some(memory);
         }
         zone.tree = tree;
+        // Room that came free while it was out (once all are back).
+        self.spread(index);
         true
     }
 
@@ -483,7 +584,7 @@ impl Workspace {
         let target = &mut self.zones[zone];
         target
             .tree
-            .insert_in_mode(id, target.mode, None, target.rect, gap);
+            .insert_in_mode(id, target.mode, None, target.rect, gap, &self.fit);
         true
     }
 
@@ -628,7 +729,7 @@ impl Workspace {
         if target.zone >= self.zones.len() {
             return;
         }
-        self.remove(id);
+        let from = self.detach(id);
         let gap = self.gap;
         let zone = &mut self.zones[target.zone];
         let inserted = match target.beside {
@@ -641,7 +742,10 @@ impl Workspace {
         };
         if !inserted {
             zone.tree
-                .insert_in_mode(id, zone.mode, None, zone.rect, gap);
+                .insert_in_mode(id, zone.mode, None, zone.rect, gap, &self.fit);
+        }
+        if let Some(from) = from.filter(|from| *from != target.zone) {
+            self.spread(from);
         }
     }
 
@@ -663,12 +767,14 @@ impl Workspace {
             (Direction::Up, after.y - before.y),
             (Direction::Down, after.bottom() - before.bottom()),
         ];
+        // Not below the room the programs require.
+        let required = self.fit.programs_only();
         self.with_tree(id, |tree, area, gap| {
             edges
                 .into_iter()
                 .filter(|(_, delta)| delta.abs() > THRESHOLD)
                 .fold(false, |changed, (edge, delta)| {
-                    tree.resize_edge(id, edge, delta, area, gap) || changed
+                    tree.resize_edge_fitting(id, edge, delta, area, gap, &required) || changed
                 })
         })
         .unwrap_or(false)
@@ -1169,6 +1275,7 @@ mod tests {
             root: Some(crate::tree::SavedNode::Stack {
                 windows: vec![0],
                 active: 5,
+                overflow: false,
             }),
             monocle: None,
         };
@@ -1215,6 +1322,7 @@ mod tests {
                         group,
                         index,
                         active: index == *active,
+                        overflow: false,
                     })
                 });
             (zone, stack)
@@ -1407,5 +1515,95 @@ mod tests {
         assert!(ws.remove(1));
         assert_eq!(ws.last_focus, None);
         assert!(ws.is_empty());
+    }
+
+    /// 1 4 | 2 / 3 with 5 in an overflow stack with 4 (tiles of at least
+    /// 300×250).
+    fn crowded() -> Workspace {
+        let mut ws = Workspace::single(AREA, 10);
+        ws.set_fit(Fit {
+            tile: crate::tree::MinSize::new(300, 250),
+            ..Fit::default()
+        });
+        for (id, next_to) in [
+            (1, None),
+            (2, Some(1)),
+            (3, Some(2)),
+            (4, Some(3)),
+            (5, Some(4)),
+        ] {
+            ws.insert(id, None, next_to);
+        }
+        assert!(ws.zones()[0].tree.in_overflow(5));
+        ws
+    }
+
+    #[test]
+    fn minimized_windows_keep_their_room_closed_ones_free_it() {
+        let mut ws = crowded();
+        let tree = |ws: &Workspace| ws.zones()[0].tree.clone();
+        // Minimized: nothing moves, also when the monitors are read again,
+        // and it comes back to its place.
+        let zone = ws.take_out(2).unwrap();
+        assert!(tree(&ws).in_overflow(5));
+        ws.set_zones(&[AREA], 10);
+        assert!(tree(&ws).in_overflow(5));
+        assert!(ws.put_back(2, zone));
+        // Closed: a window of the overflow stack takes the room.
+        ws.remove(2);
+        assert!(tree(&ws).stacks().is_empty());
+        assert!(ws.rect_of(5).is_some_and(|r| r.width == 495));
+    }
+
+    #[test]
+    fn room_freed_while_a_window_is_minimized_is_taken_once_it_is_back() {
+        let mut ws = crowded();
+        let tree = |ws: &Workspace| ws.zones()[0].tree.clone();
+        let zone = ws.take_out(2).unwrap();
+        // 3 closes: its room waits, or 2 would not find its place.
+        ws.remove(3);
+        assert!(tree(&ws).in_overflow(5));
+        assert!(ws.put_back(2, zone));
+        assert!(tree(&ws).stacks().is_empty());
+        assert_eq!(ws.rect_of(2), Some(Rect::new(505, 0, 495, 295)));
+
+        // A minimized window that closes frees its room, too.
+        let mut ws = crowded();
+        ws.take_out(2).unwrap();
+        assert!(!ws.remove(2));
+        assert!(tree(&ws).stacks().is_empty());
+    }
+
+    #[test]
+    fn an_overflow_stack_forms_again_as_one() {
+        let mut ws = crowded();
+        ws.remove(5);
+        assert!(ws.zones()[0].tree.stacks().is_empty());
+        ws.insert_restored(
+            5,
+            Some(0),
+            None,
+            Some(StackPlace {
+                target: 4,
+                after: true,
+                front: None,
+                overflow: true,
+            }),
+        );
+        assert!(ws.zones()[0].tree.in_overflow(5));
+    }
+
+    #[test]
+    fn a_zone_that_shrinks_keeps_room_for_what_the_programs_need() {
+        let mut ws = Workspace::single(AREA, 10);
+        let mut fit = Fit::default();
+        fit.windows.insert(1, crate::tree::MinSize::new(500, 0));
+        ws.set_fit(fit);
+        ws.insert(1, None, None);
+        ws.insert(2, None, Some(1));
+        assert_eq!(ws.rect_of(1).map(|r| r.width), Some(501));
+        ws.set_zones(&[Rect::new(0, 0, 800, 600)], 10);
+        assert_eq!(ws.rect_of(1).map(|r| r.width), Some(501));
+        assert_eq!(ws.rect_of(2).map(|r| r.width), Some(289));
     }
 }
