@@ -18,7 +18,7 @@ use tessera_core::monitor_id::{model_of, serial_of};
 use tessera_core::privacy::HideMode;
 use tessera_core::tree::ZoneMode;
 
-use crate::config_store;
+use crate::{config_store, widgets};
 
 /// Title of the window, also used to find it when it is opened again.
 pub const TITLE: &str = "Tessera – settings";
@@ -261,12 +261,7 @@ impl SettingsApp {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for page in Page::ALL {
-                let text = egui::RichText::new(page.title()).size(14.0);
-                if ui
-                    .add(egui::Button::selectable(self.page == page, text))
-                    .clicked()
-                    && self.page != page
-                {
+                if widgets::tab(ui, self.page == page, page.title()) && self.page != page {
                     self.take_text_fields();
                     self.page = page;
                 }
@@ -902,16 +897,7 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
 
 /// A heading and a frame of the same width as every other group.
 fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(10.0);
-    ui.label(egui::RichText::new(title).strong().size(15.0));
-    ui.add_space(2.0);
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            // The frame's margins and stroke come on top.
-            ui.set_width((ui.available_width()).min(GROUP_WIDTH));
-            add(ui);
-        });
+    widgets::group(ui, title, GROUP_WIDTH, add);
 }
 
 /// The name of a monitor above its layout and zone modes.

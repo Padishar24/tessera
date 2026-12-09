@@ -8,6 +8,7 @@ pub mod config_store;
 mod settings;
 mod shortcuts;
 pub mod store;
+mod widgets;
 
 use std::path::PathBuf;
 use std::time::Duration;
