@@ -519,7 +519,13 @@ tesserac desktop list
 
 ## Releasing
 
-Bump `version` in `Cargo.toml`, commit, then tag and push:
+In Claude Code, `/release [version]` runs the whole release (see
+[`.claude/skills/release/SKILL.md`](.claude/skills/release/SKILL.md)): checks, changelog, version
+bump, CI, tag, release and download of the Store bundle. By hand:
+
+Add a section `## X.Y.Z – <date>` at the top of [CHANGELOG.md](CHANGELOG.md) (it becomes the
+release notes), bump `version` in `Cargo.toml` and `crates/tessera/tessera.exe.manifest`,
+commit, then tag and push:
 
 ```bash
 git tag vX.Y.Z

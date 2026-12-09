@@ -67,9 +67,14 @@ It was developed with AI assistance (Anthropic's Claude), directed and tested by
 
 ## What's new in this version
 
-> Update for every submission, e.g. from the GitHub release notes.
+> Update for every submission, e.g. from CHANGELOG.md.
 
-First release in the Microsoft Store.
+New app launcher (Win+Alt+R): start apps or switch to any open window by its title.
+Win+Alt+Backspace jumps back to the window you used before.
+Settings and keyboard shortcuts windows reorganized into pages.
+Task bar indicators can be shown on the primary monitor only.
+Fixed: recording a shortcut with "Press the keys"; the right window now returns when the front
+window of a stack closes.
 
 ## Product features
 

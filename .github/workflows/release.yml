@@ -155,6 +155,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with:
           pattern: tessera-*
@@ -164,11 +168,24 @@ jobs:
       - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/*.zip
+      # The notes are the version's section of CHANGELOG.md ("## 1.2.3 – date" up to
+      # the next "## "); without one, GitHub generates them from the commits.
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            /^## / { if (found) exit; found = ($2 == v); next }
+            found
+          ' CHANGELOG.md > notes.md
+          if grep -q '[^[:space:]]' notes.md; then
+            notes=(--notes-file notes.md)
+          else
+            echo "::warning::No section for $version in CHANGELOG.md, generating the notes"
+            notes=(--generate-notes)
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "Tessera $GITHUB_REF_NAME" \
-            --generate-notes
+            "${notes[@]}"
