@@ -18,7 +18,7 @@ use tessera_win::msgloop::Waker;
 use tessera_win::shell;
 use tessera_win::window::{self, Window};
 
-use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, position, props};
+use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, position};
 use crate::paths;
 use tessera_core::geometry::Rect;
 
@@ -333,13 +333,7 @@ impl Wm {
         let mut found = Vec::new();
         // Topmost first: the first window of an app is its topmost one.
         for window in window::enumerate() {
-            let Some(tracked) = self.windows.get(&window) else {
-                continue;
-            };
-            let private = self.privacy.is_some()
-                && (self.is_hidden_private(window)
-                    || self.config.privacy.is_private(props(tracked)));
-            if tracked.mode == Mode::Scratchpad || private || self.is_on_other_desktop(window) {
+            if !self.is_switchable(window) {
                 continue;
             }
             let app_id = apps::window_app_id(window);
@@ -718,8 +712,11 @@ impl Wm {
 /// without `.exe`, e.g. `mmc`.
 fn program_name(exe: &str) -> String {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
-    match name.len().checked_sub(4) {
-        Some(stem) if name[stem..].eq_ignore_ascii_case(".exe") => name[..stem].to_owned(),
+    // `get` and not slicing: four bytes from the end may lie inside a
+    // character of a non-ASCII name.
+    let stem = name.len().checked_sub(4);
+    match stem.and_then(|at| Some((name.get(..at)?, name.get(at..)?))) {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case(".exe") => stem.to_owned(),
         _ => name.to_owned(),
     }
 }
@@ -754,5 +751,8 @@ mod tests {
         assert_eq!(program_name(r"C:\Windows\System32\MMC.EXE"), "MMC");
         assert_eq!(program_name("tool"), "tool");
         assert_eq!(program_name("é.exe"), "é");
+        // The cut four bytes from the end lies inside a character.
+        assert_eq!(program_name("日本語"), "日本語");
+        assert_eq!(program_name("aé"), "aé");
     }
 }

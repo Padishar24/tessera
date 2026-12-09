@@ -2695,15 +2695,24 @@ impl Wm {
             .rev()
             .copied()
             .filter(|w| Some(*w) != current)
-            .find(|w| {
-                w.exists()
-                    && self.windows.contains_key(w)
-                    && !self.is_hidden_private(*w)
-                    && !self.is_on_other_desktop(*w)
-            })
+            .find(|w| w.exists() && self.is_switchable(*w))
             .ok_or("no window had the focus before on this desktop")?;
         self.activate(previous);
         Ok(())
+    }
+
+    /// Can `focus-last` or the launcher switch to the window? A managed
+    /// window of the current desktop, no scratchpad. While the private
+    /// windows are hidden (screen sharing), none of them: not the hidden
+    /// ones, and not private ones that are not hidden either, so that
+    /// switching never puts one on the shared screen.
+    fn is_switchable(&self, window: Window) -> bool {
+        let Some(tracked) = self.windows.get(&window) else {
+            return false;
+        };
+        let private = self.privacy.is_some()
+            && (self.is_hidden_private(window) || self.config.privacy.is_private(props(tracked)));
+        tracked.mode != Mode::Scratchpad && !private && !self.is_on_other_desktop(window)
     }
 
     /// Remembers a managed window as the one last focused on its desktop.
