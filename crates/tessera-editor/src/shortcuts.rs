@@ -472,6 +472,9 @@ impl ShortcutsApp {
                         Source::Scratchpad(_) => {
                             ui.weak("(scratchpad key)");
                         }
+                        Source::Workspaces { .. } => {
+                            ui.weak("(from workspaces)");
+                        }
                         Source::Keybindings(_) => {}
                     }
                     if !key_exists(binding.combo.key) {

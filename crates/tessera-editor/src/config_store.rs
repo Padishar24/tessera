@@ -23,10 +23,19 @@ pub fn bind(
     let config: Config = toml::from_str(text).context("config.toml is invalid")?;
     if let Some((_, other)) = Overview::new(&config).find(combo)
         && Some(&other.source) != replace
-        // A [keybindings] entry for win+e takes precedence anyway.
-        && other.source != Source::ExplorerTabs
     {
-        remove(&mut doc, &other.source)?;
+        match &other.source {
+            // A [keybindings] entry for win+e takes precedence anyway.
+            Source::ExplorerTabs => {}
+            // So it does over a key that workspaces take, once the entry
+            // they override is gone.
+            Source::Workspaces { replaces } => {
+                if let Some(key) = replaces {
+                    remove_key(keybindings(&mut doc)?, key);
+                }
+            }
+            source => remove(&mut doc, source)?,
+        }
     }
 
     let canonical = combo.to_string();
@@ -43,7 +52,7 @@ pub fn bind(
         Some(Source::Scratchpad(i)) => {
             scratchpad(&mut doc, *i)?["key"] = value(canonical);
         }
-        Some(Source::ExplorerTabs) | None => {
+        Some(Source::ExplorerTabs | Source::Workspaces { .. }) | None => {
             // The first shortcut of a scratchpad goes into its own entry.
             let free_scratchpad = match action {
                 Action::ToggleScratchpad(n) => scratchpad(&mut doc, usize::from(n) - 1)
@@ -199,6 +208,11 @@ fn remove(doc: &mut DocumentMut, source: &Source) -> anyhow::Result<()> {
         Source::Scratchpad(i) => {
             scratchpad(doc, *i)?.remove("key");
         }
+        // It would be taken again.
+        Source::Workspaces { .. } => bail!(
+            "This shortcut comes with workspaces (general.workspaces). Bind the key to another \
+             action to free it."
+        ),
         Source::ExplorerTabs => {
             let general = doc
                 .entry("general")
@@ -405,6 +419,26 @@ mod tests {
         assert!(bindings.contains(&("win+alt+f".into(), "toggle-stack".into())));
         assert!(!bindings.iter().any(|(_, a)| a == "toggle-float"));
         assert!(!bindings.iter().any(|(k, _)| k == "win+alt+s"));
+    }
+
+    #[test]
+    fn a_key_that_workspaces_take_can_be_bound_to_another_action() {
+        let on = DEFAULT_CONFIG.replace("workspaces = false", "workspaces = true");
+        let text = bind(&on, DEFAULT_LAYOUTS, combo("win+alt+3"), Action::Quit, None).unwrap();
+        let bindings = keybindings_of(&text);
+        assert!(bindings.contains(&("win+alt+3".into(), "quit".into())));
+        assert!(!bindings.iter().any(|(_, a)| a == "move-to-zone 3"));
+        // Unbinding it would not free it.
+        assert!(
+            unbind(
+                &on,
+                DEFAULT_LAYOUTS,
+                &Source::Workspaces {
+                    replaces: Some("win+alt+4".into())
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::action::Action;
+use crate::action::{Action, Direction};
 use crate::geometry::{Rect, scale_px};
 use crate::keys::KeyCombo;
 use crate::layout::{DEFAULT_LAYOUTS, Layouts};
@@ -56,6 +56,9 @@ pub struct General {
     /// Win+E opens a new tab in an existing File Explorer window instead of a
     /// new window (unless `win+e` is bound to something else).
     pub explorer_tabs: bool,
+    /// Numbered workspaces; on, they take the keys of
+    /// [`workspace_keys`] that are not bound to something else.
+    pub workspaces: bool,
     /// Arrange windows and show the task bar also on screens that are cast
     /// via Miracast (extended). Off: Tessera leaves them alone.
     pub miracast_screens: bool,
@@ -73,6 +76,7 @@ impl Default for General {
             float_fixed_size: true,
             restore_on_exit: true,
             explorer_tabs: false,
+            workspaces: false,
             miracast_screens: false,
             min_tile_width: 400,
             min_tile_height: 300,
@@ -564,6 +568,13 @@ impl LoadedConfig {
             }
         }
 
+        if config.general.workspaces {
+            let keys = workspace_keys(|combo| bindings.get(&combo).map(|(_, a)| *a));
+            for (combo, action) in keys {
+                bindings.insert(combo, (combo.to_string(), action));
+            }
+        }
+
         if !errors.is_empty() {
             return Err(ConfigError::Invalid(errors));
         }
@@ -578,10 +589,50 @@ impl LoadedConfig {
     }
 }
 
+/// The keys that workspaces take when they are on (`general.workspaces`),
+/// given the action each key is bound to already: Win+Alt+N shows
+/// workspace N unless it is bound to something other than `move-to-zone N`,
+/// which then goes to a free Win+Ctrl+N; Win+Alt+Shift+N moves the window
+/// to workspace N and Win+Ctrl+Alt+arrow the workspace to another monitor,
+/// where free. A pair whose key is bound already replaces that binding.
+pub fn workspace_keys(bound: impl Fn(KeyCombo) -> Option<Action>) -> Vec<(KeyCombo, Action)> {
+    let combo = |text: String| text.parse::<KeyCombo>().expect("valid key combination");
+    let mut keys = Vec::new();
+    for n in 1..=9u8 {
+        let show = combo(format!("win+alt+{n}"));
+        match bound(show) {
+            None => keys.push((show, Action::ShowWorkspace(n))),
+            Some(Action::MoveToZone(zone)) if zone == n => {
+                keys.push((show, Action::ShowWorkspace(n)));
+                let zone_key = combo(format!("win+ctrl+{n}"));
+                if bound(zone_key).is_none() {
+                    keys.push((zone_key, Action::MoveToZone(n)));
+                }
+            }
+            Some(_) => {}
+        }
+        let send = combo(format!("win+alt+shift+{n}"));
+        if bound(send).is_none() {
+            keys.push((send, Action::MoveToWorkspace(n)));
+        }
+    }
+    for direction in [
+        Direction::Left,
+        Direction::Right,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let key = combo(format!("win+ctrl+alt+{direction}"));
+        if bound(key).is_none() {
+            keys.push((key, Action::MoveWorkspace(direction)));
+        }
+    }
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::Direction;
 
     #[test]
     fn builtin_config_is_valid() {
@@ -593,6 +644,64 @@ mod tests {
             loaded
                 .bindings
                 .contains(&(focus_left, Action::Focus(Direction::Left)))
+        );
+        // Workspaces are off: zones on Win+Alt+N.
+        let win_alt_3 = "win+alt+3".parse::<KeyCombo>().unwrap();
+        assert!(
+            loaded
+                .bindings
+                .contains(&(win_alt_3, Action::MoveToZone(3)))
+        );
+        assert!(!loaded.config.general.workspaces);
+    }
+
+    #[test]
+    fn workspaces_take_their_keys_unless_bound_otherwise() {
+        let action_for = |text: &str, key: &str| {
+            let combo = key.parse::<KeyCombo>().unwrap();
+            LoadedConfig::parse(text)
+                .unwrap()
+                .bindings
+                .iter()
+                .find(|(c, _)| *c == combo)
+                .map(|(_, action)| *action)
+        };
+        let builtin_on = DEFAULT_CONFIG.replace("workspaces = false", "workspaces = true");
+        assert_ne!(builtin_on, DEFAULT_CONFIG);
+        for (key, action) in [
+            ("win+alt+3", Action::ShowWorkspace(3)),
+            ("win+alt+shift+3", Action::MoveToWorkspace(3)),
+            ("win+ctrl+alt+left", Action::MoveWorkspace(Direction::Left)),
+            ("win+ctrl+3", Action::MoveToZone(3)),
+        ] {
+            assert_eq!(action_for(&builtin_on, key), Some(action), "{key}");
+            assert_ne!(action_for(DEFAULT_CONFIG, key), Some(action), "{key}");
+        }
+        // Without bindings of their own: only the workspace keys.
+        let on = "[general]\nworkspaces = true\n";
+        assert_eq!(action_for(on, "win+alt+3"), Some(Action::ShowWorkspace(3)));
+        assert_eq!(action_for(on, "win+ctrl+3"), None);
+        // A key bound to something else keeps it.
+        let other = format!("{on}[keybindings]\n\"win+alt+3\" = \"quit\"\n");
+        assert_eq!(action_for(&other, "win+alt+3"), Some(Action::Quit));
+        let taken = format!(
+            "{on}[keybindings]\n\"win+alt+3\" = \"move-to-zone 3\"\n\"win+ctrl+3\" = \"quit\"\n"
+        );
+        assert_eq!(
+            action_for(&taken, "win+alt+3"),
+            Some(Action::ShowWorkspace(3))
+        );
+        assert_eq!(action_for(&taken, "win+ctrl+3"), Some(Action::Quit));
+        // Another zone on Win+Alt+N is a binding of its own.
+        let zone = format!("{on}[keybindings]\n\"win+alt+3\" = \"move-to-zone 1\"\n");
+        assert_eq!(action_for(&zone, "win+alt+3"), Some(Action::MoveToZone(1)));
+        // Scratchpad keys come first.
+        let pad = format!(
+            "{on}[[scratchpads]]\nname = \"n\"\nexe = \"n.exe\"\nkey = \"win+alt+shift+2\"\n"
+        );
+        assert_eq!(
+            action_for(&pad, "win+alt+shift+2"),
+            Some(Action::ToggleScratchpad(1))
         );
     }
 

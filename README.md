@@ -54,7 +54,7 @@ Logs are written to `%LOCALAPPDATA%\Tessera\logs`.
 |---|---|
 | `Win+Alt+H/J/K/L`, `Win+Alt+Arrows` | Focus left/down/up/right, across zones and monitors |
 | `Win+Alt+Shift+H/J/K/L`, `Win+Alt+Shift+Arrows` | Move the window: swap with its neighbor inside the same zone, otherwise move it into the neighboring zone (placed automatically there), or onto the neighboring monitor at the edge |
-| `Win+Alt+1..9` | Move the window to zone *n* |
+| `Win+Alt+1..9` | Move the window to zone *n* (with [workspaces](#workspaces) on: show workspace *n*, and zone *n* is `Win+Ctrl+1..9`) |
 | `Win+Alt+^` / `Win+Alt+Shift+^` | Next / previous layout |
 | `Win+Alt+F` | Toggle floating |
 | `Win+Alt+S`, `Win+Alt+Tab` | Turn the whole zone into a stack (or back to auto), cycle through the stack |
@@ -139,6 +139,59 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   monitor. Windows are matched by program, so two windows of the same program can swap
   places. `"session"` brings windows back to a monitor only while Tessera runs.
 
+### Workspaces
+
+Off by default; switch them on with `workspaces = true` in `[general]` (or *Workspaces* in the
+settings window).
+
+A workspace is a layout with its zones and the windows in them. Every monitor shows one
+workspace per virtual desktop; it can hold more, which are hidden meanwhile, with their windows
+minimized. Workspaces have numbers, which count across all monitors and desktops, and can have
+a name.
+
+With workspaces on, these keys are theirs unless your configuration binds them to something
+else; `Win+Alt+1..9` also when it is bound to `move-to-zone N` (the default), which then goes to
+`Win+Ctrl+1..9` if that is free. The actions can also be bound to other keys.
+
+| Shortcut | Action | Effect |
+|---|---|---|
+| `Win+Alt+1..9` | `workspace N` | Show workspace *n*. If it does not exist yet, it is made on the monitor you are working on, with that monitor's default layout. If it is shown on another monitor, the focus goes there; if it is on another desktop, or hidden on a monitor that is gone, it comes over to the monitor you are working on. The workspace a disconnected monitor was showing waits for that monitor |
+| `Win+Alt+Shift+1..9` | `move-to-workspace N` | Move the focused window into workspace *n* (made if needed); into a hidden one it is minimized with it |
+| `Win+Ctrl+Alt+Arrows` | `move-workspace left/right/up/down` | Move the workspace you are working in to the next monitor in that direction, where it is shown; the one hidden last on the old monitor comes back there |
+
+The numbers are given in the order of use: the first monitor that gets a window has workspace
+1, the next one 2, and so on, and `workspace N` makes the workspace with number *n*. A workspace
+keeps its layout and zones when it moves to another monitor; the zones are fitted to that
+monitor. An empty workspace without a name goes away when it is hidden.
+
+The windows of hidden workspaces stay in the Windows taskbar and in Alt+Tab. Restoring one of
+them shows its workspace. Tessera's task bar lists only the windows of the workspaces shown.
+Floating windows belong to no workspace and stay as they are when workspaces are switched.
+
+**Task bar.** With the [task bar](#task-bar) on, every monitor has a button for each of its
+workspaces on the current desktop, the one shown framed. The desktop buttons give way to a
+label of the current desktop (`D1`, `D2`, …); desktops are switched with Windows' keys or
+`switch-desktop N`. A
+click shows that workspace, dropping a window's entry on a button moves the window there, and a
+right-click offers *Show*, *Rename…* and *Move to monitor*. *Rename…* opens the launcher's search
+field with the name to edit: Enter keeps it, an empty name takes it away.
+
+**Launcher.** In the [app launcher](#app-launcher), `#` lists the workspaces and `#text` the
+ones whose number or name contains the text: Enter shows one, and for every other monitor
+there is an entry that moves the workspace there. Named workspaces also turn up in the plain
+search.
+
+Workspaces, their names and the windows of the hidden ones are kept in `placement.json`. After
+a restart of Tessera the hidden workspaces come back with their windows, which stay minimized
+on exit. After a restart of Windows, only windows that are minimized again when Tessera starts
+are recognized, by program and title; apps usually come back restored, or not at all, so
+mostly the numbers and names of the workspaces come back. A window that was restored
+meanwhile stays where it is. While private windows are hidden for screen sharing, showing a workspace
+keeps its private windows hidden.
+
+Switched off again, the hidden workspaces are given up and their windows restored, each tiled on
+the monitor it comes up on.
+
 ### Window hints
 
 `Win+Alt+W` (action `hint`) puts a badge with one or two letters in the middle of every
@@ -186,6 +239,9 @@ The search field only grows and shrinks at its end: there is no text cursor to m
 
 Scratchpads are not listed. While the private windows are hidden for screen sharing, they are
 not listed either, so their titles do not show up in the launcher.
+
+**Workspaces.** Type `#` to list the [workspaces](#workspaces), to show one or move it to
+another monitor.
 
 **Command lines.** Type `>` and a command line to run it as the Run dialog (`Win+R`) would, e.g.
 `> notepad %APPDATA%\Tessera\config.toml` or `> https://example.com`. The program goes in
@@ -340,7 +396,8 @@ edge:
 
 | Part | Shows | Click |
 |---|---|---|
-| Desktops | One button for each virtual desktop up to the last one that holds windows, and one more, shown fainter; the current one highlighted; the desktop of hidden private windows last, as 🔒 | Switches to that desktop; the extra button creates the desktop if it does not exist yet |
+| Desktops | One button for each virtual desktop up to the last one that holds windows, and one more, shown fainter; the current one highlighted; the desktop of hidden private windows last, as 🔒. With [workspaces](#workspaces) on, only the current desktop as a label (`D2`) | Switches to that desktop; the extra button creates the desktop if it does not exist yet. The label is not a button |
+| Workspaces | With [workspaces](#workspaces) on: number and name of each workspace of the monitor, the one shown framed | Shows that workspace; right-click: *Show*, *Rename…*, *Move to monitor* |
 | Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); the × at its right end or a middle-click closes it; right-click opens its menu |
 | Clock | Date and time | Opens `clock_command`, e.g. a calendar app |
 | Indicators | Charge of the battery (only if there is one), processor load and memory in use | Battery: opens the power settings; CPU, RAM: open the Task Manager |
@@ -405,6 +462,7 @@ the task bar of another monitor. The zones appear and show where the window woul
 | The entry of another tiled window, middle | Into a stack with that window |
 | Free room of the bar | Into the zone below (of zones on top of each other: the upper one) |
 | A desktop button | To that desktop; the extra button creates it first |
+| A workspace button | Into that workspace; minimized with it if it is hidden |
 
 A floating window gets tiled by this. Releasing the button away from the task bars cancels
 the drag; minimized windows cannot be dragged.
@@ -501,7 +559,8 @@ topic, with its shortcuts or "Not bound", and shows for each shortcut whether it
 
 - overrides a Windows shortcut (⚠, with the Windows function),
 - uses a key that does not exist on the current keyboard layout and therefore never fires,
-- comes from `explorer_tabs` or from a scratchpad's `key` instead of `[keybindings]`.
+- comes from `explorer_tabs`, from `workspaces` or from a scratchpad's `key` instead of
+  `[keybindings]`. A key that workspaces take cannot be removed, only bound to another action.
 
 Default shortcuts that are missing from your `config.toml` appear as "Default … removed" with
 a "Restore" button. Search filters by action or key; "Find by keys" shows what a combination
@@ -536,6 +595,7 @@ other layouts. The editor then applies the layout to the monitor immediately.
 ```bash
 tesserac msg focus left
 tesserac msg move-to-zone 2
+tesserac msg workspace 3
 tesserac set-layout columns-3
 tesserac query windows
 tesserac query state

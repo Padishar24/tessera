@@ -2,7 +2,10 @@
 //! Start menu and the open windows of the current desktop. Enter switches
 //! to an app that is running and starts it otherwise; its new window lands
 //! in the zone the launcher was opened from. A window found by its title
-//! gets the focus. `>` runs a command line.
+//! gets the focus. `>` runs a command line, `#` lists the workspaces to show
+//! them or move them to another monitor; named workspaces are also found
+//! by their names. The same field names a workspace (see
+//! [`Wm::open_rename`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,7 +39,9 @@ const SLIDE: Duration = Duration::from_millis(150);
 const SLIDE_FRAME_MS: u32 = 10;
 /// Command lines remembered while Tessera runs (never written to disk).
 const MAX_COMMANDS: usize = 20;
-const PLACEHOLDER: &str = "Search apps and windows  \u{b7}  > runs a command";
+const PLACEHOLDER: &str = "Search apps and windows  \u{b7}  > runs a command  \u{b7}  # workspaces";
+/// Text typed before a search of the workspaces.
+const SPACE_PREFIX: char = '#';
 
 /// What the thread reading the apps hands over, and whether it is done.
 type Delivery = (anyhow::Result<Vec<App>>, bool);
@@ -84,6 +89,22 @@ struct Session {
     window_icons: HashMap<Window, Option<Icon>>,
     /// Starting the selected command failed.
     error: Option<String>,
+    /// The field names the workspace with this number; the query is the
+    /// name.
+    rename: Option<u32>,
+}
+
+/// A workspace as the launcher lists it.
+struct SpaceInfo {
+    number: u32,
+    label: String,
+    /// Where it is: monitor identifier, the virtual desktop (1-based,
+    /// `None` for the current one), and whether it is shown there.
+    monitor: String,
+    other_desktop: Option<usize>,
+    shown: bool,
+    windows: usize,
+    named: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +117,15 @@ enum Entry {
         line: String,
         recent: bool,
     },
+    /// Show the workspace with this number.
+    Space(u32),
+    /// Move the workspace with this number to a monitor and show it there.
+    MoveSpace {
+        number: u32,
+        monitor: String,
+    },
+    /// Give the workspace with this number the typed name.
+    Rename(u32),
 }
 
 fn now_secs() -> u64 {
@@ -238,6 +268,7 @@ impl Wm {
             window_entries: Vec::new(),
             window_icons: HashMap::new(),
             error: None,
+            rename: None,
         });
         self.find_open_windows();
         self.update_launcher_results();
@@ -251,6 +282,108 @@ impl Wm {
             session.opened = Instant::now();
         }
         Ok(())
+    }
+
+    /// Opens the launcher's field to name workspace `number`, over the
+    /// monitor `monitor` (from the menu of its task bar button).
+    pub(super) fn open_rename(&mut self, number: u32, monitor: &str) -> Result<(), String> {
+        self.end_launcher(false);
+        self.end_hints();
+        let name = self
+            .shown_at(number)
+            .and_then(|key| self.workspaces.get(&key))
+            .or_else(|| self.spaces.get(number).map(|h| &h.workspace))
+            .ok_or_else(|| format!("workspace {number} does not exist"))?
+            .name
+            .clone()
+            .unwrap_or_default();
+        let anchor = self
+            .monitors
+            .iter()
+            .find(|m| m.id == monitor)
+            .or(self.monitors.first())
+            .map(|m| m.work_area)
+            .unwrap_or_default();
+        self.launcher.session = Some(Session {
+            query: name,
+            results: vec![Entry::Rename(number)],
+            selected: 0,
+            monitor: monitor.to_owned(),
+            zone: None,
+            anchor,
+            opened: Instant::now(),
+            // Not the task bar, which has the focus after its menu.
+            previous: self.focused(),
+            running: HashMap::new(),
+            windows: Vec::new(),
+            window_entries: Vec::new(),
+            window_icons: HashMap::new(),
+            error: None,
+            rename: Some(number),
+        });
+        self.draw_launcher();
+        if !self.launcher.window.focus() {
+            tracing::info!("The launcher did not get the keyboard focus");
+        }
+        if let Some(session) = &mut self.launcher.session {
+            session.opened = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// The workspaces that can be shown: those shown and those hidden, by
+    /// number.
+    fn space_infos(&self) -> Vec<SpaceInfo> {
+        let current = self.current_desktop();
+        let other_desktop = |desktop: &str| {
+            (desktop != current)
+                .then(|| self.desktop_ids.iter().position(|d| d == desktop))
+                .flatten()
+                .map(|i| i + 1)
+        };
+        let info =
+            |(monitor, desktop): &(String, String), ws: &super::Workspace, shown| SpaceInfo {
+                number: ws.number,
+                label: ws.label(),
+                monitor: monitor.clone(),
+                other_desktop: other_desktop(desktop),
+                shown,
+                windows: ws.windows().len(),
+                named: ws.name.is_some(),
+            };
+        let mut infos: Vec<SpaceInfo> = self
+            .workspaces
+            .iter()
+            .map(|(key, ws)| info(key, ws, true))
+            .chain(
+                self.spaces
+                    .iter()
+                    .map(|h| info(&h.location, &h.workspace, false)),
+            )
+            // Empty ones of other desktops are of no use here.
+            .filter(|i| i.other_desktop.is_none() || i.windows > 0 || i.named)
+            .collect();
+        infos.sort_by_key(|i| i.number);
+        infos
+    }
+
+    /// Workspaces whose number or name contains the text (all of them for
+    /// none). With `named_only` only those with a name, for the plain
+    /// search.
+    fn find_spaces(&self, text: &str, named_only: bool) -> Vec<SpaceInfo> {
+        if !self.config.config.general.workspaces {
+            return Vec::new();
+        }
+        let text = text.trim().to_lowercase();
+        self.space_infos()
+            .into_iter()
+            .filter(|i| !named_only || i.named)
+            .filter(|i| {
+                text.is_empty()
+                    || i.label.to_lowercase().contains(&text)
+                    || text.trim_start_matches(SPACE_PREFIX) == i.number.to_string()
+            })
+            .collect()
     }
 
     /// Closes the launcher; with `refocus` the window that had the focus
@@ -352,10 +485,51 @@ impl Wm {
     }
 
     fn update_launcher_results(&mut self) {
+        let Some(session) = &self.launcher.session else {
+            return;
+        };
+        let query = session.query.clone();
+        let rename = session.rename;
+        let space_query = query.trim_start().strip_prefix(SPACE_PREFIX);
+        let spaces = match (rename, space_query) {
+            (Some(_), _) => Vec::new(),
+            (None, Some(text)) => self.find_spaces(text, false),
+            (None, None) if query.trim().is_empty() => Vec::new(),
+            (None, None) => self.find_spaces(&query, true),
+        };
+        let mut monitors: Vec<(i32, i32, String)> = self
+            .monitors
+            .iter()
+            .map(|m| (m.rect.x, m.rect.y, m.id.clone()))
+            .collect();
+        monitors.sort();
         let launcher = &mut self.launcher;
         let Some(session) = &mut launcher.session else {
             return;
         };
+        if let Some(number) = rename {
+            session.results = vec![Entry::Rename(number)];
+            session.selected = 0;
+            session.error = None;
+            return;
+        }
+        if space_query.is_some() {
+            // Each workspace, and after them the moves to other monitors.
+            let shows = spaces.iter().map(|i| Entry::Space(i.number));
+            let moves = spaces.iter().flat_map(|i| {
+                monitors
+                    .iter()
+                    .filter(|(_, _, m)| !(i.shown && i.other_desktop.is_none() && *m == i.monitor))
+                    .map(|(_, _, m)| Entry::MoveSpace {
+                        number: i.number,
+                        monitor: m.clone(),
+                    })
+            });
+            session.results = shows.chain(moves).take(search::MAX_RESULTS).collect();
+            session.selected = 0;
+            session.error = None;
+            return;
+        }
         session.results = match search::command_line(&session.query) {
             Some(line) => {
                 let lower = line.to_lowercase();
@@ -389,6 +563,9 @@ impl Wm {
                 Hit::App(i) => Entry::App(i),
                 Hit::Window(i) => Entry::Window(i),
             })
+            // Named workspaces that match come after them.
+            .take(search::MAX_RESULTS.saturating_sub(spaces.len().min(3)))
+            .chain(spaces.iter().take(3).map(|i| Entry::Space(i.number)))
             .collect(),
         };
         session.selected = 0;
@@ -396,6 +573,82 @@ impl Wm {
     }
 
     fn draw_launcher(&mut self) {
+        let infos: HashMap<u32, SpaceInfo> = self
+            .space_infos()
+            .into_iter()
+            .map(|i| (i.number, i))
+            .collect();
+        let monitor_label = |id: &str| {
+            self.monitors.iter().find(|m| m.id == id).map_or_else(
+                || "a monitor that is not connected".to_owned(),
+                |m| m.name.clone(),
+            )
+        };
+        // Title and detail of the rows about workspaces.
+        let space_texts: Vec<Option<(String, String)>> = self
+            .launcher
+            .session
+            .as_ref()
+            .map(|session| {
+                session
+                    .results
+                    .iter()
+                    .map(|entry| match entry {
+                        Entry::Space(number) => {
+                            let info = infos.get(number)?;
+                            let place = match (info.other_desktop, info.shown) {
+                                (Some(desktop), _) => format!(
+                                    "On desktop {desktop}, {}",
+                                    monitor_label(&info.monitor)
+                                ),
+                                (None, true) => {
+                                    format!("Shown on {}", monitor_label(&info.monitor))
+                                }
+                                (None, false) => {
+                                    format!("Hidden on {}", monitor_label(&info.monitor))
+                                }
+                            };
+                            Some((
+                                format!("Workspace {}", info.label),
+                                format!(
+                                    "{place} \u{b7} {} window{}",
+                                    info.windows,
+                                    if info.windows == 1 { "" } else { "s" }
+                                ),
+                            ))
+                        }
+                        Entry::MoveSpace { number, monitor } => {
+                            let info = infos.get(number)?;
+                            Some((
+                                format!(
+                                    "Move workspace {} to {}",
+                                    info.label,
+                                    monitor_label(monitor)
+                                ),
+                                "Shown there".into(),
+                            ))
+                        }
+                        Entry::Rename(number) => {
+                            let name = session.query.trim();
+                            Some((
+                                if name.is_empty() {
+                                    format!("Workspace {number} without a name")
+                                } else {
+                                    format!("Name workspace {number} \u{201c}{name}\u{201d}")
+                                },
+                                "Enter names it \u{b7} Esc leaves it as it is".into(),
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rename = self.launcher.session.as_ref().and_then(|s| s.rename);
+        let placeholder = match rename {
+            Some(number) => format!("Name of workspace {number}"),
+            None => PLACEHOLDER.to_owned(),
+        };
         let launcher = &mut self.launcher;
         let Some(session) = &mut launcher.session else {
             return;
@@ -448,13 +701,21 @@ impl Wm {
                 }
                 Entry::Command { recent: true, .. } => "Run again".into(),
                 Entry::Command { recent: false, .. } => "Run".into(),
+                _ if i == session.selected && session.error.is_some() => {
+                    session.error.clone().unwrap_or_default()
+                }
+                Entry::Space(_) | Entry::MoveSpace { .. } | Entry::Rename(_) => space_texts
+                    .get(i)
+                    .and_then(|t| Some(t.as_ref()?.1.clone()))
+                    .unwrap_or_default(),
             })
             .collect();
         let rows: Vec<Row> = session
             .results
             .iter()
             .zip(&details)
-            .map(|(entry, detail)| match entry {
+            .enumerate()
+            .map(|(i, (entry, detail))| match entry {
                 Entry::App(index) => {
                     let app = &launcher.apps[*index];
                     Row {
@@ -478,10 +739,24 @@ impl Wm {
                     detail,
                     icon: None,
                 },
+                Entry::Space(_) | Entry::MoveSpace { .. } | Entry::Rename(_) => Row {
+                    title: space_texts
+                        .get(i)
+                        .and_then(|t| Some(t.as_ref()?.0.as_str()))
+                        .unwrap_or_default(),
+                    detail,
+                    icon: None,
+                },
             })
             .collect();
         let empty = if session.query.trim().is_empty() {
             ""
+        } else if session.query.trim_start().starts_with(SPACE_PREFIX) {
+            if self.config.config.general.workspaces {
+                "No workspace found"
+            } else {
+                "Workspaces are off (general.workspaces)"
+            }
         } else if search::command_line(&session.query).is_some() {
             "Type a command line, e.g. > notepad"
         } else if launcher.apps.is_empty() && launcher.reading {
@@ -499,7 +774,7 @@ impl Wm {
             progress,
             dpi: monitor.dpi,
             query: &session.query,
-            placeholder: PLACEHOLDER,
+            placeholder: &placeholder,
             rows: &rows,
             empty,
             selected: session.selected,
@@ -601,16 +876,44 @@ impl Wm {
                 }
             }
             Entry::Command { line, .. } => {
-                if let Err(message) = self.run_command(&line) {
-                    tracing::info!("launcher: {message}");
-                    if let Some(session) = &mut self.launcher.session {
-                        session.selected = index;
-                        session.error = Some(message);
-                    }
-                    self.draw_launcher();
+                let result = self.run_command(&line);
+                self.launcher_failed(index, result);
+            }
+            Entry::Space(number) => {
+                let monitor = session.monitor.clone();
+                self.end_launcher(false);
+                if let Err(e) = self.show_workspace(number, Some(&monitor)) {
+                    tracing::warn!("{e}");
+                }
+            }
+            Entry::MoveSpace { number, monitor } => {
+                self.end_launcher(false);
+                if let Err(e) = self.move_space_to_monitor(number, &monitor) {
+                    tracing::warn!("{e}");
+                }
+            }
+            Entry::Rename(number) => {
+                let name = session.query.clone();
+                match self.rename_space(number, &name) {
+                    Ok(()) => self.end_launcher(true),
+                    Err(e) => self.launcher_failed(index, Err(e)),
                 }
             }
         }
+    }
+
+    /// What the `index`-th result was to do failed: the launcher stays open
+    /// and says why.
+    fn launcher_failed(&mut self, index: usize, result: Result<(), String>) {
+        let Err(message) = result else {
+            return;
+        };
+        tracing::info!("launcher: {message}");
+        if let Some(session) = &mut self.launcher.session {
+            session.selected = index;
+            session.error = Some(message);
+        }
+        self.draw_launcher();
     }
 
     fn choose_app(&mut self, index: usize, new: bool) {

@@ -345,6 +345,19 @@ impl SettingsApp {
                     ui.checkbox(&mut c.general.explorer_tabs, "");
                 },
             );
+            row(
+                ui,
+                "Workspaces",
+                "Numbered workspaces like in i3: each monitor shows one, the others are \
+                 hidden with their windows minimized. Win+Alt+N shows workspace N \
+                 (move-to-zone N goes to Win+Ctrl+N), Win+Alt+Shift+N moves the window \
+                 there, Win+Ctrl+Alt+arrow moves the workspace to another monitor; \
+                 shortcuts of your own for these keys take precedence. The task bar shows \
+                 a button per workspace and the desktop as a label.",
+                |ui| {
+                    ui.checkbox(&mut c.general.workspaces, "");
+                },
+            );
         });
         section(ui, "Dragging", |ui| {
             row(
