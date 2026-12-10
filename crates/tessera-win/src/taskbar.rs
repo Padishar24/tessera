@@ -82,6 +82,24 @@ pub struct Task {
     pub attention: bool,
 }
 
+/// How a workspace button looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceState {
+    /// Shown on this monitor.
+    Shown,
+    /// Hidden, its windows are minimized.
+    Hidden,
+}
+
+/// The button of a numbered workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceButton {
+    pub number: u32,
+    /// Number and name, e.g. `3: Mail`.
+    pub label: String,
+    pub state: SpaceState,
+}
+
 /// Part of the bar above a zone (or above zones that lie on top of each
 /// other) with the windows shown there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +129,12 @@ pub struct Bar {
     pub private_desktop: Option<usize>,
     /// The desktop without windows that is offered to move on to: fainter.
     pub spare_desktop: Option<usize>,
+    /// With workspaces: the current desktop as a label (e.g. `D2`) in
+    /// place of the desktop buttons, which are left out then.
+    pub desktop_label: Option<String>,
+    /// The buttons of the workspaces of the monitor, after those of the
+    /// desktops. Empty: none.
+    pub spaces: Vec<SpaceButton>,
     /// From left to right, not overlapping.
     pub segments: Vec<Segment>,
     /// Date and time as shown; empty for none.
@@ -219,6 +243,8 @@ pub struct DragMark {
 pub enum DropMark {
     /// The button of the n-th desktop (0-based).
     Desktop(usize),
+    /// The button of the workspace with this number.
+    Space(u32),
     /// Left or right of the entry of a window.
     Before(Window),
     After(Window),
@@ -236,6 +262,8 @@ pub enum DropMark {
 pub enum Spot {
     /// Button of the n-th desktop (0-based).
     Desktop(usize),
+    /// Button of the workspace with this number.
+    Space(u32),
     /// The entry of a window; `permille` runs from its left edge (0) to its
     /// right edge (1000).
     Task { window: Window, permille: i32 },
@@ -248,6 +276,8 @@ pub enum Spot {
 pub enum BarHit {
     /// Button of the n-th desktop (0-based).
     Desktop(usize),
+    /// Button of the workspace with this number.
+    Space(u32),
     Task(Window),
     /// The close button on the entry of a window.
     Close(Window),
@@ -344,6 +374,10 @@ pub fn nearest_segment(segments: &[Segment], x: i32) -> Option<usize> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Regions {
     desktops: Vec<Rect>,
+    /// The label of the current desktop ([`Bar::desktop_label`]).
+    desktop_label: Option<Rect>,
+    /// One per workspace button.
+    spaces: Vec<Rect>,
     /// One per task in the order of [`Bar::tasks`]; empty rects if there is
     /// no room.
     tasks: Vec<Rect>,
@@ -372,7 +406,13 @@ impl Bar {
     /// Within a segment the windows of a stack are stretched over all the
     /// room, like the tabs above a stack; other windows keep a moderate
     /// width and line up from the left.
-    fn regions(&self, clock_width: i32, status_widths: &[i32]) -> Regions {
+    fn regions(
+        &self,
+        clock_width: i32,
+        status_widths: &[i32],
+        label_width: i32,
+        space_widths: &[i32],
+    ) -> Regions {
         let px = |v: u32| scale_px(v, self.dpi);
         let r = self.rect;
         let inset = px(3);
@@ -417,6 +457,23 @@ impl Bar {
             left += desktop_width + px(2);
         }
         if !self.desktops.is_empty() {
+            left += gap;
+        }
+        let desktop_label = self.desktop_label.as_ref().map(|_| {
+            let width = (label_width + 2 * px(6)).max(desktop_width);
+            let rect = Rect::new(left, top, width, height);
+            left += width + gap;
+            rect
+        });
+        // The workspaces: as wide as their labels, at least square.
+        let mut spaces = Vec::with_capacity(self.spaces.len());
+        for (i, _) in self.spaces.iter().enumerate() {
+            let text = space_widths.get(i).copied().unwrap_or(0);
+            let width = (text + 2 * px(8)).max(desktop_width);
+            spaces.push(Rect::new(left, top, width, height));
+            left += width + px(2);
+        }
+        if !self.spaces.is_empty() {
             left += gap;
         }
 
@@ -491,6 +548,8 @@ impl Bar {
 
         Regions {
             desktops,
+            desktop_label,
+            spaces,
             tasks,
             clock,
             indicators,
@@ -507,6 +566,9 @@ impl Regions {
         let within = |r: &Rect| (r.x..r.right()).contains(&x);
         if let Some(i) = self.desktops.iter().position(within) {
             return bar.desktops.get(i).map(|d| BarHit::Desktop(*d));
+        }
+        if let Some(i) = self.spaces.iter().position(within) {
+            return bar.spaces.get(i).map(|s| BarHit::Space(s.number));
         }
         if self.clock.as_ref().is_some_and(within) {
             return Some(BarHit::Clock);
@@ -542,6 +604,13 @@ impl Regions {
             .position(|r| (r.x..r.right()).contains(&x))
         {
             return bar.desktops.get(i).map(|d| Spot::Desktop(*d));
+        }
+        if let Some(i) = self
+            .spaces
+            .iter()
+            .position(|r| (r.x..r.right()).contains(&x))
+        {
+            return bar.spaces.get(i).map(|s| Spot::Space(s.number));
         }
         let gap = scale_px(2, bar.dpi);
         let entry = bar
@@ -782,7 +851,18 @@ impl TaskBar {
             }
             status_widths.push(symbol + label_width + reading_width);
         }
-        let regions = bar.regions(width(&bar.clock)?, &status_widths);
+        let space_widths = bar
+            .spaces
+            .iter()
+            .map(|s| width(&s.label))
+            .collect::<anyhow::Result<Vec<i32>>>()?;
+        let label_width = bar.desktop_label.as_deref().map_or(Ok(0), width)?;
+        let regions = bar.regions(
+            width(&bar.clock)?,
+            &status_widths,
+            label_width,
+            &space_widths,
+        );
 
         let padding = scale_px(8, bar.dpi);
         let radius = 5.0 * scale;
@@ -835,6 +915,26 @@ impl TaskBar {
                     let dot = Rect::new(rect.right() - size, rect.y, size, size);
                     p.fill(dot, bar.attention, 1.0, size as f32 / 2.0)?;
                 }
+            }
+
+            // Only a label: no button to click or to drop on.
+            if let (Some(label), Some(rect)) = (&bar.desktop_label, regions.desktop_label) {
+                p.text(label, rect, &centered_bold, white, 0.6)?;
+            }
+
+            for (space, rect) in bar.spaces.iter().zip(&regions.spaces) {
+                let (format, alpha) = match space.state {
+                    SpaceState::Shown => {
+                        p.fill(*rect, white, 0.22, radius)?;
+                        p.stroke(*rect, bar.highlight, 0.95, 1.5 * scale.max(1.0), radius)?;
+                        (&centered_bold, 1.0)
+                    }
+                    SpaceState::Hidden => {
+                        p.fill(*rect, white, 0.08, radius)?;
+                        (&centered, 0.7)
+                    }
+                };
+                p.text(&space.label, *rect, format, white, alpha)?;
             }
 
             // A window looks the same in a stack as elsewhere; only its
@@ -926,6 +1026,12 @@ impl TaskBar {
                     Some(DropMark::Desktop(i)) => {
                         let button = bar.desktops.iter().position(|d| *d == i);
                         if let Some(r) = button.and_then(|b| regions.desktops.get(b)) {
+                            p.stroke(*r, white, 0.95, frame, radius)?;
+                        }
+                    }
+                    Some(DropMark::Space(number)) => {
+                        let button = bar.spaces.iter().position(|s| s.number == number);
+                        if let Some(r) = button.and_then(|b| regions.spaces.get(b)) {
                             p.stroke(*r, white, 0.95, frame, radius)?;
                         }
                     }
@@ -1336,6 +1442,8 @@ mod tests {
             attention_desktops: Vec::new(),
             private_desktop: None,
             spare_desktop: None,
+            desktop_label: None,
+            spaces: Vec::new(),
             segments,
             clock: "12:00".into(),
             status: Vec::new(),
@@ -1438,7 +1546,7 @@ mod tests {
                 segment(1608, 2192, vec![task(3, false)]),
             ],
         );
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         assert_eq!(r.desktops.len(), 3);
         assert_eq!(r.desktops[0], Rect::new(1004, 3, 24, 24));
         assert_eq!(r.desktops[2].x, 1056);
@@ -1459,7 +1567,7 @@ mod tests {
             0,
             vec![segment(1008, 1600, vec![]), segment(1608, 2192, stack)],
         );
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         // The zone reaches under the clock; the stack ends before it.
         let end = r.clock.unwrap().x - 4;
         assert_eq!(r.tasks.len(), 3);
@@ -1474,7 +1582,7 @@ mod tests {
         // A stack and a minimized window above the same zone.
         let tasks = vec![task(1, true), task(2, true), task(3, false)];
         let b = bar(0, vec![segment(1008, 2008, tasks)]);
-        let r = b.regions(0, &[]);
+        let r = b.regions(0, &[], 0, &[]);
         assert_eq!(r.tasks[2].width, 220);
         assert_eq!(r.tasks[0].width, (1000 - 4 - 220) / 2);
         assert_eq!(r.tasks[2].right(), 2008);
@@ -1484,7 +1592,7 @@ mod tests {
     fn many_tasks_share_their_zone() {
         let tasks = (1..=10).map(|i| task(i, false)).collect();
         let b = bar(0, vec![segment(1008, 1600, tasks)]);
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         let width = r.tasks[0].width;
         assert!(width < 220 && width > 0);
         assert!(r.tasks.iter().all(|t| t.width == width));
@@ -1504,7 +1612,7 @@ mod tests {
                 segment(2100, 2200, vec![task(3, false)]),
             ],
         );
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         assert_eq!(r.tasks.len(), 3);
         assert_eq!(r.tasks[0].x, 1100);
         assert!(r.tasks.windows(2).all(|w| w[0].right() < w[1].x));
@@ -1515,7 +1623,7 @@ mod tests {
             0,
             vec![segment(1000, 1020, vec![task(1, false), task(2, false)])],
         );
-        let r = b.regions(0, &[]);
+        let r = b.regions(0, &[], 0, &[]);
         assert_eq!(r.tasks[0].x, 1004);
         assert_eq!(r.tasks[1].width, 220);
     }
@@ -1524,7 +1632,7 @@ mod tests {
     fn a_clock_that_does_not_fit_is_left_out() {
         let mut b = bar(4, vec![segment(1000, 1150, vec![task(1, false)])]);
         b.rect.width = 150;
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         assert!(r.clock.is_none());
         assert!(r.tasks[0].width >= 0 && r.tasks[0].right() <= b.rect.right());
     }
@@ -1538,7 +1646,7 @@ mod tests {
                 segment(1608, 2192, vec![task(2, true), task(3, true)]),
             ],
         );
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         assert_eq!(r.spot(&b, 1040), Some(Spot::Desktop(1)));
         // Along an entry, from its left edge to its right one.
         let first = r.tasks[0];
@@ -1562,6 +1670,56 @@ mod tests {
     }
 
     #[test]
+    fn workspace_buttons_follow_the_desktops_and_fit_their_labels() {
+        let mut b = bar(2, vec![segment(1000, 2200, vec![task(1, false)])]);
+        b.spaces = vec![
+            SpaceButton {
+                number: 1,
+                label: "1".into(),
+                state: SpaceState::Shown,
+            },
+            SpaceButton {
+                number: 4,
+                label: "4: Mail".into(),
+                state: SpaceState::Hidden,
+            },
+        ];
+        let r = b.regions(60, &[], 0, &[7, 50]);
+        assert_eq!(r.spaces.len(), 2);
+        // After the desktops, at least square, the named one wider.
+        assert!(r.spaces[0].x > r.desktops[1].right());
+        assert_eq!(r.spaces[0].width, r.desktops[0].width);
+        assert_eq!(r.spaces[1].width, 50 + 16);
+        assert!(r.tasks[0].x > r.spaces[1].right());
+        let x = r.spaces[1].x + 3;
+        assert_eq!(r.hit(&b, x), Some(BarHit::Space(4)));
+        assert_eq!(r.spot(&b, x), Some(Spot::Space(4)));
+    }
+
+    #[test]
+    fn with_workspaces_the_desktop_is_a_label_only() {
+        let mut b = bar(0, vec![segment(1000, 2200, vec![task(1, false)])]);
+        b.desktop_label = Some("D2".into());
+        b.spaces = vec![SpaceButton {
+            number: 3,
+            label: "3".into(),
+            state: SpaceState::Shown,
+        }];
+        let r = b.regions(60, &[], 40, &[7]);
+        let label = r.desktop_label.expect("label");
+        assert!(r.desktops.is_empty());
+        assert_eq!(label.width, 40 + 12);
+        assert!(r.spaces[0].x > label.right());
+        // Nothing to click or to drop on.
+        let x = label.x + 3;
+        assert_eq!(r.hit(&b, x), None);
+        assert_eq!(r.spot(&b, x), None);
+        // Without it, the workspaces follow the desktop buttons.
+        b.desktop_label = None;
+        assert!(b.regions(60, &[], 40, &[7]).desktop_label.is_none());
+    }
+
+    #[test]
     fn hit_test_ignores_the_height() {
         let b = bar(
             2,
@@ -1570,7 +1728,7 @@ mod tests {
                 segment(1608, 2192, vec![task(2, false)]),
             ],
         );
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         assert_eq!(r.hit(&b, 1004), Some(BarHit::Desktop(0)));
         assert_eq!(r.hit(&b, 1040), Some(BarHit::Desktop(1)));
         assert_eq!(r.hit(&b, r.tasks[0].x), Some(BarHit::Task(window(1))));
@@ -1608,7 +1766,7 @@ mod tests {
             bar(2, vec![segment(1008, 2192, vec![task(1, false)])]),
             BarPosition::Right,
         );
-        let r = b.regions(60, &[50, 60, 60]);
+        let r = b.regions(60, &[50, 60, 60], 0, &[]);
         // The power button in the corner, the clock before it, the
         // indicators before the clock, each with 6 px on both sides.
         let power = r.power.unwrap();
@@ -1646,7 +1804,7 @@ mod tests {
             bar(2, vec![segment(1008, 2192, vec![task(1, false)])]),
             BarPosition::Left,
         );
-        let r = b.regions(60, &[50, 60, 60]);
+        let r = b.regions(60, &[50, 60, 60], 0, &[]);
         let power = r.power.unwrap();
         assert_eq!(power, Rect::new(1004, 3, 24, 24));
         let at: Vec<Rect> = r.indicators.iter().map(|i| i.unwrap()).collect();
@@ -1668,7 +1826,7 @@ mod tests {
         // Right: the leftmost ones go first; the clock stays.
         let mut b = with_status(bar(0, vec![]), BarPosition::Right);
         b.rect.width = 260;
-        let r = b.regions(60, &[50, 60, 60]);
+        let r = b.regions(60, &[50, 60, 60], 0, &[]);
         assert!(r.power.is_some() && r.clock.is_some());
         assert_eq!(r.indicators[0], None);
         assert!(r.indicators[2].is_some());
@@ -1677,7 +1835,7 @@ mod tests {
         set_sides(&mut b, [BarPosition::Left; 3]);
         b.power_button = BarPosition::Left;
         b.rect.width = 200;
-        let r = b.regions(0, &[50, 60, 60]);
+        let r = b.regions(0, &[50, 60, 60], 0, &[]);
         assert!(r.indicators[0].is_some());
         assert_eq!(r.indicators[2], None);
         assert!(r.indicators[1].unwrap().right() <= b.rect.right());
@@ -1695,7 +1853,7 @@ mod tests {
             [BarPosition::Left, BarPosition::Off, BarPosition::Right],
         );
         b.power_button = BarPosition::Off;
-        let r = b.regions(60, &[50, 60, 60]);
+        let r = b.regions(60, &[50, 60, 60], 0, &[]);
         assert_eq!(r.power, None);
         let battery = r.indicators[0].unwrap();
         assert_eq!(battery, Rect::new(1004, 3, 62, 24));
@@ -1711,7 +1869,7 @@ mod tests {
         // The power button alone at the left, everything else off.
         set_sides(&mut b, [BarPosition::Off; 3]);
         b.power_button = BarPosition::Left;
-        let r = b.regions(60, &[50, 60, 60]);
+        let r = b.regions(60, &[50, 60, 60], 0, &[]);
         assert!(r.indicators.iter().all(Option::is_none));
         assert_eq!(r.power, Some(Rect::new(1004, 3, 24, 24)));
         assert_eq!(r.desktops[0].x, 1032);
@@ -1735,7 +1893,7 @@ mod tests {
     fn close_buttons_sit_at_the_right_end_of_wide_entries() {
         let mut b = bar(0, vec![segment(1008, 2192, vec![task(1, false)])]);
         b.close_buttons = true;
-        let r = b.regions(60, &[]);
+        let r = b.regions(60, &[], 0, &[]);
         let entry = r.tasks[0];
         assert_eq!(r.hit(&b, entry.right() - 2), Some(BarHit::Close(window(1))));
         assert_eq!(

@@ -18,6 +18,16 @@ restore_on_exit = true
 # ⚠ Win+E opens a new tab in the existing File Explorer window (restoring it
 # if minimized) instead of a new window. A binding for win+e below takes precedence.
 explorer_tabs = false
+# Numbered workspaces (like i3): each monitor shows one, the others are
+# hidden with their windows minimized. The numbers count across all monitors
+# and desktops; a workspace is made when it is first used. The task bar shows
+# a button per workspace and the desktop as a label (D1, D2, …).
+# On, unless bound to something else here:
+#   Win+Alt+N        shows workspace N (instead of move-to-zone N, which
+#                    goes to Win+Ctrl+N)
+#   Win+Alt+Shift+N  moves the window to workspace N
+#   Win+Ctrl+Alt+←↑→↓ moves the workspace to the monitor in that direction
+workspaces = false
 # Tile windows and show the task bar also on a screen that is cast via
 # Miracast (Win+K, extended). Off: Tessera leaves it alone.
 miracast_screens = false
@@ -230,7 +240,8 @@ miracast = true
 "win+alt+backspace" = "focus-last"
 # Search the apps of the Start menu and the open windows: Enter starts an
 # app (or switches to it if it runs) or switches to a window, Ctrl+1..9
-# picks a result, "> command" runs a command line.
+# picks a result, "> command" runs a command line, "# text" finds
+# workspaces to show them or move them to another monitor.
 "win+alt+r" = "launch"                 # ⚠ Start/stop recording (Xbox Game Bar)
 
 "win+ctrl+alt+1" = "switch-desktop 1"

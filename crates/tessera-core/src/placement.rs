@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rules::WindowProps;
 use crate::scene::{Scene, SceneMonitor, SceneWindow};
-use crate::state::{SavedState, SavedWindow, SavedWorkspace};
+use crate::state::{SavedSpace, SavedState, SavedWindow, SavedWorkspace};
 
 /// Format of `placement.json`.
 pub const VERSION: u32 = 1;
@@ -41,6 +41,10 @@ pub struct PlacementStore {
     /// setup has no entry for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<SavedWorkspace>,
+    /// The workspaces with their numbers and names, whatever the setup;
+    /// the hidden ones with their windows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<SavedSpace>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -76,6 +80,7 @@ impl PlacementStore {
             version: VERSION,
             setups: Vec::new(),
             fallback: state.workspaces,
+            spaces: Vec::new(),
         }
     }
 
@@ -330,6 +335,7 @@ mod tests {
             zone,
             stack: None,
             closed: false,
+            hwnd: None,
         }
     }
 
@@ -668,6 +674,36 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PlacementStore>("{}").unwrap(),
             PlacementStore::default()
+        );
+    }
+
+    #[test]
+    fn spaces_roundtrip_and_files_without_them() {
+        // Written before there were numbered workspaces: no `spaces`, no
+        // `hwnd`.
+        let mut store = PlacementStore::from_state(SavedState::default());
+        store.remember(
+            &setup_key(["wide"]),
+            vec![workspace("wide", "d", vec![window("a.exe", "t", 0)])],
+        );
+        let json = serde_json::to_string(&store).unwrap();
+        assert!(!json.contains("\"spaces\"") && !json.contains("\"hwnd\""));
+        let old = serde_json::from_str::<PlacementStore>(&json).unwrap();
+        assert!(old.spaces.is_empty());
+        assert_eq!(old, store);
+
+        let mut hidden = workspace("wide", "d", vec![window("b.exe", "u", 1)]);
+        hidden.windows[0].hwnd = Some(42);
+        store.spaces = vec![SavedSpace {
+            number: 3,
+            name: Some("Mail".into()),
+            visible: false,
+            workspace: hidden,
+        }];
+        let json = serde_json::to_string(&store).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PlacementStore>(&json).unwrap(),
+            store
         );
     }
 }

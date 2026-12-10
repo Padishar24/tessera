@@ -43,6 +43,13 @@ pub enum Action {
     ToggleMonocle,
     CycleLayout(Cycle),
     TogglePause,
+    /// Workspace, by its number: shown on its monitor, or brought to the
+    /// one in use from another desktop; created if it does not exist.
+    ShowWorkspace(u8),
+    /// The focused window into a workspace, by its number.
+    MoveToWorkspace(u8),
+    /// The workspace in use to the monitor in that direction.
+    MoveWorkspace(Direction),
     /// Virtual desktop, 1-based.
     SwitchDesktop(u8),
     MoveToDesktop(u8),
@@ -74,16 +81,18 @@ pub enum Group {
     FocusAndMove,
     Zones,
     StacksAndLayout,
+    Workspaces,
     Desktops,
     Scratchpads,
     Tessera,
 }
 
 impl Group {
-    pub const ALL: [Group; 6] = [
+    pub const ALL: [Group; 7] = [
         Group::FocusAndMove,
         Group::Zones,
         Group::StacksAndLayout,
+        Group::Workspaces,
         Group::Desktops,
         Group::Scratchpads,
         Group::Tessera,
@@ -94,6 +103,7 @@ impl Group {
             Group::FocusAndMove => "Focus and move",
             Group::Zones => "Zones",
             Group::StacksAndLayout => "Stacks and layout",
+            Group::Workspaces => "Workspaces",
             Group::Desktops => "Virtual desktops",
             Group::Scratchpads => "Scratchpads",
             Group::Tessera => "Tessera",
@@ -120,6 +130,9 @@ impl Action {
             | Action::Resize(_)
             | Action::ToggleMonocle
             | Action::CycleLayout(_) => Group::StacksAndLayout,
+            Action::ShowWorkspace(_) | Action::MoveToWorkspace(_) | Action::MoveWorkspace(_) => {
+                Group::Workspaces
+            }
             Action::SwitchDesktop(_) | Action::MoveToDesktop(_) => Group::Desktops,
             Action::ToggleScratchpad(_) | Action::TogglePrivacy => Group::Scratchpads,
             Action::OpenEditor
@@ -149,6 +162,17 @@ impl Action {
             Action::CycleLayout(Cycle::Next) => "Next layout".into(),
             Action::CycleLayout(Cycle::Prev) => "Previous layout".into(),
             Action::TogglePause => "Pause tiling on this monitor".into(),
+            Action::ShowWorkspace(n) => format!("Show workspace {n}"),
+            Action::MoveToWorkspace(n) => format!("Move window to workspace {n}"),
+            Action::MoveWorkspace(d) => {
+                let side = match d {
+                    Direction::Left => "on the left",
+                    Direction::Right => "on the right",
+                    Direction::Up => "above",
+                    Direction::Down => "below",
+                };
+                format!("Move the workspace to the monitor {side}")
+            }
             Action::SwitchDesktop(n) => format!("Switch to desktop {n}"),
             Action::MoveToDesktop(n) => format!("Move window to desktop {n}"),
             Action::Hint => "Window hints (letters on every window)".into(),
@@ -165,8 +189,9 @@ impl Action {
         }
     }
 
-    /// Every action that can be bound: those with a number for zones and
-    /// desktops 1 to [`CATALOG_NUMBERS`], scratchpads 1 to `scratchpads`.
+    /// Every action that can be bound: those with a number for zones,
+    /// workspaces and desktops 1 to [`CATALOG_NUMBERS`], scratchpads 1 to
+    /// `scratchpads`.
     /// In the order of the shortcuts window.
     pub fn catalog(scratchpads: u8) -> Vec<Action> {
         use Direction::*;
@@ -192,6 +217,9 @@ impl Action {
             Action::CycleLayout(Cycle::Next),
             Action::CycleLayout(Cycle::Prev),
         ]);
+        all.extend(numbers.clone().map(Action::ShowWorkspace));
+        all.extend(numbers.clone().map(Action::MoveToWorkspace));
+        all.extend(directions.map(Action::MoveWorkspace));
         all.extend(numbers.clone().map(Action::SwitchDesktop));
         all.extend(numbers.map(Action::MoveToDesktop));
         all.extend((1..=scratchpads).map(Action::ToggleScratchpad));
@@ -291,6 +319,9 @@ impl FromStr for Action {
             "toggle-monocle" => none(Action::ToggleMonocle),
             "cycle-layout" => Ok(Action::CycleLayout(cycle()?)),
             "toggle-pause" => none(Action::TogglePause),
+            "workspace" => Ok(Action::ShowWorkspace(number()?)),
+            "move-to-workspace" => Ok(Action::MoveToWorkspace(number()?)),
+            "move-workspace" => Ok(Action::MoveWorkspace(direction()?)),
             "switch-desktop" => Ok(Action::SwitchDesktop(number()?)),
             "move-to-desktop" => Ok(Action::MoveToDesktop(number()?)),
             "hint" => none(Action::Hint),
@@ -345,6 +376,9 @@ impl fmt::Display for Action {
             Action::ToggleMonocle => f.write_str("toggle-monocle"),
             Action::CycleLayout(c) => write!(f, "cycle-layout {c}"),
             Action::TogglePause => f.write_str("toggle-pause"),
+            Action::ShowWorkspace(n) => write!(f, "workspace {n}"),
+            Action::MoveToWorkspace(n) => write!(f, "move-to-workspace {n}"),
+            Action::MoveWorkspace(d) => write!(f, "move-workspace {d}"),
             Action::SwitchDesktop(n) => write!(f, "switch-desktop {n}"),
             Action::MoveToDesktop(n) => write!(f, "move-to-desktop {n}"),
             Action::Hint => f.write_str("hint"),
@@ -379,6 +413,9 @@ mod tests {
             "cycle-layout next",
             "switch-desktop 2",
             "move-to-desktop 9",
+            "workspace 3",
+            "move-to-workspace 12",
+            "move-workspace right",
             "hint",
             "focus-last",
             "launch",
@@ -402,6 +439,8 @@ mod tests {
         assert!(all.contains(&Action::ToggleScratchpad(2)));
         assert!(!all.contains(&Action::ToggleScratchpad(3)));
         assert!(all.contains(&Action::MoveToDesktop(9)));
+        assert!(all.contains(&Action::ShowWorkspace(9)));
+        assert!(all.contains(&Action::MoveWorkspace(Direction::Up)));
         assert!(all.windows(2).all(|w| w[0].group() <= w[1].group()));
         for action in all {
             assert_eq!(action.to_string().parse::<Action>(), Ok(action));

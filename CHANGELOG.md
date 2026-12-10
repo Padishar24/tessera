@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+**New**
+- **Workspaces** (optional, `workspaces = true` in `[general]` or in the settings window): every
+  monitor can hold several numbered workspaces (layout, zones and windows), one shown and the
+  others hidden with their windows minimized. `Win+Alt+1..9` (action `workspace N`) shows one,
+  `Win+Alt+Shift+1..9` (`move-to-workspace N`) moves the focused window there,
+  `Win+Ctrl+Alt+Arrows` (`move-workspace`) moves the workspace to another monitor; switched on,
+  they take these keys unless bound to something else, and `move-to-zone N` goes from
+  `Win+Alt+N` to `Win+Ctrl+N`. The numbers count across monitors and desktops. Workspaces can be
+  named, have buttons on the task bar (click, rename, drop a window on them), are found in the
+  launcher with `#`, and are kept across restarts. With them on, the task bar shows the
+  current desktop as a label (`D1`, `D2`, …) instead of the desktop buttons.
+
 ## 1.13.24 – 2026-12-09
 
 **New**

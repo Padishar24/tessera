@@ -146,6 +146,18 @@ pub fn minimize_quietly(window: Window) {
     }
 }
 
+/// Minimizes a window without activating another one, also if it is the
+/// foreground window (it stays the active window until the caller gives
+/// the focus elsewhere). Windows that are hidden together, like those of a
+/// workspace: [`minimize_quietly`] on the foreground one would activate the
+/// next window, maybe one of those, before it is minimized too.
+pub fn minimize_inactive(window: Window) {
+    // SAFETY: asynchronous message to the window.
+    unsafe {
+        let _ = ShowWindowAsync(window.0, SW_SHOWMINNOACTIVE);
+    }
+}
+
 /// Restores a minimized window without activating it: the window that
 /// has the focus keeps it.
 pub fn show_quietly(window: Window) {

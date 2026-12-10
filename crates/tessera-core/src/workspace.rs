@@ -64,6 +64,11 @@ pub enum DropSide {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Workspace {
+    /// Number of the workspace, unique across all monitors and desktops
+    /// (see [`crate::spaces`]); 0 until it is given one.
+    pub number: u32,
+    /// Name the user gave the workspace.
+    pub name: Option<String>,
     /// Name of the layout the zones come from.
     pub layout: String,
     zones: Vec<Zone>,
@@ -86,6 +91,8 @@ type SavedZone = (Tree, ZoneMode);
 impl Workspace {
     pub fn new(layout: impl Into<String>, zones: &[Rect], gap: i32) -> Self {
         Self {
+            number: 0,
+            name: None,
             layout: layout.into(),
             zones: zones
                 .iter()
@@ -111,6 +118,15 @@ impl Workspace {
 
     pub fn zones(&self) -> &[Zone] {
         &self.zones
+    }
+
+    /// How the workspace is shown to people: its number, and its name if
+    /// it has one, e.g. `3: Mail`.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{}: {name}", self.number),
+            None => self.number.to_string(),
+        }
     }
 
     pub fn gap(&self) -> i32 {
@@ -358,6 +374,12 @@ impl Workspace {
 
     pub fn is_empty(&self) -> bool {
         self.zones.iter().all(|z| z.tree.is_empty())
+    }
+
+    /// Are windows taken out (minimized) that keep their places here for
+    /// when they return (see [`take_out`](Self::take_out))?
+    pub fn has_windows_out(&self) -> bool {
+        self.zones.iter().any(Zone::has_windows_out)
     }
 
     /// Inserts a window: into `zone`, otherwise into the zone of the last

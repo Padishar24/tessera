@@ -105,6 +105,26 @@ pub struct SavedWindow {
     /// for it, but it does not move an open window there.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// Its handle, for windows of hidden workspaces: after a restart of
+    /// Tessera (not of Windows) it still names the same window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<WindowId>,
+}
+
+/// A workspace as remembered across restarts (see [`crate::spaces`]): its
+/// number and name, and where it was. A hidden one keeps its windows and
+/// their arrangement here; that of a workspace that is shown is learned
+/// with its monitor setup like any other.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSpace {
+    pub number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Shown on its monitor and desktop.
+    pub visible: bool,
+    #[serde(flatten)]
+    pub workspace: SavedWorkspace,
 }
 
 /// Place of a window in a stack.
@@ -326,6 +346,7 @@ mod tests {
             zone,
             stack: None,
             closed: false,
+            hwnd: None,
         }
     }
 
@@ -519,6 +540,32 @@ mod tests {
         let old = r#"{"workspaces":[{"monitor":"M","windows":[{"exe":"a.exe","zone":1}]}]}"#;
         let old: SavedState = serde_json::from_str(old).unwrap();
         assert_eq!(old.workspaces[0].windows[0].stack, None);
+    }
+
+    #[test]
+    fn saved_spaces_roundtrip_flat() {
+        let space = SavedSpace {
+            number: 3,
+            name: Some("Mail".into()),
+            visible: false,
+            workspace: SavedWorkspace {
+                monitor: "M".into(),
+                desktop: "D".into(),
+                layout: "single".into(),
+                windows: vec![SavedWindow {
+                    hwnd: Some(42),
+                    ..saved("mail.exe", "Inbox", 0)
+                }],
+                ..Default::default()
+            },
+        };
+        let json = serde_json::to_string(&space).unwrap();
+        assert!(json.contains("\"monitor\":\"M\""), "flat: {json}");
+        assert!(json.contains("\"hwnd\":42"));
+        assert_eq!(serde_json::from_str::<SavedSpace>(&json).unwrap(), space);
+        // Windows of workspaces that are shown are saved without handles.
+        let plain = serde_json::to_string(&saved("a.exe", "t", 0)).unwrap();
+        assert!(!plain.contains("hwnd"));
     }
 
     fn member(group: usize, index: usize, active: bool) -> SavedStack {

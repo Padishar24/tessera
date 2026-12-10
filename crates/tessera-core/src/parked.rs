@@ -188,6 +188,18 @@ impl<D: PartialEq> Parked<D> {
             .collect()
     }
 
+    /// The parked workspaces with the monitor and desktop they belong to.
+    pub fn workspaces(&self) -> impl Iterator<Item = (&str, &D, &Workspace)> {
+        self.entries
+            .iter()
+            .map(|e| (e.monitor.as_str(), &e.desktop, &e.workspace))
+    }
+
+    /// The numbers of the parked workspaces: they are not given to others.
+    pub fn numbers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries.iter().map(|e| e.workspace.number)
+    }
+
     /// A window is gone for good.
     pub fn forget_window(&mut self, id: WindowId) {
         self.guests.remove(&id);

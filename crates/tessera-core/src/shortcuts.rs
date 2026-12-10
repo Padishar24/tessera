@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use crate::action::Action;
-use crate::config::{Config, DEFAULT_CONFIG};
+use crate::config::{Config, DEFAULT_CONFIG, workspace_keys};
 use crate::keys::KeyCombo;
 
 /// Where a binding is configured.
@@ -17,6 +17,9 @@ pub enum Source {
     ExplorerTabs,
     /// `key` of the `[[scratchpads]]` entry with this index (0-based).
     Scratchpad(usize),
+    /// `general.workspaces` takes the key; `replaces` is the
+    /// `[keybindings]` entry it overrides (`move-to-zone N` on Win+Alt+N).
+    Workspaces { replaces: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +137,33 @@ impl Overview {
                     source: Source::ExplorerTabs,
                 },
             ));
+        }
+
+        if config.general.workspaces {
+            let action_of = |combo: KeyCombo| {
+                bound
+                    .iter()
+                    .find(|(_, b)| b.combo == combo)
+                    .map(|(a, _)| *a)
+            };
+            for (combo, action) in workspace_keys(action_of) {
+                let replaces = bound
+                    .iter()
+                    .position(|(_, b)| b.combo == combo)
+                    .map(|i| bound.remove(i).1.source)
+                    .and_then(|source| match source {
+                        Source::Keybindings(key) => Some(key),
+                        _ => None,
+                    });
+                taken.insert(combo);
+                bound.push((
+                    action,
+                    Binding {
+                        combo,
+                        source: Source::Workspaces { replaces },
+                    },
+                ));
+            }
         }
 
         let scratchpads = u8::try_from(config.scratchpads.len()).unwrap_or(u8::MAX);
