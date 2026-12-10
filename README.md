@@ -428,7 +428,7 @@ edge:
 | Workspaces | With [workspaces](#workspaces) on: number and name of each workspace of the monitor, the one shown framed | Shows that workspace; right-click: *Show*, *Rename…*, *Move to monitor* |
 | Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); the × at its right end or a middle-click closes it; right-click opens its menu |
 | Clock | Date and time | Opens `clock_command`, e.g. a calendar app |
-| Indicators | Charge of the battery (only if there is one), processor load and memory in use | Battery: opens the power settings; CPU, RAM: open the Task Manager |
+| Indicators | Charge of the battery (only if there is one), processor load and memory in use; resting the pointer on one shows its reading in percent | Battery: opens the power settings; CPU, RAM: open the Task Manager |
 | Power button | A power symbol | Opens a menu: *Lock*, *Sign out*, *Sleep*, *Hibernate* (if available), *Restart*, *Shut down* |
 
 The windows are **aligned to the zones**: the part of the bar above a zone lists the windows
@@ -452,7 +452,11 @@ rearranged.
 
 **Preview.** While the pointer rests on an entry, a live picture of that window appears below
 it, also for windows hidden in a stack and minimized ones. Once it is there, it follows the
-pointer from entry to entry. `preview = false` switches it off.
+pointer from entry to entry. While a window is dragged by its entry, its picture follows the
+pointer. `preview = false` switches both off.
+
+The menus of the task bar are drawn in its colours (`zone_color`, `zone_highlight_color`).
+The menu of Tessera's icon in the notification area is Windows' own.
 
 **Attention.** A window that asks for attention (its button in the Windows taskbar flashes,
 e.g. for a new chat message) is marked in `attention_color` until it gets the focus. If it is

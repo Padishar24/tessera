@@ -80,7 +80,8 @@ date_format = "ddd d MMM"
 # flashes), until they get the focus; on another desktop, its button gets a dot.
 # `attention = false` switches the marks off.
 attention_color = "#e66100"
-# A live picture of the window appears while the pointer rests on its entry.
+# A live picture of the window appears while the pointer rests on its entry,
+# and follows the pointer while the window is dragged by its entry.
 preview = true
 # A close button at the right end of each window's entry.
 close_buttons = true

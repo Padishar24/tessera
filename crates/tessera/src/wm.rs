@@ -46,6 +46,7 @@ use tessera_win::taskbar::{
     self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, SpaceButton,
     SpaceState, Spot, Task, TaskBar, TaskState,
 };
+use tessera_win::tooltip::Tooltip;
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{self, Cloak, Window};
 
@@ -539,11 +540,24 @@ pub struct Wm {
     /// last (action `focus-last`).
     focus_history: Vec<Window>,
     bar_drag: Option<BarDrag>,
-    /// The task bar entry the pointer is on: the bar and the window.
-    hover: Option<(usize, Window)>,
-    /// Shows the window of `hover`; created when first needed.
+    /// What of a task bar the pointer is on: the bar and the entry of a
+    /// window or an indicator.
+    hover: Option<(usize, Hover)>,
+    /// Shows the window of `hover` (or the one dragged by its entry);
+    /// created when first needed.
     preview: Option<Preview>,
+    /// Shows the reading of the indicator of `hover`.
+    tooltip: Tooltip,
     launcher: launcher::Launcher,
+}
+
+/// What of a task bar the pointer rests on, see [`Wm::on_taskbar_hover`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hover {
+    /// The entry of a window: a picture of it.
+    Task(Window),
+    /// An indicator: its reading in words.
+    Indicator(IndicatorKind),
 }
 
 impl Wm {
@@ -620,6 +634,7 @@ impl Wm {
             focus_history: Vec::new(),
             hover: None,
             preview: None,
+            tooltip: Tooltip::new(),
             bar_drag: None,
             launcher: launcher::Launcher::default(),
         };
@@ -1764,10 +1779,11 @@ impl Wm {
     }
 
     /// The pointer moved over a task bar (`x` relative to it) or left it.
-    /// Resting on the entry of a window shows a live picture of it; once
-    /// one is shown, it follows the pointer from entry to entry at once.
+    /// Resting on the entry of a window shows a live picture of it (with
+    /// `taskbar.preview`), resting on an indicator its reading in words;
+    /// once one is shown, the next one follows the pointer at once.
     pub fn on_taskbar_hover(&mut self, bar: usize, x: Option<i32>) {
-        if !self.config.config.taskbar.preview || self.bar_drag.is_some() {
+        if self.bar_drag.is_some() {
             return;
         }
         let hit = x.and_then(|x| {
@@ -1776,14 +1792,19 @@ impl Wm {
                 .find(|s| s.id == bar)
                 .and_then(|s| s.bar.hit_at(x))
         });
+        let pictures = self.config.config.taskbar.preview;
         let target = match hit {
-            Some(BarHit::Task(window) | BarHit::Close(window)) => Some((bar, window)),
+            Some(BarHit::Task(window) | BarHit::Close(window)) if pictures => {
+                Some((bar, Hover::Task(window)))
+            }
+            Some(BarHit::Indicator(kind)) => Some((bar, Hover::Indicator(kind))),
             _ => None,
         };
         if target == self.hover {
             return;
         }
-        let showing = self.preview.as_ref().is_some_and(|p| p.source().is_some());
+        let showing = self.preview.as_ref().is_some_and(|p| p.source().is_some())
+            || self.tooltip.is_visible();
         match target {
             None => self.hide_preview(),
             Some(_) if showing => {
@@ -1797,12 +1818,18 @@ impl Wm {
         }
     }
 
-    /// Shows the picture of the window whose entry the pointer rests on.
+    /// Shows the picture of the window whose entry the pointer rests on,
+    /// or the reading of the indicator.
     fn show_preview(&mut self) {
         self.timers.kill(HOVER_TIMER);
-        let Some((bar, window)) = self.hover else {
+        let Some((bar, hover)) = self.hover else {
             return;
         };
+        let window = match hover {
+            Hover::Task(window) => window,
+            Hover::Indicator(kind) => return self.show_reading(bar, kind),
+        };
+        self.tooltip.hide();
         if self.is_hidden_private(window) {
             return self.hide_preview();
         }
@@ -1825,6 +1852,29 @@ impl Wm {
         }
     }
 
+    /// Shows the reading of indicator `kind` of bar `bar` below it.
+    fn show_reading(&mut self, bar: usize, kind: IndicatorKind) {
+        if let Some(preview) = &mut self.preview {
+            preview.hide();
+        }
+        let text = self
+            .status
+            .iter()
+            .find(|(indicator, _)| indicator.kind() == kind)
+            .map(|(indicator, _)| indicator.describe());
+        let place = self.taskbars.iter().find(|s| s.id == bar).and_then(|slot| {
+            let monitor = self.monitors.iter().find(|m| m.id == slot.monitor)?;
+            Some((slot.bar.indicator_rect(kind)?, monitor.rect, monitor.dpi))
+        });
+        let (Some(text), Some((anchor, bounds, dpi))) = (text, place) else {
+            return self.tooltip.hide();
+        };
+        let background = self.config.config.appearance.zone_color;
+        if let Err(e) = self.tooltip.show(&text, anchor, bounds, dpi, background) {
+            tracing::warn!("Reading not shown: {e:#}");
+        }
+    }
+
     /// Takes the picture away until the pointer rests on an entry again.
     fn hide_preview(&mut self) {
         self.timers.kill(HOVER_TIMER);
@@ -1832,6 +1882,7 @@ impl Wm {
         if let Some(preview) = &mut self.preview {
             preview.hide();
         }
+        self.tooltip.hide();
     }
 
     /// Takes the picture away while the pointer stays where it is, e.g.
@@ -1840,6 +1891,35 @@ impl Wm {
         self.timers.kill(HOVER_TIMER);
         if let Some(preview) = &mut self.preview {
             preview.hide();
+        }
+        self.tooltip.hide();
+    }
+
+    /// While a window is dragged by its entry: its picture below the
+    /// pointer (with `taskbar.preview`), on the monitor the pointer is on.
+    fn show_drag_preview(&mut self, window: Window, x: i32, y: i32) {
+        if !self.config.config.taskbar.preview || self.is_hidden_private(window) {
+            return;
+        }
+        let Some((bounds, dpi)) = self
+            .monitors
+            .iter()
+            .find(|m| m.rect.contains_point(x, y))
+            .map(|m| (m.rect, m.dpi))
+        else {
+            return self.quiet_preview();
+        };
+        if self.preview.is_none() {
+            match Preview::new() {
+                Ok(preview) => self.preview = Some(preview),
+                Err(e) => tracing::warn!("Window preview is not available: {e:#}"),
+            }
+        }
+        // Clear of the pointer, which is about as high as this.
+        let anchor = Rect::new(x - 1, y - scale_px(4, dpi), 2, scale_px(28, dpi));
+        let background = self.config.config.appearance.zone_color;
+        if let Some(preview) = &mut self.preview {
+            preview.show(window, anchor, bounds, dpi, background);
         }
     }
 
@@ -1889,6 +1969,7 @@ impl Wm {
             }
             return;
         }
+        self.show_drag_preview(window, x, y);
         let drag = self.bar_drag.as_mut().expect("set above");
         if drag.drop != drop || drag.mark != mark {
             drag.drop = drop.clone();
@@ -1904,6 +1985,7 @@ impl Wm {
     /// The drag along the task bars is over; nothing is moved.
     pub fn on_taskbar_drag_canceled(&mut self) {
         if self.bar_drag.take().is_some() {
+            self.hide_preview();
             self.hide_zones();
             self.taskbars_dirty = true;
         }
@@ -2606,8 +2688,11 @@ impl Wm {
         }
         self.private_places.remove(&window);
         self.cast_windows.remove(&window);
-        if self.hover.is_some_and(|(_, w)| w == window) {
+        if matches!(self.hover, Some((_, Hover::Task(w))) if w == window) {
             self.hide_preview();
+        }
+        if self.bar_drag.as_ref().is_some_and(|d| d.window == window) {
+            self.on_taskbar_drag_canceled();
         }
         for slot in &mut self.scratch {
             if slot.window == Some(window) {
@@ -6537,6 +6622,12 @@ impl Wm {
         if status != self.status {
             self.status = status;
             self.taskbars_dirty = true;
+            // A reading shown in words follows.
+            if let Some((bar, Hover::Indicator(kind))) = self.hover
+                && self.tooltip.is_visible()
+            {
+                self.show_reading(bar, kind);
+            }
         }
     }
 

@@ -532,7 +532,7 @@ impl SettingsApp {
                 ui,
                 on,
                 "Window preview",
-                "A live picture of the window while the pointer rests on its entry.",
+                "A live picture of the window while the pointer rests on its entry or drags it.",
                 |ui| {
                     ui.checkbox(&mut c.taskbar.preview, "");
                 },

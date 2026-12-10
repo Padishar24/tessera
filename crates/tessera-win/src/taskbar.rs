@@ -198,6 +198,16 @@ impl Indicator {
         }
     }
 
+    /// The reading in words, e.g. for a tooltip: `Processor 7%`.
+    pub fn describe(self) -> String {
+        match self {
+            Self::Battery(b) if b.plugged => format!("Battery {}%, plugged in", b.percent),
+            Self::Battery(b) => format!("Battery {}%", b.percent),
+            Self::Cpu(p) => format!("Processor {p}%"),
+            Self::Memory(p) => format!("Memory {p}% in use"),
+        }
+    }
+
     /// High enough to be marked.
     fn alarming(self) -> bool {
         match self {
@@ -821,6 +831,13 @@ impl TaskBar {
         regions.tasks.get(index).copied().filter(|r| r.width > 0)
     }
 
+    /// Where the indicator of `kind` is on the screen.
+    pub fn indicator_rect(&self, kind: IndicatorKind) -> Option<Rect> {
+        let (bar, regions) = self.shown.as_ref()?;
+        let index = bar.status.iter().position(|(s, _)| s.kind() == kind)?;
+        regions.indicators.get(index).copied().flatten()
+    }
+
     /// Where the power button is on the screen.
     pub fn power_rect(&self) -> Option<Rect> {
         self.shown.as_ref()?.1.power
@@ -831,10 +848,17 @@ impl TaskBar {
         self.window.hwnd()
     }
 
-    /// Shows a menu at a point on the screen and returns the id of the
-    /// chosen entry, see [`menu::popup`]. The bar has the focus afterwards.
+    /// Shows a menu at a point on the screen, in the colours of the bar,
+    /// and returns the id of the chosen entry, see [`menu::popup`]. The bar
+    /// has the focus afterwards.
     pub fn menu(&self, x: i32, y: i32, items: &[menu::Item]) -> Option<u32> {
-        menu::popup(self.window.hwnd(), x, y, items)
+        let (bar, _) = self.shown.as_ref()?;
+        let style = menu::Style {
+            background: bar.background,
+            highlight: bar.highlight,
+            dpi: bar.dpi,
+        };
+        menu::popup(self.window.hwnd(), x, y, items, &style)
     }
 
     fn appbar_data(&self) -> APPBARDATA {
@@ -1966,6 +1990,11 @@ mod tests {
         assert_eq!(Indicator::Memory(90).text(), ("RAM ", "90%".into()));
         let battery = |percent, plugged| Indicator::Battery(Battery { percent, plugged });
         assert_eq!(battery(100, true).text(), ("", "100%".into()));
+        // In words for the tooltip.
+        assert_eq!(battery(76, false).describe(), "Battery 76%");
+        assert_eq!(battery(76, true).describe(), "Battery 76%, plugged in");
+        assert_eq!(Indicator::Cpu(7).describe(), "Processor 7%");
+        assert_eq!(Indicator::Memory(54).describe(), "Memory 54% in use");
         assert!(Indicator::Cpu(95).alarming());
         assert!(!Indicator::Memory(89).alarming());
         assert!(battery(15, false).alarming());
