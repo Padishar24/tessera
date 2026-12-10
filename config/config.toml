@@ -107,6 +107,9 @@ percentages = true
 # monitor (the main display in the Windows display settings); false: on every
 # monitor.
 indicators_primary_only = false
+# A button at the end of each zone's part of the bar that shows how the zone
+# arranges its windows (auto, stack, columns, rows); a click offers the others.
+zone_mode_buttons = false
 
 [drag]
 # Key held while dragging a window to make zones appear:

@@ -428,6 +428,7 @@ edge:
 | Workspaces | With [workspaces](#workspaces) on: number and name of each workspace of the monitor, the one shown framed | Shows that workspace; right-click: *Show*, *Rename…*, *Move to monitor* |
 | Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); the × at its right end or a middle-click closes it; right-click opens its menu |
 | Clock | Date and time | Opens `clock_command`, e.g. a calendar app |
+| Zone mode buttons | With `zone_mode_buttons = true`: at the end of each zone's part, a picture of how the zone arranges its windows (auto, stack, columns, rows) | Opens a menu with the four modes; the chosen one rearranges the zone, like `toggle-stack` does for a stack |
 | Indicators | Charge of the battery (only if there is one), processor load and memory in use; resting the pointer on one shows its reading in percent | Battery: opens the power settings; CPU, RAM: open the Task Manager |
 | Power button | A power symbol | Opens a menu: *Lock*, *Sign out*, *Sleep*, *Hibernate* (if available), *Restart*, *Shut down* |
 

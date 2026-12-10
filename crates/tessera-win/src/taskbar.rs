@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use tessera_core::config::{BarPosition, Color};
 use tessera_core::geometry::{Rect, scale_px};
+use tessera_core::tree::ZoneMode;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::DirectWrite::{
@@ -105,6 +106,17 @@ pub struct SpaceButton {
     pub anchor: Option<i32>,
 }
 
+/// The button that shows how a zone arranges its windows and changes it,
+/// at the right end of the zone's part of the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneButton {
+    /// 0-based index of the zone in its workspace.
+    pub zone: usize,
+    pub mode: ZoneMode,
+    /// The right edge of the zone's segment in screen coordinates.
+    pub right: i32,
+}
+
 /// Part of the bar above a zone (or above zones that lie on top of each
 /// other) with the windows shown there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +154,8 @@ pub struct Bar {
     pub spaces: Vec<SpaceButton>,
     /// From left to right, not overlapping.
     pub segments: Vec<Segment>,
+    /// The buttons of the zones' modes; empty for none.
+    pub zone_buttons: Vec<ZoneButton>,
     /// Date and time as shown; empty for none.
     pub clock: String,
     /// The indicators in order, each with the end of the bar it sits at
@@ -301,6 +315,8 @@ pub enum BarHit {
     Indicator(IndicatorKind),
     /// The power button.
     Power,
+    /// The mode button of the zone with this index.
+    ZoneMode(usize),
 }
 
 /// Square close button at the right end of an entry. Entries too narrow to
@@ -393,6 +409,9 @@ struct Regions {
     desktop_label: Option<Rect>,
     /// One per workspace button.
     spaces: Vec<Rect>,
+    /// One per zone button in the order of [`Bar::zone_buttons`]; empty
+    /// rects if there is no room.
+    zone_buttons: Vec<Rect>,
     /// One per task in the order of [`Bar::tasks`]; empty rects if there is
     /// no room.
     tasks: Vec<Rect>,
@@ -559,6 +578,43 @@ impl Bar {
                 .find(|(anchor, _)| *anchor == segment.left)
                 .map_or(from, |(_, end)| from.max(*end))
         };
+        // The zone buttons at the end of each segment, square; the windows
+        // end before them.
+        let mut zone_buttons = vec![Rect::default(); self.zone_buttons.len()];
+        let mut ends: Vec<i32> = self.zone_buttons.iter().map(|b| b.right).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let mut before_buttons: Vec<(i32, i32)> = Vec::new();
+        for end in ends {
+            let members: Vec<usize> = (0..self.zone_buttons.len())
+                .filter(|&i| self.zone_buttons[i].right == end)
+                .collect();
+            let count = members.len() as i32;
+            let total = count * button + (count - 1) * px(2);
+            let to = end.min(right);
+            let from = to - total;
+            // No room left of them: none.
+            let segment_left = self
+                .segments
+                .iter()
+                .find(|s| s.right == end)
+                .map_or(left, |s| start_of(s).max(left));
+            if from < segment_left {
+                continue;
+            }
+            for (k, &i) in members.iter().enumerate() {
+                let x = from + k as i32 * (button + px(2));
+                zone_buttons[i] = Rect::new(x, top, button, height);
+            }
+            before_buttons.push((end, from - gap));
+        }
+        let end_of = |segment: &Segment| {
+            let to = segment.right.min(right);
+            before_buttons
+                .iter()
+                .find(|(end, _)| *end == segment.right)
+                .map_or(to, |(_, before)| to.min(*before))
+        };
 
         // Room of each segment between desktops and clock. The windows of a
         // segment that has (almost) none there move in with a neighbor.
@@ -566,7 +622,7 @@ impl Bar {
         let mut slots: Vec<(i32, i32, Vec<&Task>)> = Vec::new();
         let mut homeless: Vec<&Task> = Vec::new();
         for segment in self.segments.iter().filter(|s| !s.tasks.is_empty()) {
-            let (from, to) = (start_of(segment), segment.right.min(right));
+            let (from, to) = (start_of(segment), end_of(segment));
             if to - from >= minimum {
                 let mut tasks = std::mem::take(&mut homeless);
                 tasks.extend(&segment.tasks);
@@ -602,6 +658,7 @@ impl Bar {
             desktops,
             desktop_label,
             spaces,
+            zone_buttons,
             tasks,
             clock,
             indicators,
@@ -621,6 +678,9 @@ impl Regions {
         }
         if let Some(i) = self.spaces.iter().position(within) {
             return bar.spaces.get(i).map(|s| BarHit::Space(s.number));
+        }
+        if let Some(i) = self.zone_buttons.iter().position(within) {
+            return bar.zone_buttons.get(i).map(|b| BarHit::ZoneMode(b.zone));
         }
         if self.clock.as_ref().is_some_and(within) {
             return Some(BarHit::Clock);
@@ -831,6 +891,17 @@ impl TaskBar {
         regions.tasks.get(index).copied().filter(|r| r.width > 0)
     }
 
+    /// Where the mode button of zone `zone` is on the screen.
+    pub fn zone_button_rect(&self, zone: usize) -> Option<Rect> {
+        let (bar, regions) = self.shown.as_ref()?;
+        let index = bar.zone_buttons.iter().position(|b| b.zone == zone)?;
+        regions
+            .zone_buttons
+            .get(index)
+            .copied()
+            .filter(|r| r.width > 0)
+    }
+
     /// Where the indicator of `kind` is on the screen.
     pub fn indicator_rect(&self, kind: IndicatorKind) -> Option<Rect> {
         let (bar, regions) = self.shown.as_ref()?;
@@ -1005,6 +1076,14 @@ impl TaskBar {
                     }
                 };
                 p.text(&space.label, *rect, format, white, alpha)?;
+            }
+
+            for (zone, rect) in bar.zone_buttons.iter().zip(&regions.zone_buttons) {
+                if rect.width <= 0 {
+                    continue;
+                }
+                p.fill(*rect, white, 0.08, radius)?;
+                draw_zone_mode(p, *rect, zone.mode, scale, white)?;
             }
 
             // A window looks the same in a stack as elsewhere; only its
@@ -1204,6 +1283,54 @@ impl TaskBar {
         }
         result.map(|()| regions)
     }
+}
+
+/// The picture of a zone mode, centered in `rect`: how the windows of the
+/// zone are arranged.
+fn draw_zone_mode(
+    p: &crate::layered::Painter,
+    rect: Rect,
+    mode: ZoneMode,
+    scale: f32,
+    color: Color,
+) -> windows::core::Result<()> {
+    let size = (14.0 * scale).round() as i32;
+    let (cx, cy) = rect.center();
+    let (x, y) = (cx - size / 2, cy - size / 2);
+    let gap = (2.0 * scale).round().max(1.0) as i32;
+    let line = 1.3 * scale.max(1.0);
+    let radius = 1.5 * scale;
+    let alpha = 0.85;
+    let half = (size - gap) / 2;
+    let third = (size - 2 * gap) / 3;
+    let boxes: Vec<Rect> = match mode {
+        // One window beside two split ones.
+        ZoneMode::Auto => vec![
+            Rect::new(x, y, half, size),
+            Rect::new(x + half + gap, y, size - half - gap, half),
+            Rect::new(
+                x + half + gap,
+                y + half + gap,
+                size - half - gap,
+                size - half - gap,
+            ),
+        ],
+        // Windows behind one another: a frame with a tab row.
+        ZoneMode::Stack => vec![
+            Rect::new(x, y, size, size),
+            Rect::new(x, y, size / 2, size / 4 + 1),
+        ],
+        ZoneMode::Columns => (0..3)
+            .map(|i| Rect::new(x + i * (third + gap), y, third, size))
+            .collect(),
+        ZoneMode::Rows => (0..3)
+            .map(|i| Rect::new(x, y + i * (third + gap), size, third))
+            .collect(),
+    };
+    for b in boxes {
+        p.stroke(b, color, alpha, line, radius)?;
+    }
+    Ok(())
 }
 
 /// A horizontal gauge filled from the left by `percent`.
@@ -1515,6 +1642,7 @@ mod tests {
             desktop_label: None,
             spaces: Vec::new(),
             segments,
+            zone_buttons: Vec::new(),
             clock: "12:00".into(),
             status: Vec::new(),
             power_button: BarPosition::Off,
@@ -1801,6 +1929,39 @@ mod tests {
         assert!(r.tasks[0].right() < 1600);
         assert_eq!(r.hit(&b, r.spaces[2].x + 2), Some(BarHit::Space(2)));
         assert_eq!(r.spot(&b, r.spaces[1].x + 2), Some(Spot::Space(3)));
+    }
+
+    #[test]
+    fn zone_buttons_end_their_zones() {
+        let mut b = bar(
+            2,
+            vec![
+                segment(1000, 1600, vec![task(1, false)]),
+                segment(1600, 2200, vec![task(2, false)]),
+            ],
+        );
+        let button = |zone, mode, right| ZoneButton { zone, mode, right };
+        // Two zones above each other share the second segment.
+        b.zone_buttons = vec![
+            button(0, ZoneMode::Auto, 1600),
+            button(1, ZoneMode::Stack, 2200),
+            button(2, ZoneMode::Rows, 2200),
+        ];
+        let r = b.regions(60, &[], 0, &[]);
+        // Square, at the right end of the first segment, after its windows.
+        assert_eq!(r.zone_buttons[0].right(), 1600);
+        assert_eq!(r.zone_buttons[0].width, r.zone_buttons[0].height);
+        assert!(r.tasks[0].right() < r.zone_buttons[0].x);
+        // The last segment ends at the clock: the buttons before it, side
+        // by side in the order given.
+        let clock = r.clock.unwrap();
+        assert!(r.zone_buttons[2].right() <= clock.x);
+        assert!(r.zone_buttons[1].right() < r.zone_buttons[2].x);
+        assert!(r.tasks[1].right() < r.zone_buttons[1].x);
+        assert_eq!(
+            r.hit(&b, r.zone_buttons[1].x + 2),
+            Some(BarHit::ZoneMode(1))
+        );
     }
 
     #[test]

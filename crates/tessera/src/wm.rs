@@ -44,7 +44,7 @@ use tessera_win::preview::Preview;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
 use tessera_win::taskbar::{
     self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, SpaceButton,
-    SpaceState, Spot, Task, TaskBar, TaskState,
+    SpaceState, Spot, Task, TaskBar, TaskState, ZoneButton,
 };
 use tessera_win::tooltip::Tooltip;
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
@@ -137,6 +137,16 @@ const MENU_SPACE_MONITOR: u32 = 400;
 /// Entries "Move to workspace" of the menu of a task bar entry: the
 /// workspace number from this base.
 const MENU_WINDOW_SPACE: u32 = 1000;
+/// Entries of the menu of a zone mode button, in the order of
+/// [`ZONE_MODES`] from this base.
+const MENU_ZONE_MODE: u32 = 10;
+/// The zone modes as the menu of a zone mode button offers them.
+const ZONE_MODES: [(ZoneMode, &str); 4] = [
+    (ZoneMode::Auto, "Auto"),
+    (ZoneMode::Stack, "Stack"),
+    (ZoneMode::Columns, "Columns"),
+    (ZoneMode::Rows, "Rows"),
+];
 /// A window that appears this long after its scratchpad's program was
 /// started is shown right away.
 const SCRATCHPAD_LAUNCH_WAIT: Duration = Duration::from_secs(30);
@@ -1428,6 +1438,9 @@ impl Wm {
                 }
             }
             (Some(BarHit::Power), MouseButton::Left) => self.power_menu(bar),
+            (Some(BarHit::ZoneMode(zone)), MouseButton::Left | MouseButton::Right) => {
+                self.zone_mode_menu(bar, zone);
+            }
             (Some(BarHit::Indicator(kind)), MouseButton::Left) => {
                 let target = match kind {
                     IndicatorKind::Battery => "ms-settings:powersleep",
@@ -4523,6 +4536,8 @@ impl Wm {
             "Zone mode changed"
         );
         self.apply(&key);
+        // The zone mode buttons show it.
+        self.taskbars_dirty = true;
         Ok(())
     }
 
@@ -6631,6 +6646,69 @@ impl Wm {
         }
     }
 
+    /// The menu of the mode button of zone `zone` on task bar `bar`: the
+    /// zone modes, the current one checked; the chosen one rearranges the
+    /// zone.
+    fn zone_mode_menu(&mut self, bar: usize, zone: usize) {
+        let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
+            return;
+        };
+        let key = (slot.monitor.clone(), self.current_desktop());
+        let Some(current) = self
+            .workspaces
+            .get(&key)
+            .and_then(|ws| ws.zones().get(zone))
+            .map(|z| z.mode)
+        else {
+            return;
+        };
+        let items: Vec<MenuItem> = ZONE_MODES
+            .iter()
+            .enumerate()
+            .map(|(i, (mode, label))| MenuItem::Entry {
+                id: MENU_ZONE_MODE + i as u32,
+                label: (*label).into(),
+                checked: *mode == current,
+                enabled: true,
+            })
+            .collect();
+        let (x, y) = slot
+            .bar
+            .zone_button_rect(zone)
+            .map_or_else(position::cursor_pos, |r| (r.x, r.bottom()));
+        let previous = position::foreground();
+        let chosen = slot.bar.menu(x, y, &items);
+        let mode = chosen
+            .and_then(|id| id.checked_sub(MENU_ZONE_MODE))
+            .and_then(|i| ZONE_MODES.get(i as usize))
+            .map(|(mode, _)| *mode);
+        if let Some(mode) = mode
+            && mode != current
+            && let Some(ws) = self.workspaces.get_mut(&key)
+            && zone < ws.zones().len()
+        {
+            // The window that had the focus stays in front, if it is there.
+            let keep = previous
+                .map(|w| w.id())
+                .filter(|id| ws.zone_of(*id) == Some(zone))
+                .or_else(|| ws.zones()[zone].tree.windows().first().copied());
+            ws.set_zone_mode(zone, mode, keep);
+            tracing::info!(monitor = key.0, zone = zone + 1, ?mode, "Zone mode changed");
+            self.apply(&key);
+        }
+        // The task bar took the focus for its menu.
+        match previous.filter(|w| w.exists() && !w.is_minimized() && !is_own_window(*w)) {
+            Some(window) => {
+                position::focus(window);
+            }
+            None if position::foreground().is_some_and(is_own_window) => {
+                position::focus_shell();
+            }
+            None => {}
+        }
+        self.taskbars_dirty = true;
+    }
+
     /// The power menu of the power button of a task bar: lock, sign out,
     /// sleep, hibernate, restart, shut down. Only carried out once chosen
     /// from the menu.
@@ -6789,6 +6867,26 @@ impl Wm {
                         segments[i].tasks.push(task);
                     }
                 }
+                // Optionally a mode button at the end of each zone's part.
+                let zone_buttons = match ws {
+                    Some(ws) if config.taskbar.zone_mode_buttons => ws
+                        .zones()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(zone, z)| {
+                            let right = segments
+                                .iter()
+                                .find(|s| (s.left..s.right).contains(&z.rect.x))?
+                                .right;
+                            Some(ZoneButton {
+                                zone,
+                                mode: z.mode,
+                                right,
+                            })
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 // Optionally only the primary monitor shows the indicators
                 // and the power button.
                 let extras = !config.taskbar.indicators_primary_only
@@ -6808,6 +6906,7 @@ impl Wm {
                         primary.is_some_and(|p| p.id == monitor.id),
                     ),
                     segments,
+                    zone_buttons,
                     clock: clock.clone(),
                     status: if extras {
                         self.status.clone()

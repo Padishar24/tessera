@@ -202,6 +202,10 @@ pub struct TaskBar {
     /// The indicators and the power button only on the task bar of the
     /// primary monitor; the other task bars leave them out.
     pub indicators_primary_only: bool,
+    /// A button at the end of each zone's part of the bar that shows how
+    /// the zone arranges its windows (auto, stack, columns, rows); a click
+    /// offers the others.
+    pub zone_mode_buttons: bool,
 }
 
 /// Where an indicator or the power button of the task bar sits.
@@ -241,6 +245,7 @@ impl Default for TaskBar {
             power_button: BarPosition::Right,
             percentages: true,
             indicators_primary_only: false,
+            zone_mode_buttons: false,
         }
     }
 }

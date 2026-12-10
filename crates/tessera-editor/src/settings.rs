@@ -549,6 +549,17 @@ impl SettingsApp {
             row_if(
                 ui,
                 on,
+                "Zone mode buttons",
+                "A button at the end of each zone's part of the bar that shows how the \
+                 zone arranges its windows (auto, stack, columns, rows); a click offers \
+                 the others.",
+                |ui| {
+                    ui.checkbox(&mut c.taskbar.zone_mode_buttons, "");
+                },
+            );
+            row_if(
+                ui,
+                on,
                 "Attention marks",
                 "Marks windows that ask for attention (their button in the Windows \
                  taskbar flashes) until they get the focus.",
