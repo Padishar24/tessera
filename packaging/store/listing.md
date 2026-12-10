@@ -69,12 +69,11 @@ It was developed with AI assistance (Anthropic's Claude), directed and tested by
 
 > Update for every submission, e.g. from CHANGELOG.md.
 
-New app launcher (Win+Alt+R): start apps or switch to any open window by its title.
-Win+Alt+Backspace jumps back to the window you used before.
-Settings and keyboard shortcuts windows reorganized into pages.
-Task bar indicators can be shown on the primary monitor only.
-Fixed: recording a shortcut with "Press the keys"; the right window now returns when the front
-window of a stack closes.
+Workspaces (optional, in the settings): numbered workspaces per monitor, Win+Alt+1..9 shows one, Win+Alt+Shift+1..9 moves a window there.
+Workspace buttons in the task bar: click to show, right-click to rename or move to another monitor, drop a window on them.
+Zones no longer split endlessly: windows that do not fit join an overflow stack that spreads out again when there is room.
+Windows get the room their programs need, e.g. Outlook's minimum height.
+A stack that shares its zone with other tiles has its own tab bar.
 
 ## Product features
 

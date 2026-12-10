@@ -1,18 +1,28 @@
 # Changelog
 
-## Unreleased
+## 1.14.24 – 2026-12-10
 
 **New**
-- **Workspaces** (optional, `workspaces = true` in `[general]` or in the settings window): every
-  monitor can hold several numbered workspaces (layout, zones and windows), one shown and the
-  others hidden with their windows minimized. `Win+Alt+1..9` (action `workspace N`) shows one,
-  `Win+Alt+Shift+1..9` (`move-to-workspace N`) moves the focused window there,
-  `Win+Ctrl+Alt+Arrows` (`move-workspace`) moves the workspace to another monitor; switched on,
-  they take these keys unless bound to something else, and `move-to-zone N` goes from
-  `Win+Alt+N` to `Win+Ctrl+N`. The numbers count across monitors and desktops. Workspaces can be
-  named, have buttons on the task bar (click, rename, drop a window on them), are found in the
-  launcher with `#`, and are kept across restarts. With them on, the task bar shows the
-  current desktop as a label (`D1`, `D2`, …) instead of the desktop buttons.
+- **Workspaces** (optional: `workspaces = true` under `[general]`, or *Workspaces* in the
+  settings window): every monitor can hold several numbered workspaces (layout, zones and
+  windows), one shown and the others hidden with their windows minimized. `Win+Alt+1..9`
+  (`workspace N`) shows one, `Win+Alt+Shift+1..9` (`move-to-workspace N`) moves the focused
+  window there, `Win+Ctrl+Alt+Arrows` (`move-workspace`) moves the workspace to another monitor.
+  Switched on, workspaces take these keys unless they are bound to something else;
+  `move-to-zone N` then goes from `Win+Alt+N` to `Win+Ctrl+N`. The numbers count across monitors
+  and desktops. Workspaces can be named, have buttons on the task bar (click, rename, drop a
+  window on them), are found in the launcher with `#`, and are kept across restarts. The task
+  bar then shows the current desktop as a label (`D1`, `D2`, …) instead of the desktop buttons.
+- **Overflow stacks**: a zone no longer splits its tiles endlessly. A window that would make a
+  tile smaller than 400×300 (`min_tile_width` / `min_tile_height` under `[general]`, also in the
+  settings window) or smaller than its program allows joins the zone's overflow stack, which
+  spreads out again when there is room. Overflow stacks are kept across restarts.
+- A stack that shares its zone with other tiles has its own tab bar in the task bar.
+
+**Changed**
+- Tiles are no longer always split in halves: a window keeps the room its program needs (e.g.
+  Outlook's minimum height). Restored arrangements and shrinking zones are repaired the same way,
+  and resizing tiles stops at a program's minimum.
 
 ## 1.13.24 – 2026-12-09
 
