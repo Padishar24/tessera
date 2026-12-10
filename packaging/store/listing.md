@@ -69,11 +69,11 @@ It was developed with AI assistance (Anthropic's Claude), directed and tested by
 
 > Update for every submission, e.g. from CHANGELOG.md.
 
-Workspaces (optional, in the settings): numbered workspaces per monitor, Win+Alt+1..9 shows one, Win+Alt+Shift+1..9 moves a window there.
-Workspace buttons in the task bar: click to show, right-click to rename or move to another monitor, drop a window on them.
-Zones no longer split endlessly: windows that do not fit join an overflow stack that spreads out again when there is room.
-Windows get the room their programs need, e.g. Outlook's minimum height.
-A stack that shares its zone with other tiles has its own tab bar.
+Workspaces as groups in zones (optional, in the settings): every zone shows one named group of windows; show, pull and move groups between zones with the workspace keys.
+Win+Ctrl+1..9 pulls a workspace to the monitor you are working on.
+Task bar menus in Tessera's colours, with "Move to workspace" for a window.
+Optional zone mode buttons in the task bar: see and change how each zone arranges its windows.
+Readings of the task bar indicators on hover; a live picture of a window while you drag its entry.
 
 ## Product features
 

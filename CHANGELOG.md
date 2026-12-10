@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.15.24 – 2026-12-10
+
+**New**
+- **Workspaces as groups in zones** (optional: `workspace_mode = "zone"` under `[general]`, or
+  *Workspace is: A group in a zone* in the settings window): a workspace becomes a named group
+  of windows in one zone instead of a whole monitor. Every monitor keeps its layout; every zone
+  shows one group and holds more that are hidden, their windows minimized. The workspace keys
+  act on zones: `Win+Alt+N` shows a group in its zone, `Win+Ctrl+N` pulls it into the zone you
+  are working in, `Win+Alt+Shift+N` moves a window into it, `Win+Ctrl+Alt+Arrows` moves it to
+  the neighbouring zone, also on the next monitor. The task bar shows the group buttons at the
+  start of each zone's part, with *Move to zone* in their menu; the launcher's `#` offers a move
+  to each zone.
+- **Pull a workspace** (`Win+Ctrl+1..9`, action `pull-workspace N`): shows workspace N on the
+  monitor you are working on, wherever it is now; the monitor it leaves gets back the workspace
+  hidden there last.
+- The menu of a window's task bar entry has **Move to workspace**, with every workspace and a
+  new one.
+- **Zone mode buttons** (optional: `zone_mode_buttons = true` under `[taskbar]`): a button at
+  the end of each zone's part of the task bar shows how the zone arranges its windows (auto,
+  stack, columns, rows); a click offers the others.
+- Resting the pointer on a task bar indicator shows its reading, e.g. "Processor 7%" or
+  "Battery 76%, plugged in", also when the bar shows pictures only.
+- While a window is dragged by its task bar entry, its live picture follows the pointer.
+
+**Changed**
+- The task bar's menus are drawn in its colours (`zone_color`, `zone_highlight_color`) instead
+  of Windows' light ones.
+- With workspaces on, `move-to-zone N` goes to `Win+Ctrl+Shift+1..9` (it was `Win+Ctrl+1..9`,
+  which is now `pull-workspace N`).
+- Changing a zone's mode by key redraws the task bar right away.
+
 ## 1.14.24 – 2026-12-10
 
 **New**
