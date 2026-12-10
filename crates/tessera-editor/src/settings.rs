@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use eframe::egui::{self, Color32};
 use tessera_core::config::{
     AutoApply, BarPosition, Color, Config, Displays, DragModifier, Memory, MonitorConfig, TaskBar,
+    WorkspaceMode,
 };
 use tessera_core::geometry::Rect;
 use tessera_core::ipc::{Request, Response};
@@ -357,6 +358,30 @@ impl SettingsApp {
                  a button per workspace and the desktop as a label.",
                 |ui| {
                     ui.checkbox(&mut c.general.workspaces, "");
+                },
+            );
+            row(
+                ui,
+                "Workspace is",
+                "Monitor: a workspace is a monitor's layout with its zones and windows, \
+                 and every monitor shows one. Zone: a workspace is a group of windows in \
+                 one zone, and every zone shows one; the keys then show, pull and move \
+                 groups between zones (Win+Ctrl+Alt+arrow: to the neighbouring zone).",
+                |ui| {
+                    ui.add_enabled_ui(c.general.workspaces, |ui| {
+                        egui::ComboBox::from_id_salt("workspace_mode")
+                            .selected_text(workspace_mode_label(c.general.workspace_mode))
+                            .width(CONTROL_WIDTH)
+                            .show_ui(ui, |ui| {
+                                for mode in [WorkspaceMode::Monitor, WorkspaceMode::Zone] {
+                                    ui.selectable_value(
+                                        &mut c.general.workspace_mode,
+                                        mode,
+                                        workspace_mode_label(mode),
+                                    );
+                                }
+                            });
+                    });
                 },
             );
         });
@@ -1165,6 +1190,13 @@ fn position(ui: &mut egui::Ui, value: &mut BarPosition) {
         if ui.add(button).clicked() {
             *value = at;
         }
+    }
+}
+
+fn workspace_mode_label(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::Monitor => "A monitor's layout",
+        WorkspaceMode::Zone => "A group in a zone",
     }
 }
 

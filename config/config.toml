@@ -29,6 +29,11 @@ explorer_tabs = false
 #   Win+Alt+Shift+N  moves the window to workspace N
 #   Win+Ctrl+Alt+←↑→↓ moves the workspace to the monitor in that direction
 workspaces = false
+# What a workspace is: "monitor" (a monitor's layout with its zones and
+# windows; every monitor shows one) or "zone" (a group of windows in one zone;
+# every zone shows one, and the keys above show, pull and move groups between
+# zones: Win+Ctrl+Alt+←↑→↓ to the neighbouring zone).
+workspace_mode = "monitor"
 # Tile windows and show the task bar also on a screen that is cast via
 # Miracast (Win+K, extended). Off: Tessera leaves it alone.
 miracast_screens = false

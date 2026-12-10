@@ -193,6 +193,33 @@ keeps its private windows hidden.
 Switched off again, the hidden workspaces are given up and their windows restored, each tiled on
 the monitor it comes up on.
 
+#### Workspaces as groups in zones
+
+With `workspace_mode = "zone"` in `[general]` (or *Workspace is: A group in a zone* in the
+settings window) a workspace is a named group of windows in **one zone** instead of a whole
+monitor. Every monitor keeps its layout; every zone shows one group, and holds more that are
+hidden meanwhile, with their windows minimized. A group keeps its arrangement and its zone mode
+(stack, columns, …) when it moves to another zone.
+
+The keys stay the same and act on zones:
+
+| Shortcut | Action | Effect in zone mode |
+|---|---|---|
+| `Win+Alt+1..9` | `workspace N` | Show group *n* in its zone (the focus goes there). If it does not exist yet, it is made in the zone you are working in; from another desktop, or from a monitor that is gone, it comes to that zone |
+| `Win+Ctrl+1..9` | `pull-workspace N` | Show group *n* in the zone you are working in, wherever it is now. The zone it leaves gets back the group hidden there last |
+| `Win+Alt+Shift+1..9` | `move-to-workspace N` | Move the focused window into group *n*: into its zone if it is shown, minimized with it if it is hidden |
+| `Win+Ctrl+Alt+Arrows` | `move-workspace left/right/up/down` | Move the group you are working in to the next zone in that direction, also on the next monitor. The group shown there is hidden; the zone it left gets back the group hidden there last |
+
+A zone gets its number when its first window arrives. The zone you are working in is that of
+the focused window, otherwise the one under the mouse pointer. If a layout with fewer zones is
+chosen, the groups of the zones that are gone are hidden; shown again, they go into the last
+zone.
+
+On the task bar, every zone's part starts with the buttons of its groups; the menu of a button
+moves the group to another zone (*Move to zone*). The launcher's `#` entries move a group to
+each zone. Changing the mode gives up the hidden workspaces of the other mode and restores
+their windows, as switching workspaces off does.
+
 ### Window hints
 
 `Win+Alt+W` (action `hint`) puts a badge with one or two letters in the middle of every
@@ -418,8 +445,10 @@ entries of a stack goes through its windows (this needs the Windows setting *Scr
 windows when hovering over them*, which is on by default).
 
 **Menu.** A right-click on an entry offers: *Float* or *Tile*, *Move to desktop* (also to a
-new one), *Move to monitor* and *Close*. A minimized window can be closed and sent to another
-desktop this way, but not rearranged.
+new one), *Move to monitor*, with [workspaces](#workspaces) on *Move to workspace* (also to a
+new one, like `move-to-workspace N`; into a hidden one the window is minimized) and *Close*. A
+minimized window can be closed and sent to another desktop or workspace this way, but not
+rearranged.
 
 **Preview.** While the pointer rests on an entry, a live picture of that window appears below
 it, also for windows hidden in a stack and minimized ones. Once it is there, it follows the

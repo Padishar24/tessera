@@ -98,6 +98,11 @@ pub struct SpaceButton {
     /// Number and name, e.g. `3: Mail`.
     pub label: String,
     pub state: SpaceState,
+    /// For a group of windows in a zone (workspace mode "zone"): the left
+    /// edge of the zone's segment in screen coordinates, where the button
+    /// goes, before the windows of the segment. `None`: after the desktop
+    /// buttons.
+    pub anchor: Option<i32>,
 }
 
 /// Part of the bar above a zone (or above zones that lie on top of each
@@ -465,15 +470,23 @@ impl Bar {
             left += width + gap;
             rect
         });
-        // The workspaces: as wide as their labels, at least square.
-        let mut spaces = Vec::with_capacity(self.spaces.len());
-        for (i, _) in self.spaces.iter().enumerate() {
+        // The workspaces: as wide as their labels, at least square. Those
+        // of zones are placed below, at their segments.
+        let space_width = |i: usize| {
             let text = space_widths.get(i).copied().unwrap_or(0);
-            let width = (text + 2 * px(8)).max(desktop_width);
-            spaces.push(Rect::new(left, top, width, height));
-            left += width + px(2);
+            (text + 2 * px(8)).max(desktop_width)
+        };
+        let mut spaces = vec![Rect::default(); self.spaces.len()];
+        let mut unanchored = false;
+        for (i, space) in self.spaces.iter().enumerate() {
+            if space.anchor.is_none() {
+                let width = space_width(i);
+                spaces[i] = Rect::new(left, top, width, height);
+                left += width + px(2);
+                unanchored = true;
+            }
         }
-        if !self.spaces.is_empty() {
+        if unanchored {
             left += gap;
         }
 
@@ -508,13 +521,42 @@ impl Bar {
             right -= gap;
         }
 
+        // The buttons of the groups of each zone at the start of its
+        // segment (as far as there is room); the windows follow them.
+        let mut anchored: Vec<i32> = self.spaces.iter().filter_map(|s| s.anchor).collect();
+        anchored.sort_unstable();
+        anchored.dedup();
+        let mut after_buttons: Vec<(i32, i32)> = Vec::new();
+        for anchor in anchored {
+            let mut x = anchor.max(left);
+            for (i, space) in self.spaces.iter().enumerate() {
+                if space.anchor != Some(anchor) {
+                    continue;
+                }
+                let width = space_width(i);
+                if x + width > right {
+                    break;
+                }
+                spaces[i] = Rect::new(x, top, width, height);
+                x += width + px(2);
+            }
+            after_buttons.push((anchor, x + gap - px(2)));
+        }
+        let start_of = |segment: &Segment| {
+            let from = segment.left.max(left);
+            after_buttons
+                .iter()
+                .find(|(anchor, _)| *anchor == segment.left)
+                .map_or(from, |(_, end)| from.max(*end))
+        };
+
         // Room of each segment between desktops and clock. The windows of a
         // segment that has (almost) none there move in with a neighbor.
         let minimum = px(48);
         let mut slots: Vec<(i32, i32, Vec<&Task>)> = Vec::new();
         let mut homeless: Vec<&Task> = Vec::new();
         for segment in self.segments.iter().filter(|s| !s.tasks.is_empty()) {
-            let (from, to) = (segment.left.max(left), segment.right.min(right));
+            let (from, to) = (start_of(segment), segment.right.min(right));
             if to - from >= minimum {
                 let mut tasks = std::mem::take(&mut homeless);
                 tasks.extend(&segment.tasks);
@@ -923,6 +965,10 @@ impl TaskBar {
             }
 
             for (space, rect) in bar.spaces.iter().zip(&regions.spaces) {
+                // No room for it.
+                if rect.width <= 0 {
+                    continue;
+                }
                 let (format, alpha) = match space.state {
                     SpaceState::Shown => {
                         p.fill(*rect, white, 0.22, radius)?;
@@ -1677,11 +1723,13 @@ mod tests {
                 number: 1,
                 label: "1".into(),
                 state: SpaceState::Shown,
+                anchor: None,
             },
             SpaceButton {
                 number: 4,
                 label: "4: Mail".into(),
                 state: SpaceState::Hidden,
+                anchor: None,
             },
         ];
         let r = b.regions(60, &[], 0, &[7, 50]);
@@ -1697,6 +1745,41 @@ mod tests {
     }
 
     #[test]
+    fn group_buttons_sit_at_the_start_of_their_zones() {
+        let mut b = bar(
+            2,
+            vec![
+                segment(1000, 1600, vec![task(1, false)]),
+                segment(1600, 2200, vec![task(2, false)]),
+            ],
+        );
+        let button = |number: u32, state, anchor| SpaceButton {
+            number,
+            label: number.to_string(),
+            state,
+            anchor,
+        };
+        b.spaces = vec![
+            button(1, SpaceState::Shown, Some(1000)),
+            button(3, SpaceState::Hidden, Some(1000)),
+            button(2, SpaceState::Shown, Some(1600)),
+            button(9, SpaceState::Hidden, None),
+        ];
+        let r = b.regions(60, &[], 0, &[7, 7, 7, 7]);
+        // The one without a zone after the desktops, the others at their
+        // zones, before the windows there.
+        assert!(r.spaces[3].x > r.desktops[1].right());
+        assert!(r.spaces[0].x > r.spaces[3].right());
+        assert!(r.spaces[1].x > r.spaces[0].right());
+        assert!(r.tasks[0].x > r.spaces[1].right());
+        assert_eq!(r.spaces[2].x, 1600);
+        assert!(r.tasks[1].x > r.spaces[2].right());
+        assert!(r.tasks[0].right() < 1600);
+        assert_eq!(r.hit(&b, r.spaces[2].x + 2), Some(BarHit::Space(2)));
+        assert_eq!(r.spot(&b, r.spaces[1].x + 2), Some(Spot::Space(3)));
+    }
+
+    #[test]
     fn with_workspaces_the_desktop_is_a_label_only() {
         let mut b = bar(0, vec![segment(1000, 2200, vec![task(1, false)])]);
         b.desktop_label = Some("D2".into());
@@ -1704,6 +1787,7 @@ mod tests {
             number: 3,
             label: "3".into(),
             state: SpaceState::Shown,
+            anchor: None,
         }];
         let r = b.regions(60, &[], 40, &[7]);
         let label = r.desktop_label.expect("label");

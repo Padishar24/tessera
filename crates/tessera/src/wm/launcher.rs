@@ -101,6 +101,8 @@ struct SpaceInfo {
     /// Where it is: monitor identifier, the virtual desktop (1-based,
     /// `None` for the current one), and whether it is shown there.
     monitor: String,
+    /// The zone (0-based) of a group of windows (workspace mode "zone").
+    zone: Option<usize>,
     other_desktop: Option<usize>,
     shown: bool,
     windows: usize,
@@ -119,10 +121,12 @@ enum Entry {
     },
     /// Show the workspace with this number.
     Space(u32),
-    /// Move the workspace with this number to a monitor and show it there.
+    /// Move the workspace with this number to a monitor (and, for a group
+    /// of windows, to a zone of it) and show it there.
     MoveSpace {
         number: u32,
         monitor: String,
+        zone: Option<usize>,
     },
     /// Give the workspace with this number the typed name.
     Rename(u32),
@@ -289,14 +293,23 @@ impl Wm {
     pub(super) fn open_rename(&mut self, number: u32, monitor: &str) -> Result<(), String> {
         self.end_launcher(false);
         self.end_hints();
-        let name = self
-            .shown_at(number)
-            .and_then(|key| self.workspaces.get(&key))
-            .or_else(|| self.spaces.get(number).map(|h| &h.workspace))
-            .ok_or_else(|| format!("workspace {number} does not exist"))?
-            .name
-            .clone()
-            .unwrap_or_default();
+        let name = match self.shown_place(number) {
+            Some((key, zone)) => {
+                let ws = &self.workspaces[&key];
+                match zone {
+                    Some(zone) => ws.group(zone).and_then(|g| g.name.clone()),
+                    None => ws.name.clone(),
+                }
+            }
+            None => self
+                .spaces
+                .get(number)
+                .ok_or_else(|| format!("workspace {number} does not exist"))?
+                .workspace
+                .name
+                .clone(),
+        }
+        .unwrap_or_default();
         let anchor = self
             .monitors
             .iter()
@@ -346,20 +359,45 @@ impl Wm {
                 number: ws.number,
                 label: ws.label(),
                 monitor: monitor.clone(),
+                zone: None,
                 other_desktop: other_desktop(desktop),
                 shown,
                 windows: ws.windows().len(),
                 named: ws.name.is_some(),
             };
-        let mut infos: Vec<SpaceInfo> = self
+        // Workspace mode "zone": the groups shown in the zones.
+        let groups = self
+            .shown_groups()
+            .map(|((monitor, desktop), zone, group)| {
+                let windows = self.workspaces[&(monitor.clone(), desktop.clone())].zones()[zone]
+                    .tree
+                    .windows()
+                    .len();
+                SpaceInfo {
+                    number: group.number,
+                    label: match &group.name {
+                        Some(name) => format!("{}: {name}", group.number),
+                        None => group.number.to_string(),
+                    },
+                    monitor: monitor.clone(),
+                    zone: Some(zone),
+                    other_desktop: other_desktop(desktop),
+                    shown: true,
+                    windows,
+                    named: group.name.is_some(),
+                }
+            });
+        let monitors = self
             .workspaces
             .iter()
-            .map(|(key, ws)| info(key, ws, true))
-            .chain(
-                self.spaces
-                    .iter()
-                    .map(|h| info(&h.location, &h.workspace, false)),
-            )
+            .filter(|_| !self.zone_mode())
+            .map(|(key, ws)| info(key, ws, true));
+        let mut infos: Vec<SpaceInfo> = monitors
+            .chain(groups)
+            .chain(self.spaces.iter().map(|h| SpaceInfo {
+                zone: h.zone,
+                ..info(&h.location, &h.workspace, false)
+            }))
             // Empty ones of other desktops are of no use here.
             .filter(|i| i.other_desktop.is_none() || i.windows > 0 || i.named)
             .collect();
@@ -503,6 +541,24 @@ impl Wm {
             .map(|m| (m.rect.x, m.rect.y, m.id.clone()))
             .collect();
         monitors.sort();
+        // The places a workspace can move to: monitors, or in workspace
+        // mode "zone" the zones of each.
+        let current = self.current_desktop();
+        let places: Vec<(String, Option<usize>)> = monitors
+            .iter()
+            .flat_map(|(_, _, m)| {
+                let zones = if self.zone_mode() {
+                    let count = self
+                        .workspaces
+                        .get(&(m.clone(), current.clone()))
+                        .map_or(1, |ws| ws.zones().len());
+                    (0..count).map(Some).collect()
+                } else {
+                    vec![None]
+                };
+                zones.into_iter().map(move |zone| (m.clone(), zone))
+            })
+            .collect();
         let launcher = &mut self.launcher;
         let Some(session) = &mut launcher.session else {
             return;
@@ -517,12 +573,18 @@ impl Wm {
             // Each workspace, and after them the moves to other monitors.
             let shows = spaces.iter().map(|i| Entry::Space(i.number));
             let moves = spaces.iter().flat_map(|i| {
-                monitors
+                places
                     .iter()
-                    .filter(|(_, _, m)| !(i.shown && i.other_desktop.is_none() && *m == i.monitor))
-                    .map(|(_, _, m)| Entry::MoveSpace {
+                    .filter(|(m, zone)| {
+                        !(i.shown
+                            && i.other_desktop.is_none()
+                            && *m == i.monitor
+                            && *zone == i.zone)
+                    })
+                    .map(|(m, zone)| Entry::MoveSpace {
                         number: i.number,
                         monitor: m.clone(),
+                        zone: *zone,
                     })
             });
             session.results = shows.chain(moves).take(search::MAX_RESULTS).collect();
@@ -584,6 +646,10 @@ impl Wm {
                 |m| m.name.clone(),
             )
         };
+        let place_label = |id: &str, zone: Option<usize>| match zone {
+            Some(zone) => format!("{}, zone {}", monitor_label(id), zone + 1),
+            None => monitor_label(id),
+        };
         // Title and detail of the rows about workspaces.
         let space_texts: Vec<Option<(String, String)>> = self
             .launcher
@@ -596,17 +662,11 @@ impl Wm {
                     .map(|entry| match entry {
                         Entry::Space(number) => {
                             let info = infos.get(number)?;
+                            let at = place_label(&info.monitor, info.zone);
                             let place = match (info.other_desktop, info.shown) {
-                                (Some(desktop), _) => format!(
-                                    "On desktop {desktop}, {}",
-                                    monitor_label(&info.monitor)
-                                ),
-                                (None, true) => {
-                                    format!("Shown on {}", monitor_label(&info.monitor))
-                                }
-                                (None, false) => {
-                                    format!("Hidden on {}", monitor_label(&info.monitor))
-                                }
+                                (Some(desktop), _) => format!("On desktop {desktop}, {at}"),
+                                (None, true) => format!("Shown on {at}"),
+                                (None, false) => format!("Hidden on {at}"),
                             };
                             Some((
                                 format!("Workspace {}", info.label),
@@ -617,13 +677,17 @@ impl Wm {
                                 ),
                             ))
                         }
-                        Entry::MoveSpace { number, monitor } => {
+                        Entry::MoveSpace {
+                            number,
+                            monitor,
+                            zone,
+                        } => {
                             let info = infos.get(number)?;
                             Some((
                                 format!(
                                     "Move workspace {} to {}",
                                     info.label,
-                                    monitor_label(monitor)
+                                    place_label(monitor, *zone)
                                 ),
                                 "Shown there".into(),
                             ))
@@ -886,9 +950,17 @@ impl Wm {
                     tracing::warn!("{e}");
                 }
             }
-            Entry::MoveSpace { number, monitor } => {
+            Entry::MoveSpace {
+                number,
+                monitor,
+                zone,
+            } => {
                 self.end_launcher(false);
-                if let Err(e) = self.move_space_to_monitor(number, &monitor) {
+                let moved = match zone {
+                    Some(zone) => self.move_group_to_zone(number, &monitor, zone),
+                    None => self.move_space_to_monitor(number, &monitor),
+                };
+                if let Err(e) = moved {
                     tracing::warn!("{e}");
                 }
             }

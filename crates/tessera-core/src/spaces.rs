@@ -6,6 +6,11 @@
 //! The workspaces that are shown are kept by the window manager, one per
 //! monitor and desktop. The hidden ones are kept here, each with the
 //! monitor and desktop it was last shown on; their windows are minimized.
+//!
+//! In workspace mode "zone" a workspace is a group of windows in one zone
+//! of a monitor instead: every zone shows one. The groups that are shown
+//! are tags on the zones of the monitor's workspace; a hidden one is kept
+//! here as a workspace of one zone, with the zone it was last shown in.
 
 use crate::tree::WindowId;
 use crate::workspace::Workspace;
@@ -21,6 +26,9 @@ pub const MAX_NAME: usize = 40;
 pub struct HiddenSpace {
     /// Where it was last shown.
     pub location: Location,
+    /// The zone it was last shown in (0-based), for a group of windows
+    /// (workspace mode "zone"); `None` for a monitor's workspace.
+    pub zone: Option<usize>,
     pub workspace: Workspace,
     /// When it was hidden: the higher, the more recently.
     order: u64,
@@ -56,6 +64,12 @@ impl Spaces {
     /// Hides `workspace`, which was shown at `location`. One that is kept
     /// under its number already is replaced.
     pub fn hide(&mut self, location: Location, workspace: Workspace) {
+        self.hide_in(location, None, workspace);
+    }
+
+    /// Hides `workspace`, which was shown at `location` and, for a group
+    /// of windows, in `zone`.
+    pub fn hide_in(&mut self, location: Location, zone: Option<usize>, workspace: Workspace) {
         self.hidden.retain(|h| h.number() != workspace.number);
         self.next_order += 1;
         let at = self
@@ -67,6 +81,7 @@ impl Spaces {
             at,
             HiddenSpace {
                 location,
+                zone,
                 workspace,
                 order: self.next_order,
             },
@@ -110,9 +125,15 @@ impl Spaces {
     /// The workspace hidden most recently at `location`: the one that comes
     /// back there when the workspace shown there leaves.
     pub fn latest_at(&self, location: &Location) -> Option<u32> {
+        self.latest_in(location, None)
+    }
+
+    /// The group hidden most recently in zone `zone` at `location` (or,
+    /// with `None`, the monitor's workspace; see [`latest_at`](Self::latest_at)).
+    pub fn latest_in(&self, location: &Location, zone: Option<usize>) -> Option<u32> {
         self.hidden
             .iter()
-            .filter(|h| h.location == *location)
+            .filter(|h| h.location == *location && h.zone == zone)
             .max_by_key(|h| h.order)
             .map(HiddenSpace::number)
     }
@@ -241,6 +262,22 @@ mod tests {
         assert_eq!(spaces.latest_at(&at("A", "d2")), None);
         spaces.take(5);
         assert_eq!(spaces.latest_at(&at("A", "d1")), Some(2));
+    }
+
+    #[test]
+    fn groups_come_back_per_zone() {
+        let mut spaces = Spaces::default();
+        spaces.hide_in(at("A", "d1"), Some(0), space(2, &[1]));
+        spaces.hide_in(at("A", "d1"), Some(1), space(5, &[2]));
+        spaces.hide_in(at("A", "d1"), Some(0), space(7, &[3]));
+        assert_eq!(spaces.latest_in(&at("A", "d1"), Some(0)), Some(7));
+        assert_eq!(spaces.latest_in(&at("A", "d1"), Some(1)), Some(5));
+        assert_eq!(spaces.latest_in(&at("A", "d1"), Some(2)), None);
+        // A monitor's workspace is not a group in a zone.
+        assert_eq!(spaces.latest_at(&at("A", "d1")), None);
+        spaces.take(7);
+        assert_eq!(spaces.latest_in(&at("A", "d1"), Some(0)), Some(2));
+        assert_eq!(spaces.get(5).expect("hidden").zone, Some(1));
     }
 
     #[test]

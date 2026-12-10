@@ -18,6 +18,54 @@ pub struct Zone {
     /// The tree as it was before windows were taken out for a while (see
     /// [`Workspace::take_out`]).
     remembered: Option<Tree>,
+    /// The workspace shown in this zone, in workspace mode "zone".
+    pub group: Option<GroupTag>,
+}
+
+/// A workspace that is a group of windows in one zone (workspace mode
+/// "zone"): its number and name while it is shown there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupTag {
+    pub number: u32,
+    pub name: Option<String>,
+    /// The window of the group that had the focus last.
+    pub last_focus: Option<WindowId>,
+}
+
+impl GroupTag {
+    pub fn new(number: u32) -> Self {
+        Self {
+            number,
+            name: None,
+            last_focus: None,
+        }
+    }
+}
+
+/// Everything a zone holds but its area: what moves when a group of
+/// windows moves to another zone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ZoneContent {
+    pub tree: Tree,
+    pub mode: ZoneMode,
+    /// Where windows that are minimized return to (see [`Zone`]).
+    remembered: Option<Tree>,
+    pub group: Option<GroupTag>,
+}
+
+impl ZoneContent {
+    /// Nothing in it, arranged in `mode`.
+    pub fn empty(mode: ZoneMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
+    /// Neither windows in it nor windows minimized from it.
+    pub fn is_unused(&self) -> bool {
+        self.tree.is_empty() && self.remembered.as_ref().is_none_or(Tree::is_empty)
+    }
 }
 
 impl Zone {
@@ -88,6 +136,10 @@ pub struct Workspace {
 /// Arrangement and mode of a zone, kept while another layout is used.
 type SavedZone = (Tree, ZoneMode);
 
+/// Layout name of a workspace that holds a hidden group of windows (see
+/// [`Workspace::from_zone`]).
+pub const GROUP_LAYOUT: &str = "group";
+
 impl Workspace {
     pub fn new(layout: impl Into<String>, zones: &[Rect], gap: i32) -> Self {
         Self {
@@ -101,6 +153,7 @@ impl Workspace {
                     tree: Tree::default(),
                     mode: ZoneMode::Auto,
                     remembered: None,
+                    group: None,
                 })
                 .collect(),
             gap,
@@ -118,6 +171,147 @@ impl Workspace {
 
     pub fn zones(&self) -> &[Zone] {
         &self.zones
+    }
+
+    /// A workspace of one zone, `rect`, holding a group of windows that is
+    /// hidden (workspace mode "zone"); number and name come from the
+    /// group.
+    pub fn from_zone(content: ZoneContent, rect: Rect, gap: i32, fit: Fit) -> Self {
+        let group = content.group.unwrap_or_default();
+        let mut ws = Self::new(GROUP_LAYOUT, &[rect], gap);
+        ws.number = group.number;
+        ws.name = group.name;
+        ws.last_focus = group.last_focus;
+        ws.fit = fit;
+        let zone = &mut ws.zones[0];
+        zone.tree = content.tree;
+        zone.mode = content.mode;
+        zone.remembered = content.remembered;
+        ws
+    }
+
+    /// The group of windows of a workspace made by
+    /// [`from_zone`](Self::from_zone), to be shown in a zone.
+    pub fn into_zone(mut self) -> ZoneContent {
+        let zone = self.zones.swap_remove(0);
+        let last_focus = self.last_focus.filter(|f| zone.tree.contains(*f));
+        ZoneContent {
+            tree: zone.tree,
+            mode: zone.mode,
+            remembered: zone.remembered,
+            group: Some(GroupTag {
+                number: self.number,
+                name: self.name,
+                last_focus,
+            }),
+        }
+    }
+
+    /// The group shown in zone `index` (workspace mode "zone").
+    pub fn group(&self, index: usize) -> Option<&GroupTag> {
+        self.zones.get(index)?.group.as_ref()
+    }
+
+    pub fn group_mut(&mut self, index: usize) -> Option<&mut GroupTag> {
+        self.zones.get_mut(index)?.group.as_mut()
+    }
+
+    /// The zone that shows group `number`.
+    pub fn zone_of_group(&self, number: u32) -> Option<usize> {
+        self.zones
+            .iter()
+            .position(|z| z.group.as_ref().is_some_and(|g| g.number == number))
+    }
+
+    /// Puts `content` into zone `index` in place of what it held, which is
+    /// returned: windows, arrangement, mode, the places of minimized
+    /// windows and the group. The windows are fitted to the zone's area.
+    pub fn put_zone(&mut self, index: usize, content: ZoneContent) -> ZoneContent {
+        let zone = &mut self.zones[index];
+        let mut old = ZoneContent {
+            tree: std::mem::replace(&mut zone.tree, content.tree),
+            mode: std::mem::replace(&mut zone.mode, content.mode),
+            remembered: std::mem::replace(&mut zone.remembered, content.remembered),
+            group: std::mem::replace(&mut zone.group, content.group),
+        };
+        if let Some(focus) = self.last_focus.filter(|f| old.tree.contains(*f)) {
+            if let Some(group) = old.group.as_mut() {
+                group.last_focus = Some(focus);
+            }
+            self.last_focus = None;
+        }
+        if self.last_focus.is_none() {
+            self.last_focus = self.zones[index]
+                .group
+                .as_ref()
+                .and_then(|g| g.last_focus)
+                .filter(|f| self.zones[index].tree.contains(*f));
+        }
+        self.repair(index);
+        self.spread(index);
+        old
+    }
+
+    /// Takes everything out of zone `index` (see
+    /// [`put_zone`](Self::put_zone)); it is left empty, in the same mode.
+    pub fn take_zone(&mut self, index: usize) -> ZoneContent {
+        let mode = self.zones[index].mode;
+        self.put_zone(index, ZoneContent::empty(mode))
+    }
+
+    /// Takes the groups off all zones (the windows stay).
+    pub fn clear_groups(&mut self) {
+        for zone in &mut self.zones {
+            zone.group = None;
+        }
+    }
+
+    /// Gives a number (from `next`) to each zone that holds windows, or has
+    /// windows minimized from it, and shows no group yet. Whether any got
+    /// one.
+    pub fn ensure_groups(&mut self, mut next: impl FnMut() -> u32) -> bool {
+        let mut changed = false;
+        for zone in &mut self.zones {
+            let used = !zone.tree.is_empty() || zone.has_windows_out();
+            if zone.group.is_none() && used {
+                zone.group = Some(GroupTag::new(next()));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Switches to layout `name` with the zones `rects`, keeping each
+    /// zone's group in the zone with the same number (workspace mode
+    /// "zone"). Zones that are new are empty. Returns the groups of the
+    /// zones that are gone, with their zone numbers (0-based).
+    pub fn regroup_zones(
+        &mut self,
+        name: impl Into<String>,
+        rects: &[Rect],
+        gap: i32,
+    ) -> Vec<(usize, ZoneContent)> {
+        self.layout = name.into();
+        self.gap = gap;
+        let mut gone = Vec::new();
+        while self.zones.len() > rects.len() {
+            let index = self.zones.len() - 1;
+            let content = self.take_zone(index);
+            self.zones.pop();
+            if content.group.is_some() || !content.is_unused() {
+                gone.push((index, content));
+            }
+        }
+        while self.zones.len() < rects.len() {
+            self.zones.push(Zone::default());
+        }
+        for (index, rect) in rects.iter().enumerate() {
+            self.zones[index].rect = *rect;
+            self.repair(index);
+            self.spread(index);
+        }
+        gone.reverse();
+        gone
     }
 
     /// How the workspace is shown to people: its number, and its name if
@@ -163,6 +357,7 @@ impl Workspace {
                 tree: Tree::default(),
                 mode: ZoneMode::Auto,
                 remembered: None,
+                group: None,
             })
             .collect();
         let (m, n) = (windows.len(), self.zones.len());
@@ -307,8 +502,9 @@ impl Workspace {
             .zip(rects)
             .map(|((tree, mode), rect)| {
                 let tree = tree.pruned(|w| present.contains(&w));
-                let remembered = old
-                    .next()
+                let before = old.next();
+                let group = before.as_ref().and_then(|z| z.group.clone());
+                let remembered = before
                     .filter(|z| z.tree == tree && z.mode == mode)
                     .and_then(|z| z.remembered);
                 Zone {
@@ -316,6 +512,7 @@ impl Workspace {
                     tree,
                     mode,
                     remembered,
+                    group,
                 }
             })
             .collect();
@@ -845,6 +1042,121 @@ mod tests {
 
     fn two_zones() -> Workspace {
         Workspace::new("columns-2", &[LEFT, RIGHT], 10)
+    }
+
+    #[test]
+    fn a_group_moves_between_zones_with_its_arrangement() {
+        let mut ws = two_zones();
+        ws.set_zone_mode(0, ZoneMode::Stack, None);
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(0), None);
+        ws.insert(3, Some(1), None);
+        let mut next = 0;
+        assert!(ws.ensure_groups(|| {
+            next += 1;
+            next
+        }));
+        assert_eq!(ws.group(0).map(|g| g.number), Some(1));
+        assert_eq!(ws.group(1).map(|g| g.number), Some(2));
+        assert_eq!(ws.zone_of_group(2), Some(1));
+        ws.last_focus = Some(2);
+        let left = ws.take_zone(0);
+        assert_eq!(left.mode, ZoneMode::Stack);
+        assert_eq!(left.tree.windows(), [1, 2]);
+        assert_eq!(left.group.as_ref().and_then(|g| g.last_focus), Some(2));
+        assert_eq!(ws.last_focus, None);
+        assert!(ws.zones()[0].tree.is_empty() && ws.group(0).is_none());
+        // Into the other zone: the group there comes out, this one stays
+        // a stack with the same window in front.
+        let right = ws.put_zone(1, left);
+        assert_eq!(right.tree.windows(), [3]);
+        assert_eq!(ws.group(1).map(|g| g.number), Some(1));
+        assert_eq!(ws.zones()[1].mode, ZoneMode::Stack);
+        assert_eq!(ws.last_focus, Some(2));
+        assert_eq!(ws.zone_of(1), Some(1));
+        // Nothing new to number: the empty zone stays without a group.
+        assert!(!ws.ensure_groups(|| unreachable!()));
+    }
+
+    #[test]
+    fn a_hidden_group_is_a_workspace_of_one_zone() {
+        let mut ws = two_zones();
+        ws.insert(1, Some(1), None);
+        ws.insert(2, Some(1), None);
+        ws.ensure_groups(|| 7);
+        ws.group_mut(1).expect("tagged").name = Some("Mail".into());
+        let content = ws.take_zone(1);
+        let hidden = Workspace::from_zone(content.clone(), AREA, 10, Fit::default());
+        assert_eq!((hidden.number, hidden.name.as_deref()), (7, Some("Mail")));
+        assert_eq!(hidden.layout, GROUP_LAYOUT);
+        assert_eq!(hidden.windows(), [1, 2]);
+        assert!(!crate::spaces::disposable(&hidden));
+        assert_eq!(hidden.into_zone(), content);
+    }
+
+    #[test]
+    fn a_group_whose_windows_are_all_minimized_is_kept() {
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(0), None);
+        ws.ensure_groups(|| 4);
+        ws.take_out(1);
+        ws.take_out(2);
+        let content = ws.take_zone(0);
+        assert!(!content.is_unused());
+        let hidden = Workspace::from_zone(content, LEFT, 10, Fit::default());
+        assert!(!crate::spaces::disposable(&hidden));
+        // Shown again, the windows find their places.
+        ws.put_zone(0, hidden.into_zone());
+        assert!(ws.put_back(1, 0));
+        assert!(ws.put_back(2, 0));
+        assert_eq!(ws.zones()[0].tree.windows(), [1, 2]);
+    }
+
+    #[test]
+    fn windows_that_enter_a_zone_get_it_a_group() {
+        let mut ws = two_zones();
+        ws.insert(1, Some(0), None);
+        ws.ensure_groups(|| 1);
+        assert!(ws.move_dir(1, Direction::Right));
+        assert!(ws.ensure_groups(|| 2));
+        assert_eq!(ws.group(1).map(|g| g.number), Some(2));
+        // The group stays with the zone it was given to, empty now.
+        assert_eq!(ws.group(0).map(|g| g.number), Some(1));
+        ws.insert_at(
+            3,
+            DropTarget {
+                zone: 0,
+                beside: None,
+            },
+        );
+        assert!(!ws.ensure_groups(|| unreachable!()));
+    }
+
+    #[test]
+    fn fewer_zones_give_up_their_groups() {
+        let mut ws = Workspace::new("columns-3", &[LEFT, RIGHT, AREA], 10);
+        ws.insert(1, Some(0), None);
+        ws.insert(3, Some(2), None);
+        let mut next = 0;
+        ws.ensure_groups(|| {
+            next += 1;
+            next
+        });
+        let gone = ws.regroup_zones("columns-2", &[LEFT, RIGHT], 10);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].0, 2);
+        assert_eq!(gone[0].1.tree.windows(), [3]);
+        assert_eq!(ws.layout, "columns-2");
+        assert_eq!(ws.zones().len(), 2);
+        assert_eq!(ws.group(0).map(|g| g.number), Some(1));
+        assert!(ws.group(1).is_none());
+        // More zones again: the new one is empty.
+        assert!(
+            ws.regroup_zones("columns-3", &[LEFT, RIGHT, AREA], 10)
+                .is_empty()
+        );
+        assert!(ws.zones()[2].tree.is_empty() && ws.group(2).is_none());
     }
 
     #[test]

@@ -59,6 +59,9 @@ pub struct General {
     /// Numbered workspaces; on, they take the keys of
     /// [`workspace_keys`] that are not bound to something else.
     pub workspaces: bool,
+    /// What a workspace is: a whole monitor's layout, or a group of windows
+    /// in one zone.
+    pub workspace_mode: WorkspaceMode,
     /// Arrange windows and show the task bar also on screens that are cast
     /// via Miracast (extended). Off: Tessera leaves them alone.
     pub miracast_screens: bool,
@@ -77,11 +80,24 @@ impl Default for General {
             restore_on_exit: true,
             explorer_tabs: false,
             workspaces: false,
+            workspace_mode: WorkspaceMode::Monitor,
             miracast_screens: false,
             min_tile_width: 400,
             min_tile_height: 300,
         }
     }
+}
+
+/// What a workspace is (`general.workspace_mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMode {
+    /// A monitor's layout with its zones and windows; every monitor shows
+    /// one.
+    #[default]
+    Monitor,
+    /// A group of windows in one zone; every zone shows one.
+    Zone,
 }
 
 /// Gaps in logical pixels (scaled per monitor by the DPI factor).
