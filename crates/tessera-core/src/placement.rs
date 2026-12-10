@@ -698,6 +698,7 @@ mod tests {
             number: 3,
             name: Some("Mail".into()),
             visible: false,
+            zone: None,
             workspace: hidden,
         }];
         let json = serde_json::to_string(&store).unwrap();

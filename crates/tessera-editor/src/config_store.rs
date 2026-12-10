@@ -556,7 +556,7 @@ mod tests {
             .iter()
             .position(|l| *l == "attention = false")
             .unwrap();
-        assert_eq!(lines[at - 1], "indicators_primary_only = false");
+        assert_eq!(lines[at - 1], "zone_mode_buttons = false");
         // Comments stay where they were. (CI checks the files out with CRLF.)
         let text = text.replace("\r\n", "\n");
         assert!(text.contains("# Tile new windows automatically.\nauto_tile = false"));
@@ -705,7 +705,7 @@ mod tests {
             "mixed line endings"
         );
         assert!(text.contains("preview = false\r\n"));
-        assert!(text.contains("indicators_primary_only = false\r\nattention = false\r\n"));
+        assert!(text.contains("zone_mode_buttons = false\r\nattention = false\r\n"));
     }
 
     #[test]

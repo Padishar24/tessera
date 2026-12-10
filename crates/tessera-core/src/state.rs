@@ -123,6 +123,10 @@ pub struct SavedSpace {
     pub name: Option<String>,
     /// Shown on its monitor and desktop.
     pub visible: bool,
+    /// The zone (0-based) of a group of windows (workspace mode "zone");
+    /// none for a monitor's workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<usize>,
     #[serde(flatten)]
     pub workspace: SavedWorkspace,
 }
@@ -548,6 +552,7 @@ mod tests {
             number: 3,
             name: Some("Mail".into()),
             visible: false,
+            zone: None,
             workspace: SavedWorkspace {
                 monitor: "M".into(),
                 desktop: "D".into(),
@@ -562,7 +567,18 @@ mod tests {
         let json = serde_json::to_string(&space).unwrap();
         assert!(json.contains("\"monitor\":\"M\""), "flat: {json}");
         assert!(json.contains("\"hwnd\":42"));
+        let top =
+            |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap()["zone"].clone();
+        assert!(top(&json).is_null(), "a monitor's workspace: {json}");
         assert_eq!(serde_json::from_str::<SavedSpace>(&json).unwrap(), space);
+        // A group of windows in a zone keeps its zone.
+        let group = SavedSpace {
+            zone: Some(2),
+            ..space.clone()
+        };
+        let json = serde_json::to_string(&group).unwrap();
+        assert_eq!(top(&json), 2, "{json}");
+        assert_eq!(serde_json::from_str::<SavedSpace>(&json).unwrap(), group);
         // Windows of workspaces that are shown are saved without handles.
         let plain = serde_json::to_string(&saved("a.exe", "t", 0)).unwrap();
         assert!(!plain.contains("hwnd"));

@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tessera_core::action::{Action, Cycle, Direction, Resize};
-use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig};
+use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig, WorkspaceMode};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
@@ -27,7 +27,9 @@ use tessera_core::state::{
 };
 use tessera_core::tree::{Fit, MinSize, Node, Orientation, Placement, WindowId, ZoneMode};
 use tessera_core::workspace::Zone;
-use tessera_core::workspace::{DropSide, DropTarget, Workspace};
+use tessera_core::workspace::{
+    DropSide, DropTarget, GROUP_LAYOUT, GroupTag, Workspace, ZoneContent,
+};
 use tessera_win::clock;
 use tessera_win::events::{MouseButton, WindowEvent};
 use tessera_win::health;
@@ -42,8 +44,9 @@ use tessera_win::preview::Preview;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
 use tessera_win::taskbar::{
     self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, SpaceButton,
-    SpaceState, Spot, Task, TaskBar, TaskState,
+    SpaceState, Spot, Task, TaskBar, TaskState, ZoneButton,
 };
+use tessera_win::tooltip::Tooltip;
 use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{self, Cloak, Window};
 
@@ -131,6 +134,19 @@ const MENU_POWER: u32 = 300;
 const MENU_SPACE_SHOW: u32 = 3;
 const MENU_SPACE_RENAME: u32 = 4;
 const MENU_SPACE_MONITOR: u32 = 400;
+/// Entries "Move to workspace" of the menu of a task bar entry: the
+/// workspace number from this base.
+const MENU_WINDOW_SPACE: u32 = 1000;
+/// Entries of the menu of a zone mode button, in the order of
+/// [`ZONE_MODES`] from this base.
+const MENU_ZONE_MODE: u32 = 10;
+/// The zone modes as the menu of a zone mode button offers them.
+const ZONE_MODES: [(ZoneMode, &str); 4] = [
+    (ZoneMode::Auto, "Auto"),
+    (ZoneMode::Stack, "Stack"),
+    (ZoneMode::Columns, "Columns"),
+    (ZoneMode::Rows, "Rows"),
+];
 /// A window that appears this long after its scratchpad's program was
 /// started is shown right away.
 const SCRATCHPAD_LAUNCH_WAIT: Duration = Duration::from_secs(30);
@@ -412,6 +428,12 @@ pub struct Wm {
     /// An empty workspace was shown here and no window has had the focus
     /// since: actions that need the monitor in use go there.
     empty_focus: Option<WsKey>,
+    /// With `empty_focus`, in workspace mode "zone": the zone of the empty
+    /// group that was shown.
+    empty_zone: Option<usize>,
+    /// The workspace mode in force; a change in the configuration
+    /// dissolves the hidden workspaces of the other one.
+    space_mode: WorkspaceMode,
     /// Gets the focus once the windows of a workspace that was just shown
     /// are restored (see [`Wm::focus_space`]).
     space_focus: Option<Window>,
@@ -528,11 +550,24 @@ pub struct Wm {
     /// last (action `focus-last`).
     focus_history: Vec<Window>,
     bar_drag: Option<BarDrag>,
-    /// The task bar entry the pointer is on: the bar and the window.
-    hover: Option<(usize, Window)>,
-    /// Shows the window of `hover`; created when first needed.
+    /// What of a task bar the pointer is on: the bar and the entry of a
+    /// window or an indicator.
+    hover: Option<(usize, Hover)>,
+    /// Shows the window of `hover` (or the one dragged by its entry);
+    /// created when first needed.
     preview: Option<Preview>,
+    /// Shows the reading of the indicator of `hover`.
+    tooltip: Tooltip,
     launcher: launcher::Launcher,
+}
+
+/// What of a task bar the pointer rests on, see [`Wm::on_taskbar_hover`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hover {
+    /// The entry of a window: a picture of it.
+    Task(Window),
+    /// An indicator: its reading in words.
+    Indicator(IndicatorKind),
 }
 
 impl Wm {
@@ -546,6 +581,7 @@ impl Wm {
         let overlay = ZoneOverlay::new()
             .inspect_err(|e| tracing::warn!("Zone overlay not available: {e:#}"))
             .ok();
+        let space_mode = effective_space_mode(&config);
         let mut wm = Self {
             config,
             monitors: Vec::new(),
@@ -554,6 +590,8 @@ impl Wm {
             spaces: Spaces::default(),
             space_reserve: Vec::new(),
             empty_focus: None,
+            empty_zone: None,
+            space_mode,
             space_focus: None,
             space_restoring: HashSet::new(),
             foreground: None,
@@ -606,6 +644,7 @@ impl Wm {
             focus_history: Vec::new(),
             hover: None,
             preview: None,
+            tooltip: Tooltip::new(),
             bar_drag: None,
             launcher: launcher::Launcher::default(),
         };
@@ -927,12 +966,16 @@ impl Wm {
             if fresh.contains(&key.0) || self.area_for(&key.0).is_none() {
                 continue;
             }
-            // Another workspace is shown there now.
-            if self
-                .workspaces
-                .get(&key)
-                .is_none_or(|ws| ws.number != saved.number)
-            {
+            // Another workspace is shown there now (in workspace mode
+            // "zone": other groups in its zones).
+            let same = |ws: &Workspace| {
+                ws.number == saved.number
+                    && ws.zones().len() == saved.zones().len()
+                    && ws.zones().iter().zip(saved.zones()).all(|(a, b)| {
+                        a.group.as_ref().map(|g| g.number) == b.group.as_ref().map(|g| g.number)
+                    })
+            };
+            if self.workspaces.get(&key).is_none_or(|ws| !same(ws)) {
                 continue;
             }
             // (With the minimum sizes of the windows as they are now.)
@@ -1079,17 +1122,24 @@ impl Wm {
         minimized.sort_by_key(|(window, _, _)| window.id());
         for (window, tracked, slot) in minimized {
             // (Wherever its workspace is shown now.)
-            if let Some((workspace, _, index)) = workspaces
-                .iter_mut()
-                .find(|(_, ws, _)| ws.number == slot.number)
+            let zone_mode = self.zone_mode();
+            let holds = |ws: &Workspace| {
+                if zone_mode {
+                    ws.zone_of_group(slot.number).is_some()
+                } else {
+                    ws.number == slot.number
+                }
+            };
+            if let Some((workspace, ws, index)) = workspaces.iter_mut().find(|(_, ws, _)| holds(ws))
             {
+                let zone = ws.zone_of_group(slot.number).unwrap_or(slot.zone);
                 // The arrangements of other layouts may hold it.
                 index.insert(window.id(), workspace.windows.len());
                 workspace.windows.push(SavedWindow {
                     exe: tracked.exe.clone(),
                     class: tracked.class.clone(),
                     title: tracked.title.clone(),
-                    zone: slot.zone,
+                    zone,
                     stack: None,
                     closed: false,
                     hwnd: None,
@@ -1152,13 +1202,13 @@ impl Wm {
                 .as_ref()
                 .filter(|_| tracked.minimized)
                 // Wherever its workspace is shown now; not if it is hidden.
-                .and_then(|slot| Some((slot, self.shown_at(slot.number)?)))
-                .map(|(slot, key)| {
+                .and_then(|slot| Some((slot, self.shown_place(slot.number)?)))
+                .map(|(slot, (key, zone))| {
                     let saved = SavedWindow {
                         exe: tracked.exe.clone(),
                         class: tracked.class.clone(),
                         title: tracked.title.clone(),
-                        zone: slot.zone,
+                        zone: zone.unwrap_or(slot.zone),
                         stack: None,
                         closed: false,
                         hwnd: None,
@@ -1388,6 +1438,9 @@ impl Wm {
                 }
             }
             (Some(BarHit::Power), MouseButton::Left) => self.power_menu(bar),
+            (Some(BarHit::ZoneMode(zone)), MouseButton::Left | MouseButton::Right) => {
+                self.zone_mode_menu(bar, zone);
+            }
             (Some(BarHit::Indicator(kind)), MouseButton::Left) => {
                 let target = match kind {
                     IndicatorKind::Battery => "ms-settings:powersleep",
@@ -1500,6 +1553,12 @@ impl Wm {
                 items: entries,
             });
         }
+        if let Some(entries) = self.window_space_entries(window) {
+            items.push(MenuItem::Submenu {
+                label: "Move to workspace".into(),
+                items: entries,
+            });
+        }
         items.push(MenuItem::Separator);
         items.push(MenuItem::entry(MENU_CLOSE, "Close"));
 
@@ -1538,6 +1597,21 @@ impl Wm {
                     refocus = refocus.filter(|w| *w != window);
                 }
             }
+            Some(id) if known && id >= MENU_WINDOW_SPACE => {
+                let number = id - MENU_WINDOW_SPACE;
+                let focused = position::foreground() == Some(window) || previous == Some(window);
+                if let Err(message) = self.send_to_space(window, number) {
+                    tracing::warn!("{message}");
+                }
+                // Into a hidden workspace it is minimized.
+                refocus = if window.is_minimized() {
+                    refocus.filter(|w| *w != window)
+                } else if focused {
+                    Some(window)
+                } else {
+                    refocus
+                };
+            }
             Some(id) if known && id >= MENU_MONITOR && self.bar_draggable(window) => {
                 if let Some(monitor) = monitor_ids.get((id - MENU_MONITOR) as usize) {
                     self.send_to_monitor(window, monitor);
@@ -1560,6 +1634,97 @@ impl Wm {
             None => {}
         }
         self.taskbars_dirty = true;
+    }
+
+    /// The entries of the submenu "Move to workspace" of a task bar entry:
+    /// the workspaces (in workspace mode "zone" the groups) by number, the
+    /// one `window` is in checked, and one more for a new one. `None`
+    /// without workspaces, for a scratchpad and on the desktop of the
+    /// private windows.
+    fn window_space_entries(&self, window: Window) -> Option<Vec<MenuItem>> {
+        if !self.spaces_enabled() || self.require_not_scratchpad(window).is_err() {
+            return None;
+        }
+        let desktop = self.current_desktop();
+        let private = self
+            .privacy
+            .as_ref()
+            .and_then(|s| s.desktop.as_deref())
+            .is_some_and(|d| d == desktop);
+        if private {
+            return None;
+        }
+        let label = |number: u32, name: Option<&str>| match name {
+            Some(name) => format!("{number}: {name}"),
+            None => number.to_string(),
+        };
+        // (number, label, hidden) of those shown and those hidden; empty
+        // ones without a name on other desktops are of no use here.
+        let useful =
+            |key: &WsKey, windows: usize, named: bool| key.1 == desktop || windows > 0 || named;
+        let mut spaces: Vec<(u32, String, bool)> = Vec::new();
+        if self.zone_mode() {
+            for (key, zone, group) in self.shown_groups() {
+                let windows = self.workspaces[key].zones()[zone].tree.windows().len();
+                if useful(key, windows, group.name.is_some()) {
+                    let text = label(group.number, group.name.as_deref());
+                    spaces.push((group.number, text, false));
+                }
+            }
+        } else {
+            for (key, ws) in &self.workspaces {
+                if ws.number > 0 && useful(key, ws.windows().len(), ws.name.is_some()) {
+                    spaces.push((ws.number, ws.label(), false));
+                }
+            }
+        }
+        for hidden in self.spaces.iter() {
+            let ws = &hidden.workspace;
+            let text = label(ws.number, ws.name.as_deref());
+            spaces.push((ws.number, text, true));
+        }
+        spaces.sort_by_key(|(number, ..)| *number);
+        spaces.dedup_by_key(|(number, ..)| *number);
+
+        // The one the window is in now.
+        let current = match self.workspace_of(window) {
+            Some(key) if self.zone_mode() => self.workspaces[&key]
+                .zone_of(window.id())
+                .and_then(|zone| self.workspaces[&key].group(zone))
+                .map(|g| g.number),
+            Some(key) => Some(self.workspaces[&key].number),
+            None => self.spaces.number_of(window.id()).or_else(|| {
+                self.windows
+                    .get(&window)
+                    .and_then(|t| t.slot.as_ref())
+                    .map(|slot| slot.number)
+            }),
+        };
+        let mut entries: Vec<MenuItem> = spaces
+            .into_iter()
+            .map(|(number, text, hidden)| {
+                let here = current == Some(number);
+                MenuItem::Entry {
+                    id: MENU_WINDOW_SPACE + number,
+                    label: if hidden {
+                        format!("{text} (hidden)")
+                    } else {
+                        text
+                    },
+                    checked: here,
+                    enabled: !here,
+                }
+            })
+            .collect();
+        let new = spaces::lowest_free(self.numbers_in_use());
+        if !entries.is_empty() {
+            entries.push(MenuItem::Separator);
+        }
+        entries.push(MenuItem::entry(
+            MENU_WINDOW_SPACE + new,
+            format!("New workspace ({new})"),
+        ));
+        Some(entries)
     }
 
     /// Moves a window to another monitor: a tiled one into the workspace
@@ -1627,10 +1792,11 @@ impl Wm {
     }
 
     /// The pointer moved over a task bar (`x` relative to it) or left it.
-    /// Resting on the entry of a window shows a live picture of it; once
-    /// one is shown, it follows the pointer from entry to entry at once.
+    /// Resting on the entry of a window shows a live picture of it (with
+    /// `taskbar.preview`), resting on an indicator its reading in words;
+    /// once one is shown, the next one follows the pointer at once.
     pub fn on_taskbar_hover(&mut self, bar: usize, x: Option<i32>) {
-        if !self.config.config.taskbar.preview || self.bar_drag.is_some() {
+        if self.bar_drag.is_some() {
             return;
         }
         let hit = x.and_then(|x| {
@@ -1639,14 +1805,19 @@ impl Wm {
                 .find(|s| s.id == bar)
                 .and_then(|s| s.bar.hit_at(x))
         });
+        let pictures = self.config.config.taskbar.preview;
         let target = match hit {
-            Some(BarHit::Task(window) | BarHit::Close(window)) => Some((bar, window)),
+            Some(BarHit::Task(window) | BarHit::Close(window)) if pictures => {
+                Some((bar, Hover::Task(window)))
+            }
+            Some(BarHit::Indicator(kind)) => Some((bar, Hover::Indicator(kind))),
             _ => None,
         };
         if target == self.hover {
             return;
         }
-        let showing = self.preview.as_ref().is_some_and(|p| p.source().is_some());
+        let showing = self.preview.as_ref().is_some_and(|p| p.source().is_some())
+            || self.tooltip.is_visible();
         match target {
             None => self.hide_preview(),
             Some(_) if showing => {
@@ -1660,12 +1831,18 @@ impl Wm {
         }
     }
 
-    /// Shows the picture of the window whose entry the pointer rests on.
+    /// Shows the picture of the window whose entry the pointer rests on,
+    /// or the reading of the indicator.
     fn show_preview(&mut self) {
         self.timers.kill(HOVER_TIMER);
-        let Some((bar, window)) = self.hover else {
+        let Some((bar, hover)) = self.hover else {
             return;
         };
+        let window = match hover {
+            Hover::Task(window) => window,
+            Hover::Indicator(kind) => return self.show_reading(bar, kind),
+        };
+        self.tooltip.hide();
         if self.is_hidden_private(window) {
             return self.hide_preview();
         }
@@ -1688,6 +1865,29 @@ impl Wm {
         }
     }
 
+    /// Shows the reading of indicator `kind` of bar `bar` below it.
+    fn show_reading(&mut self, bar: usize, kind: IndicatorKind) {
+        if let Some(preview) = &mut self.preview {
+            preview.hide();
+        }
+        let text = self
+            .status
+            .iter()
+            .find(|(indicator, _)| indicator.kind() == kind)
+            .map(|(indicator, _)| indicator.describe());
+        let place = self.taskbars.iter().find(|s| s.id == bar).and_then(|slot| {
+            let monitor = self.monitors.iter().find(|m| m.id == slot.monitor)?;
+            Some((slot.bar.indicator_rect(kind)?, monitor.rect, monitor.dpi))
+        });
+        let (Some(text), Some((anchor, bounds, dpi))) = (text, place) else {
+            return self.tooltip.hide();
+        };
+        let background = self.config.config.appearance.zone_color;
+        if let Err(e) = self.tooltip.show(&text, anchor, bounds, dpi, background) {
+            tracing::warn!("Reading not shown: {e:#}");
+        }
+    }
+
     /// Takes the picture away until the pointer rests on an entry again.
     fn hide_preview(&mut self) {
         self.timers.kill(HOVER_TIMER);
@@ -1695,6 +1895,7 @@ impl Wm {
         if let Some(preview) = &mut self.preview {
             preview.hide();
         }
+        self.tooltip.hide();
     }
 
     /// Takes the picture away while the pointer stays where it is, e.g.
@@ -1703,6 +1904,35 @@ impl Wm {
         self.timers.kill(HOVER_TIMER);
         if let Some(preview) = &mut self.preview {
             preview.hide();
+        }
+        self.tooltip.hide();
+    }
+
+    /// While a window is dragged by its entry: its picture below the
+    /// pointer (with `taskbar.preview`), on the monitor the pointer is on.
+    fn show_drag_preview(&mut self, window: Window, x: i32, y: i32) {
+        if !self.config.config.taskbar.preview || self.is_hidden_private(window) {
+            return;
+        }
+        let Some((bounds, dpi)) = self
+            .monitors
+            .iter()
+            .find(|m| m.rect.contains_point(x, y))
+            .map(|m| (m.rect, m.dpi))
+        else {
+            return self.quiet_preview();
+        };
+        if self.preview.is_none() {
+            match Preview::new() {
+                Ok(preview) => self.preview = Some(preview),
+                Err(e) => tracing::warn!("Window preview is not available: {e:#}"),
+            }
+        }
+        // Clear of the pointer, which is about as high as this.
+        let anchor = Rect::new(x - 1, y - scale_px(4, dpi), 2, scale_px(28, dpi));
+        let background = self.config.config.appearance.zone_color;
+        if let Some(preview) = &mut self.preview {
+            preview.show(window, anchor, bounds, dpi, background);
         }
     }
 
@@ -1752,6 +1982,7 @@ impl Wm {
             }
             return;
         }
+        self.show_drag_preview(window, x, y);
         let drag = self.bar_drag.as_mut().expect("set above");
         if drag.drop != drop || drag.mark != mark {
             drag.drop = drop.clone();
@@ -1767,6 +1998,7 @@ impl Wm {
     /// The drag along the task bars is over; nothing is moved.
     pub fn on_taskbar_drag_canceled(&mut self) {
         if self.bar_drag.take().is_some() {
+            self.hide_preview();
             self.hide_zones();
             self.taskbars_dirty = true;
         }
@@ -2248,6 +2480,10 @@ impl Wm {
         if !self.spaces_enabled() && !self.spaces.is_empty() {
             self.dissolve_spaces();
         }
+        let mode = effective_space_mode(&self.config);
+        if mode != self.space_mode {
+            self.change_space_mode(mode);
+        }
         // The task bars show the desktop buttons or a label anew.
         self.taskbars_dirty = true;
         // The pictures and the attention marks may have been switched off.
@@ -2465,8 +2701,11 @@ impl Wm {
         }
         self.private_places.remove(&window);
         self.cast_windows.remove(&window);
-        if self.hover.is_some_and(|(_, w)| w == window) {
+        if matches!(self.hover, Some((_, Hover::Task(w))) if w == window) {
             self.hide_preview();
+        }
+        if self.bar_drag.as_ref().is_some_and(|d| d.window == window) {
+            self.on_taskbar_drag_canceled();
         }
         for slot in &mut self.scratch {
             if slot.window == Some(window) {
@@ -2490,8 +2729,8 @@ impl Wm {
         // Minimized: its zone no longer keeps its room, in the workspace it
         // left, wherever that is now.
         if let Some(slot) = tracked.slot {
-            match self.shown_at(slot.number) {
-                Some(key) => {
+            match self.shown_place(slot.number) {
+                Some((key, _)) => {
                     self.workspaces.get_mut(&key).expect("shown").remove(id);
                     self.apply(&key);
                 }
@@ -2562,13 +2801,20 @@ impl Wm {
         // to.
         let slot = match slot {
             Some(mut slot) => {
-                if let Some(shown) = self.shown_at(slot.number) {
+                let zone_mode = self.zone_mode();
+                if let Some((shown, zone)) = self.shown_place(slot.number) {
                     slot.key = shown;
+                    // A group may have moved to another zone.
+                    if let Some(zone) = zone {
+                        slot.zone = zone;
+                    }
                     Some(slot)
-                } else if self
-                    .workspaces
-                    .get(&slot.key)
-                    .is_some_and(|ws| ws.number != slot.number)
+                } else if (zone_mode && self.spaces.get(slot.number).is_some())
+                    || (!zone_mode
+                        && self
+                            .workspaces
+                            .get(&slot.key)
+                            .is_some_and(|ws| ws.number != slot.number))
                 {
                     // Its workspace is hidden: it gives up its place there.
                     if let Some(hidden) = self.spaces.get_mut(slot.number) {
@@ -2827,9 +3073,15 @@ impl Wm {
             // Out of the tree, but its zone remembers the place: the window
             // returns to it when it is restored (see `tile`).
             if let Some(key) = self.workspace_of(window) {
+                let zone_mode = self.zone_mode();
                 let ws = self.workspaces.get_mut(&key).expect("exists");
-                let number = ws.number;
+                let monitor_number = ws.number;
                 let zone = ws.take_out(window.id());
+                // In workspace mode "zone": the group of its zone.
+                let number = match zone.and_then(|z| ws.group(z)) {
+                    Some(group) if zone_mode => group.number,
+                    _ => monitor_number,
+                };
                 self.apply(&key);
                 if let Some(tracked) = self.windows.get_mut(&window) {
                     tracked.slot = zone.map(|zone| Slot { key, zone, number });
@@ -4284,6 +4536,8 @@ impl Wm {
             "Zone mode changed"
         );
         self.apply(&key);
+        // The zone mode buttons show it.
+        self.taskbars_dirty = true;
         Ok(())
     }
 
@@ -4322,9 +4576,9 @@ impl Wm {
         }
     }
 
-    /// Workspaces switched off: the hidden ones are given up and their
-    /// windows restored, to be tiled where they are like any restored
-    /// window. The numbers of the last run are forgotten.
+    /// Workspaces switched off (or their mode changed): the hidden ones are
+    /// given up and their windows restored, to be tiled where they are like
+    /// any restored window. The numbers of the last run are forgotten.
     fn dissolve_spaces(&mut self) {
         self.space_reserve.retain(|s| s.visible);
         let numbers: Vec<u32> = self.spaces.numbers().collect();
@@ -4336,7 +4590,7 @@ impl Wm {
             tracing::info!(
                 workspace = number,
                 windows = windows.len(),
-                "Workspaces are off, restoring the windows of a hidden one"
+                "Hidden workspace given up, restoring its windows"
             );
             for id in windows {
                 let window = Window::from_id(id);
@@ -4359,20 +4613,33 @@ impl Wm {
     }
 
     /// The numbers that are taken: by the workspaces shown, hidden and
-    /// parked, and by those of the last run that have not come back yet.
+    /// parked, and by those of the last run that have not come back yet
+    /// (except those of the other workspace mode, which are given up).
     fn numbers_in_use(&self) -> HashSet<u32> {
+        let zone_mode = self.zone_mode();
         self.workspaces
             .values()
             .map(|ws| ws.number)
+            .chain(self.shown_groups().map(|(_, _, group)| group.number))
+            .chain(self.parked_groups())
             .chain(self.spaces.numbers())
             .chain(self.parked.numbers())
-            .chain(self.space_reserve.iter().map(|s| s.number))
+            .chain(
+                self.space_reserve
+                    .iter()
+                    .filter(|s| s.zone.is_some() == zone_mode)
+                    .map(|s| s.number),
+            )
             .collect()
     }
 
     /// Is the number taken by a workspace that is shown, hidden or parked?
     fn number_taken(&self, number: u32) -> bool {
         self.workspaces.values().any(|ws| ws.number == number)
+            || self
+                .shown_groups()
+                .any(|(_, _, group)| group.number == number)
+            || self.parked_groups().any(|n| n == number)
             || self.spaces.get(number).is_some()
             || self.parked.numbers().any(|n| n == number)
     }
@@ -4382,7 +4649,10 @@ impl Wm {
     /// lowest free number.
     fn number_for(&mut self, key: &WsKey) -> (u32, Option<String>) {
         let found = self.space_reserve.iter().position(|s| {
-            s.visible && s.workspace.monitor == key.0 && s.workspace.desktop == key.1
+            s.visible
+                && s.zone.is_none()
+                && s.workspace.monitor == key.0
+                && s.workspace.desktop == key.1
         });
         if let Some(index) = found {
             let saved = self.space_reserve.remove(index);
@@ -4427,66 +4697,18 @@ impl Wm {
         }
         incoming.set_fit(self.fit_for(&key.0));
         let number = incoming.number;
-        // Private windows stay hidden while they are: out of the tree, they
-        // return to their places when the private windows come back.
-        if self.privacy.is_some() {
-            let private: Vec<WindowId> = incoming
-                .windows()
-                .into_iter()
-                .filter(|id| {
-                    self.windows
-                        .get(&Window::from_id(*id))
-                        .is_some_and(|t| self.config.privacy.is_private(props(t)))
-                })
-                .collect();
-            for id in private {
-                let window = Window::from_id(id);
-                let zone = incoming.take_out(id);
-                if let Some(tracked) = self.windows.get_mut(&window) {
-                    tracked.minimized = true;
-                    tracked.slot = zone.map(|zone| Slot {
-                        key: key.clone(),
-                        zone,
-                        number,
-                    });
-                }
-                if !self.is_hidden_private(window) {
-                    if self
-                        .privacy
-                        .as_ref()
-                        .is_some_and(|s| s.mode == HideMode::Minimize)
-                    {
-                        if let Some(session) = &mut self.privacy {
-                            session.hidden.insert(window, key.1.clone());
-                        }
-                    } else {
-                        self.hide_private(window, None);
-                    }
-                }
-            }
-        }
+        self.keep_private_out(&mut incoming, key, None);
         let showing = incoming.windows();
         let outgoing = self.workspaces.insert(key.clone(), incoming);
         let now = Instant::now();
         // First the windows that come, then those that go: hiding the one
         // in the foreground first would make Windows activate another one.
-        for &id in &showing {
-            let window = Window::from_id(id);
-            if let Some(tracked) = self.windows.get_mut(&window) {
-                tracked.minimized = false;
-                tracked.space_change = Some(now);
-                tracked.drift = None;
-            }
-            if window.is_minimized() {
-                position::show_quietly(window);
-                self.space_restoring.insert(window);
-            }
-        }
+        self.reveal_windows(&showing, now);
         // Windows that are still minimized are placed once they are
         // restored (see `on_minimize`).
         self.apply(key);
         if let Some(outgoing) = outgoing {
-            self.hide_space(key, outgoing, now);
+            self.hide_space(key, None, outgoing, now);
         }
         self.timers.set(SPACE_TIMER, SPACE_SETTLE_MS);
         tracing::info!(
@@ -4501,10 +4723,72 @@ impl Wm {
         self.taskbars_dirty = true;
     }
 
-    /// Hides a workspace that was shown at `key`: its windows are
-    /// minimized, and it is kept with the hidden ones unless it is of no
-    /// use any more.
-    fn hide_space(&mut self, key: &WsKey, outgoing: Workspace, now: Instant) {
+    /// Private windows of a workspace that is about to be shown stay
+    /// hidden while they are: out of the tree, they return to their places
+    /// when the private windows come back. `zone`: the zone it is shown in,
+    /// for a group of windows (workspace mode "zone").
+    fn keep_private_out(&mut self, incoming: &mut Workspace, key: &WsKey, zone: Option<usize>) {
+        if self.privacy.is_none() {
+            return;
+        }
+        let number = incoming.number;
+        let private: Vec<WindowId> = incoming
+            .windows()
+            .into_iter()
+            .filter(|id| {
+                self.windows
+                    .get(&Window::from_id(*id))
+                    .is_some_and(|t| self.config.privacy.is_private(props(t)))
+            })
+            .collect();
+        for id in private {
+            let window = Window::from_id(id);
+            let taken = incoming.take_out(id);
+            if let Some(tracked) = self.windows.get_mut(&window) {
+                tracked.minimized = true;
+                tracked.slot = taken.map(|own| Slot {
+                    key: key.clone(),
+                    zone: zone.unwrap_or(own),
+                    number,
+                });
+            }
+            if !self.is_hidden_private(window) {
+                if self
+                    .privacy
+                    .as_ref()
+                    .is_some_and(|s| s.mode == HideMode::Minimize)
+                {
+                    if let Some(session) = &mut self.privacy {
+                        session.hidden.insert(window, key.1.clone());
+                    }
+                } else {
+                    self.hide_private(window, None);
+                }
+            }
+        }
+    }
+
+    /// Restores the windows of a workspace that is shown now, without
+    /// activating them; they are placed once they are restored.
+    fn reveal_windows(&mut self, showing: &[WindowId], now: Instant) {
+        for &id in showing {
+            let window = Window::from_id(id);
+            if let Some(tracked) = self.windows.get_mut(&window) {
+                tracked.minimized = false;
+                tracked.space_change = Some(now);
+                tracked.drift = None;
+            }
+            if window.is_minimized() {
+                position::show_quietly(window);
+                self.space_restoring.insert(window);
+            }
+        }
+    }
+
+    /// Hides a workspace that was shown at `key` (in `zone`, for a group of
+    /// windows): its windows are minimized, and it is kept with the hidden
+    /// ones unless it is of no use any more.
+    fn hide_space(&mut self, key: &WsKey, zone: Option<usize>, outgoing: Workspace, now: Instant) {
         for id in outgoing.windows() {
             let window = Window::from_id(id);
             if let Some(tracked) = self.windows.get_mut(&window) {
@@ -4521,8 +4805,8 @@ impl Wm {
         if spaces::disposable(&outgoing) {
             tracing::info!(workspace = outgoing.number, "Empty workspace dropped");
         } else {
-            tracing::debug!(workspace = outgoing.number, "Workspace hidden");
-            self.spaces.hide(key.clone(), outgoing);
+            tracing::debug!(workspace = outgoing.number, zone, "Workspace hidden");
+            self.spaces.hide_in(key.clone(), zone, outgoing);
         }
     }
 
@@ -4576,6 +4860,18 @@ impl Wm {
     /// is gone, or makes it on the monitor in use.
     fn show_workspace(&mut self, number: u32, on: Option<&str>) -> Result<(), String> {
         self.spaces_on()?;
+        if self.zone_mode() {
+            let here = match on {
+                Some(monitor) => {
+                    let key = (monitor.to_owned(), self.current_desktop());
+                    self.workspace_mut(&key);
+                    let zone = self.pointer_zone(&key).unwrap_or(0);
+                    Some((key, zone))
+                }
+                None => None,
+            };
+            return self.show_group(number, here);
+        }
         let here = match on {
             Some(monitor) => (monitor.to_owned(), self.current_desktop()),
             None => self.current_key()?,
@@ -4611,6 +4907,13 @@ impl Wm {
     /// there last. Made there if it does not exist.
     fn pull_workspace(&mut self, number: u32) -> Result<(), String> {
         self.spaces_on()?;
+        if self.zone_mode() {
+            if self.shown_place(number).is_none() && self.spaces.get(number).is_none() {
+                return self.show_group(number, None);
+            }
+            let (key, zone) = self.current_space()?;
+            return self.bring_group(number, &key, zone);
+        }
         if self.shown_at(number).is_none() && self.spaces.get(number).is_none() {
             // Not there yet, or waiting for a monitor that is gone.
             return self.show_workspace(number, None);
@@ -4707,6 +5010,9 @@ impl Wm {
     /// hidden. A workspace that does not exist is made, hidden, on the
     /// window's monitor. The focus moves on if the window had it.
     fn send_to_space(&mut self, window: Window, number: u32) -> Result<(), String> {
+        if self.zone_mode() {
+            return self.send_to_group(window, number);
+        }
         self.require_not_scratchpad(window)?;
         let from = self.workspace_of(window);
         if from
@@ -4781,6 +5087,9 @@ impl Wm {
     /// direction, where it is shown.
     fn move_workspace_dir(&mut self, dir: Direction) -> Result<(), String> {
         self.spaces_on()?;
+        if self.zone_mode() {
+            return self.move_group_dir(dir);
+        }
         let key = self.current_key()?;
         let number = self.workspace_mut(&key).number;
         let current = self
@@ -4810,17 +5119,24 @@ impl Wm {
     fn rename_space(&mut self, number: u32, name: &str) -> Result<(), String> {
         self.spaces_on()?;
         let name = spaces::clean_name(name);
-        let workspace = match self.shown_at(number) {
-            Some(key) => self.workspaces.get_mut(&key).expect("shown there"),
+        let field = match self.shown_place(number) {
+            Some((key, zone)) => {
+                let ws = self.workspaces.get_mut(&key).expect("shown there");
+                match zone {
+                    Some(zone) => &mut ws.group_mut(zone).expect("shown there").name,
+                    None => &mut ws.name,
+                }
+            }
             None => {
                 &mut self
                     .spaces
                     .get_mut(number)
                     .ok_or_else(|| format!("workspace {number} does not exist"))?
                     .workspace
+                    .name
             }
         };
-        workspace.name.clone_from(&name);
+        field.clone_from(&name);
         tracing::info!(
             workspace = number,
             named = name.is_some(),
@@ -4831,6 +5147,588 @@ impl Wm {
         }
         self.taskbars_dirty = true;
         Ok(())
+    }
+
+    // ----- Workspaces as groups of windows in zones -------------------------------
+
+    /// Workspace mode "zone": a workspace is a group of windows in one zone
+    /// of a monitor, and every zone shows one.
+    fn zone_mode(&self) -> bool {
+        self.space_mode == WorkspaceMode::Zone
+    }
+
+    /// Where workspace `number` is shown: the monitor and desktop, and in
+    /// workspace mode "zone" the zone.
+    fn shown_place(&self, number: u32) -> Option<(WsKey, Option<usize>)> {
+        if self.zone_mode() {
+            self.workspaces.iter().find_map(|(key, ws)| {
+                let zone = ws.zone_of_group(number)?;
+                Some((key.clone(), Some(zone)))
+            })
+        } else {
+            self.shown_at(number).map(|key| (key, None))
+        }
+    }
+
+    /// The groups of windows shown in the zones of the monitors.
+    fn shown_groups(&self) -> impl Iterator<Item = (&WsKey, usize, &GroupTag)> {
+        self.workspaces.iter().flat_map(|(key, ws)| {
+            ws.zones()
+                .iter()
+                .enumerate()
+                .filter_map(move |(zone, z)| Some((key, zone, z.group.as_ref()?)))
+        })
+    }
+
+    /// The numbers of the groups in the zones of monitors that are gone.
+    fn parked_groups(&self) -> impl Iterator<Item = u32> + '_ {
+        self.parked.workspaces().flat_map(|(_, _, ws)| {
+            ws.zones()
+                .iter()
+                .filter_map(|z| z.group.as_ref().map(|g| g.number))
+        })
+    }
+
+    /// Number and name for the group in zone `zone` at `key`: those of the
+    /// group that was there in the last run, otherwise the lowest free
+    /// number.
+    fn number_for_zone(&mut self, key: &WsKey, zone: usize) -> (u32, Option<String>) {
+        let found = self.space_reserve.iter().position(|s| {
+            s.visible
+                && s.zone == Some(zone)
+                && s.workspace.monitor == key.0
+                && s.workspace.desktop == key.1
+        });
+        if let Some(index) = found {
+            let saved = self.space_reserve.remove(index);
+            if !self.number_taken(saved.number) {
+                return (saved.number, saved.name);
+            }
+        }
+        (spaces::lowest_free(self.numbers_in_use()), None)
+    }
+
+    /// Workspace mode "zone": every zone at `key` that holds windows (or
+    /// has windows minimized from it) shows a group with a number. Called
+    /// before the windows there are arranged, so that it holds whichever
+    /// way a window came into a zone.
+    fn ensure_space_groups(&mut self, key: &WsKey) {
+        if !self.spaces_enabled() || !self.zone_mode() {
+            return;
+        }
+        let Some(ws) = self.workspaces.get_mut(key) else {
+            return;
+        };
+        // Numbered below, with the reserve of the last run in mind.
+        if !ws.ensure_groups(|| 0) {
+            return;
+        }
+        let new: Vec<usize> = (0..ws.zones().len())
+            .filter(|&zone| ws.group(zone).is_some_and(|g| g.number == 0))
+            .collect();
+        for zone in new {
+            let (number, name) = self.number_for_zone(key, zone);
+            if let Some(group) = self
+                .workspaces
+                .get_mut(key)
+                .and_then(|ws| ws.group_mut(zone))
+            {
+                group.number = number;
+                group.name = name;
+            }
+            tracing::info!(
+                monitor = key.0,
+                zone,
+                workspace = number,
+                "Workspace created in a zone"
+            );
+        }
+        self.taskbars_dirty = true;
+    }
+
+    /// The zone at `key` under the mouse pointer, or else (the pointer is
+    /// on the task bar) the one below it.
+    fn pointer_zone(&self, key: &WsKey) -> Option<usize> {
+        let (x, y) = position::cursor_pos();
+        let ws = self.workspaces.get(key)?;
+        ws.zone_at(x, y).or_else(|| {
+            ws.zones()
+                .iter()
+                .position(|z| (z.rect.x..z.rect.right()).contains(&x))
+        })
+    }
+
+    /// The zone at `key` that `window` is in, or else the one its middle
+    /// is over.
+    fn window_zone(&self, key: &WsKey, window: Window) -> Option<usize> {
+        let ws = self.workspaces.get(key)?;
+        ws.zone_of(window.id()).or_else(|| {
+            let rect = window.rect();
+            ws.zone_at(rect.x + rect.width / 2, rect.y + rect.height / 2)
+        })
+    }
+
+    /// The zone in use: that of the focused window, otherwise the one an
+    /// empty group was just shown in, otherwise the one under the mouse
+    /// pointer.
+    fn current_space(&mut self) -> Result<(WsKey, usize), String> {
+        let key = self.current_key()?;
+        self.workspace_mut(&key);
+        let focused = self
+            .focused()
+            .and_then(|w| self.workspaces.get(&key)?.zone_of(w.id()));
+        let empty = self
+            .empty_zone
+            .filter(|_| self.empty_focus.as_ref() == Some(&key));
+        let zone = focused
+            .or(empty)
+            .or_else(|| self.pointer_zone(&key))
+            .unwrap_or(0);
+        Ok((key, zone))
+    }
+
+    /// Gives the focus to the window of the group in zone `zone` at `key`
+    /// that had it last (or one that is visible there); to the desktop if
+    /// the group has none, and actions that need the zone in use go there
+    /// then.
+    fn focus_group(&mut self, key: &WsKey, zone: usize) {
+        let target = self.workspaces.get(key).and_then(|ws| {
+            let tree = &ws.zones().get(zone)?.tree;
+            ws.group(zone)
+                .and_then(|g| g.last_focus)
+                .or(ws.last_focus)
+                .filter(|id| tree.contains(*id))
+                .or_else(|| {
+                    ws.placements()
+                        .iter()
+                        .find(|p| p.visible && tree.contains(p.id))
+                        .map(|p| p.id)
+                })
+        });
+        tracing::debug!(target, zone, "Focus to the group shown");
+        match target.map(Window::from_id) {
+            Some(window) => {
+                self.empty_focus = None;
+                self.focus_after_restore(window);
+            }
+            None => {
+                self.space_focus = None;
+                position::focus_shell();
+                self.empty_focus = Some(key.clone());
+                self.empty_zone = Some(zone);
+            }
+        }
+    }
+
+    /// A new, empty group with this number for zone `zone` at `key`, as a
+    /// hidden one is kept (see [`Workspace::from_zone`]).
+    fn new_group(&mut self, number: u32, key: &WsKey, zone: usize) -> Workspace {
+        self.space_reserve.retain(|s| s.number != number);
+        let fit = self.fit_for(&key.0);
+        let ws = self.workspace_mut(key);
+        let zone = zone.min(ws.zones().len().saturating_sub(1));
+        let (rect, mode, gap) = ws
+            .zones()
+            .get(zone)
+            .map_or((Rect::new(0, 0, 1920, 1080), ZoneMode::Auto, 0), |z| {
+                (z.rect, z.mode, ws.gap())
+            });
+        let mut content = ZoneContent::empty(mode);
+        content.group = Some(GroupTag::new(number));
+        tracing::info!(
+            monitor = key.0,
+            zone,
+            workspace = number,
+            "Workspace created in a zone"
+        );
+        Workspace::from_zone(content, rect, gap, fit)
+    }
+
+    /// Shows the group `incoming` (kept as a hidden one is) in zone `zone`
+    /// at `key`, in place of the group there, which is hidden (or dropped
+    /// if it is of no use). With `focus` the window of `incoming` that had
+    /// the focus last gets it.
+    fn put_group(&mut self, key: &WsKey, zone: usize, mut incoming: Workspace, focus: bool) {
+        // The group that leaves has its number.
+        self.workspace_mut(key);
+        self.ensure_space_groups(key);
+        let zones = self.workspaces[key].zones().len();
+        // Its zone may be gone (another layout): the last one then.
+        let zone = zone.min(zones.saturating_sub(1));
+        let number = incoming.number;
+        self.keep_private_out(&mut incoming, key, Some(zone));
+        let showing = incoming.windows();
+        let fit = self.fit_for(&key.0);
+        let ws = self.workspaces.get_mut(key).expect("made above");
+        ws.set_fit(fit);
+        let outgoing = ws.put_zone(zone, incoming.into_zone());
+        let now = Instant::now();
+        // First the windows that come, then those that go (see `put_on`).
+        self.reveal_windows(&showing, now);
+        self.apply(key);
+        self.hide_group(key, zone, outgoing, now);
+        self.timers.set(SPACE_TIMER, SPACE_SETTLE_MS);
+        tracing::info!(
+            monitor = key.0,
+            zone,
+            workspace = number,
+            windows = showing.len(),
+            "Workspace shown in a zone"
+        );
+        if focus {
+            self.focus_group(key, zone);
+        }
+        self.taskbars_dirty = true;
+    }
+
+    /// Hides the group `outgoing` that was shown in zone `zone` at `key`
+    /// (see [`Wm::hide_space`]). Nothing to hide for a zone that held
+    /// nothing.
+    fn hide_group(&mut self, key: &WsKey, zone: usize, mut outgoing: ZoneContent, now: Instant) {
+        if outgoing.group.is_none() {
+            if outgoing.is_unused() {
+                return;
+            }
+            let (number, name) = self.number_for_zone(key, zone);
+            outgoing.group = Some(GroupTag {
+                name,
+                ..GroupTag::new(number)
+            });
+        }
+        let fit = self.fit_for(&key.0);
+        let (rect, gap) = self
+            .workspaces
+            .get(key)
+            .and_then(|ws| {
+                let last = ws.zones().len().checked_sub(1)?;
+                Some((ws.zones()[zone.min(last)].rect, ws.gap()))
+            })
+            .unwrap_or((Rect::new(0, 0, 1920, 1080), 0));
+        let hidden = Workspace::from_zone(outgoing, rect, gap, fit);
+        self.hide_space(key, Some(zone), hidden, now);
+    }
+
+    /// Action `workspace N` in workspace mode "zone": shows group N in its
+    /// zone (the focus goes there), brings it over from another desktop or
+    /// from a monitor that is gone, or makes it in the zone in use (`here`,
+    /// if given).
+    fn show_group(&mut self, number: u32, here: Option<(WsKey, usize)>) -> Result<(), String> {
+        let here = match here {
+            Some(here) => here,
+            None => self.current_space()?,
+        };
+        if let Some((key, Some(zone))) = self.shown_place(number) {
+            if key.1 == here.0.1 && self.area_for(&key.0).is_some() {
+                self.focus_group(&key, zone);
+                return Ok(());
+            }
+            return self.bring_group(number, &here.0, here.1);
+        }
+        if let Some(hidden) = self.spaces.get(number) {
+            let location = hidden.location.clone();
+            if let Some(zone) = hidden.zone
+                && location.1 == here.0.1
+                && self.area_for(&location.0).is_some()
+            {
+                let hidden = self.spaces.take(number).expect("found above");
+                self.put_group(&location, zone, hidden.workspace, true);
+                return Ok(());
+            }
+            return self.bring_group(number, &here.0, here.1);
+        }
+        if self.parked_groups().any(|n| n == number) {
+            return Err(format!(
+                "workspace {number} is on a monitor that is not connected"
+            ));
+        }
+        let group = self.new_group(number, &here.0, here.1);
+        self.put_group(&here.0, here.1, group, true);
+        Ok(())
+    }
+
+    /// Brings group `number` into zone `zone` at `target` and shows it
+    /// there: from another zone, monitor or desktop, or from a monitor that
+    /// is gone. The group shown there is hidden; the zone it leaves gets
+    /// back the group hidden there last.
+    fn bring_group(&mut self, number: u32, target: &WsKey, zone: usize) -> Result<(), String> {
+        let shown = self
+            .shown_place(number)
+            .and_then(|(key, z)| Some((key, z?)));
+        let from = match &shown {
+            Some((key, z)) if key == target && *z == zone => {
+                self.focus_group(target, zone);
+                return Ok(());
+            }
+            Some((key, _)) => key.clone(),
+            None => self
+                .spaces
+                .get(number)
+                .map(|h| h.location.clone())
+                .ok_or_else(|| format!("workspace {number} does not exist"))?,
+        };
+        if self.area_for(&target.0).is_none() {
+            return Err("that monitor is not connected".into());
+        }
+        let desktop = if from.1 == target.1 {
+            None
+        } else {
+            self.require_desktop_control()?;
+            let index = self
+                .desktop_ids
+                .iter()
+                .position(|d| *d == target.1)
+                .ok_or("the desktop is not known")?;
+            Some(index)
+        };
+        let mut group = match &shown {
+            Some((key, z)) => {
+                let fit = self.fit_for(&key.0);
+                let ws = self.workspaces.get_mut(key).expect("shown there");
+                let rect = ws.zones()[*z].rect;
+                let gap = ws.gap();
+                let content = ws.take_zone(*z);
+                Workspace::from_zone(content, rect, gap, fit)
+            }
+            None => self.spaces.take(number).expect("hidden").workspace,
+        };
+        // To the other desktop first (see `bring_space`).
+        let mut stayed = Vec::new();
+        if let Some(index) = desktop {
+            for id in group.windows() {
+                let window = Window::from_id(id);
+                if let Err(e) = vdesk::move_window(window, index) {
+                    tracing::warn!(hwnd = id, "Window stays on its desktop: {e}");
+                    group.remove(id);
+                    stayed.push(window);
+                }
+            }
+        }
+        tracing::info!(
+            workspace = number,
+            from = from.0,
+            to = target.0,
+            zone,
+            desktop = desktop.is_some(),
+            "Workspace moved to a zone"
+        );
+        self.put_group(target, zone, group, true);
+        if let Some((key, z)) = shown {
+            match self.spaces.latest_in(&key, Some(z)) {
+                Some(next) => {
+                    let hidden = self.spaces.take(next).expect("hidden there");
+                    self.put_group(&key, z, hidden.workspace, false);
+                }
+                None => self.apply(&key),
+            }
+        }
+        for window in stayed {
+            if let Some(tracked) = self.windows.get_mut(&window) {
+                tracked.minimized = window.is_minimized();
+            }
+            if !window.is_minimized() {
+                self.tile(window, None);
+            }
+        }
+        self.taskbars_dirty = true;
+        Ok(())
+    }
+
+    /// Action `move-workspace` in workspace mode "zone": the group in use
+    /// to the zone in that direction, also on another monitor.
+    fn move_group_dir(&mut self, dir: Direction) -> Result<(), String> {
+        let (key, zone) = self.current_space()?;
+        let number = self
+            .workspaces
+            .get(&key)
+            .and_then(|ws| ws.group(zone))
+            .map(|g| g.number)
+            .ok_or("no workspace in this zone")?;
+        let from = self.workspaces[&key].zones()[zone].rect;
+        let monitors: Vec<WsKey> = self
+            .monitors
+            .iter()
+            .map(|m| (m.id.clone(), key.1.clone()))
+            .collect();
+        let mut zones: Vec<((WsKey, usize), Rect)> = Vec::new();
+        for other in monitors {
+            let ws = self.workspace_mut(&other);
+            for (index, z) in ws.zones().iter().enumerate() {
+                if other != key || index != zone {
+                    zones.push(((other.clone(), index), z.rect));
+                }
+            }
+        }
+        let found = nav::neighbor(
+            from,
+            dir,
+            zones.iter().enumerate().map(|(i, (_, rect))| (i, *rect)),
+        )
+        .ok_or_else(|| format!("no zone in direction {dir}"))?;
+        let (target, target_zone) = zones.swap_remove(found).0;
+        self.bring_group(number, &target, target_zone)
+    }
+
+    /// Group `number` to zone `zone` of monitor `monitor` on the current
+    /// desktop, where it is shown (from the launcher or a task bar menu).
+    fn move_group_to_zone(
+        &mut self,
+        number: u32,
+        monitor: &str,
+        zone: usize,
+    ) -> Result<(), String> {
+        self.spaces_on()?;
+        let target = (monitor.to_owned(), self.current_desktop());
+        self.bring_group(number, &target, zone)
+    }
+
+    /// Workspace mode "zone": moves a window into group `number` (a
+    /// floating one is tiled there): into its zone if it is shown,
+    /// minimized with it if it is hidden. A group that does not exist is
+    /// made, hidden, for the window's zone. The focus moves on if the
+    /// window had it.
+    fn send_to_group(&mut self, window: Window, number: u32) -> Result<(), String> {
+        self.require_not_scratchpad(window)?;
+        let from = self.workspace_of(window);
+        let from_zone = from
+            .as_ref()
+            .and_then(|key| self.workspaces[key].zone_of(window.id()));
+        if let (Some(key), Some(zone)) = (&from, from_zone)
+            && self.workspaces[key]
+                .group(zone)
+                .is_some_and(|g| g.number == number)
+        {
+            return Ok(());
+        }
+        let here = from.clone().unwrap_or_else(|| self.key_for_window(window));
+        let here_zone = from_zone
+            .or_else(|| self.window_zone(&here, window))
+            .unwrap_or(0);
+        let shown = self
+            .shown_place(number)
+            .and_then(|(key, zone)| Some((key, zone?)));
+        let hidden = self.spaces.get(number).map(|h| h.location.clone());
+        if shown.is_none() && hidden.is_none() && self.parked_groups().any(|n| n == number) {
+            return Err(format!(
+                "workspace {number} is on a monitor that is not connected"
+            ));
+        }
+        let location = shown
+            .as_ref()
+            .map(|(key, _)| key.clone())
+            .or(hidden)
+            .unwrap_or_else(|| here.clone());
+        if location.1 != here.1 {
+            self.require_desktop_control()?;
+            let index = self
+                .desktop_ids
+                .iter()
+                .position(|d| *d == location.1)
+                .ok_or("the desktop of that workspace is not known")?;
+            vdesk::move_window(window, index)?;
+        }
+        let focused = self.focused() == Some(window);
+        let maximized = window.is_maximized();
+        self.cast_windows.remove(&window);
+        self.mark_tiled(window, window.rect());
+        self.untile(window);
+        if let Some(tracked) = self.windows.get_mut(&window) {
+            tracked.slot = None;
+            tracked.drift = None;
+        }
+        match shown {
+            Some((key, zone)) => {
+                self.workspace_mut(&key)
+                    .insert(window.id(), Some(zone), None);
+                self.apply(&key);
+                if maximized {
+                    self.unmaximize_inserted(window);
+                }
+            }
+            None => {
+                if self.spaces.get(number).is_none() {
+                    let group = self.new_group(number, &location, here_zone);
+                    self.spaces
+                        .hide_in(location.clone(), Some(here_zone), group);
+                }
+                let fit = self.fit_for(&location.0);
+                let hidden = self.spaces.get_mut(number).expect("hidden there");
+                hidden.workspace.set_fit(fit);
+                hidden.workspace.insert(window.id(), None, None);
+                if let Some(tracked) = self.windows.get_mut(&window) {
+                    tracked.minimized = true;
+                    tracked.space_change = Some(Instant::now());
+                }
+                self.drifting.remove(&window);
+                position::minimize_inactive(window);
+                self.timers.set(SPACE_TIMER, SPACE_SETTLE_MS);
+            }
+        }
+        tracing::info!(
+            hwnd = window.id(),
+            workspace = number,
+            "Window moved to workspace"
+        );
+        if focused {
+            match (from, from_zone) {
+                (Some(key), Some(zone)) => self.focus_group(&key, zone),
+                // A floating window that is minimized now.
+                _ if self.spaces.contains(window.id()) => {
+                    position::focus_shell();
+                }
+                _ => {}
+            }
+        }
+        self.taskbars_dirty = true;
+        Ok(())
+    }
+
+    /// The workspace mode in force changed (see [`effective_space_mode`]):
+    /// the hidden workspaces of the other mode are given up and their
+    /// windows restored (as when workspaces are switched off), and the
+    /// numbering starts afresh.
+    fn change_space_mode(&mut self, mode: WorkspaceMode) {
+        tracing::info!(?mode, "Workspace mode changed");
+        self.dissolve_spaces();
+        self.space_reserve.clear();
+        self.space_mode = mode;
+        self.empty_focus = None;
+        let keys: Vec<WsKey> = self.workspaces.keys().cloned().collect();
+        for key in keys {
+            let zone_mode = self.zone_mode();
+            let ws = self.workspaces.get_mut(&key).expect("listed");
+            ws.clear_groups();
+            ws.number = 0;
+            ws.name = None;
+            if !zone_mode {
+                let (number, name) = self.number_for(&key);
+                let ws = self.workspaces.get_mut(&key).expect("listed");
+                (ws.number, ws.name) = (number, name);
+            }
+            self.apply(&key);
+        }
+        // Minimized windows return to whatever is shown at their places
+        // now; their old numbers belong to the other mode.
+        let zone_mode = self.zone_mode();
+        let numbers: Vec<(Window, u32)> = self
+            .windows
+            .iter()
+            .filter_map(|(window, tracked)| {
+                let slot = tracked.slot.as_ref()?;
+                let ws = self.workspaces.get(&slot.key);
+                let number = match ws {
+                    Some(ws) if zone_mode => ws.group(slot.zone).map_or(0, |g| g.number),
+                    Some(ws) => ws.number,
+                    None => 0,
+                };
+                Some((*window, number))
+            })
+            .collect();
+        for (window, number) in numbers {
+            if let Some(slot) = self.windows.get_mut(&window).and_then(|t| t.slot.as_mut()) {
+                slot.number = number;
+            }
+        }
+        self.taskbars_dirty = true;
     }
 
     /// The user restored a window of a hidden workspace (from the taskbar
@@ -4847,13 +5745,30 @@ impl Wm {
         let Some(number) = number else {
             return false;
         };
-        let location = self.spaces.get(number).expect("hidden").location.clone();
+        let hidden = self.spaces.get(number).expect("hidden");
+        let location = hidden.location.clone();
+        let group_zone = hidden.zone;
         tracing::info!(
             hwnd = window.id(),
             workspace = number,
             "A window of a hidden workspace was restored, showing it"
         );
-        if location.1 == self.current_desktop() && self.area_for(&location.0).is_some() {
+        if let Some(zone) = group_zone {
+            let here = location.1 == self.current_desktop() && self.area_for(&location.0).is_some();
+            let shown = if here {
+                let hidden = self.spaces.take(number).expect("hidden");
+                self.put_group(&location, zone, hidden.workspace, false);
+                Ok(())
+            } else {
+                let target = self.key_for_window(window);
+                let at = self.window_zone(&target, window).unwrap_or(zone);
+                self.bring_group(number, &target, at)
+            };
+            if let Err(e) = shown {
+                tracing::warn!("{e}");
+                return false;
+            }
+        } else if location.1 == self.current_desktop() && self.area_for(&location.0).is_some() {
             let hidden = self.spaces.take(number).expect("hidden");
             self.put_on(&location, hidden.workspace, false);
         } else {
@@ -4921,6 +5836,9 @@ impl Wm {
         if private {
             return Vec::new();
         }
+        if self.zone_mode() {
+            return self.group_buttons(monitor, desktop, primary);
+        }
         let shown = self
             .workspaces
             .get(&(monitor.to_owned(), desktop.to_owned()));
@@ -4942,10 +5860,75 @@ impl Wm {
                 number: ws.number,
                 label: ws.label(),
                 state,
+                anchor: None,
             })
             .collect();
         buttons.sort_by_key(|b| b.number);
         buttons
+    }
+
+    /// The buttons of the groups of windows of `monitor` on `desktop`
+    /// (workspace mode "zone"), each at its zone: the group shown there and
+    /// those hidden there; the `primary` monitor also those of monitors
+    /// that are not connected, after the desktop label.
+    fn group_buttons(&self, monitor: &str, desktop: &str, primary: bool) -> Vec<SpaceButton> {
+        let key = (monitor.to_owned(), desktop.to_owned());
+        let ws = self.workspaces.get(&key);
+        let spans = ws.map_or_else(Vec::new, |ws| {
+            taskbar::merge_spans(ws.zones().iter().map(|z| (z.rect.x, z.rect.right())))
+        });
+        let anchor = |zone: usize| {
+            let x = ws?.zones().get(zone)?.rect.x;
+            spans
+                .iter()
+                .find(|(left, right)| (*left..*right).contains(&x))
+                .map(|(left, _)| *left)
+        };
+        let last = ws.map_or(0, |ws| ws.zones().len().saturating_sub(1));
+        let label = |number: u32, name: Option<&str>| match name {
+            Some(name) => format!("{number}: {name}"),
+            None => number.to_string(),
+        };
+        // (zone, button); zone `usize::MAX` for those of other monitors.
+        let mut buttons: Vec<(usize, SpaceButton)> = Vec::new();
+        if let Some(ws) = ws {
+            for (zone, z) in ws.zones().iter().enumerate() {
+                if let Some(group) = &z.group {
+                    buttons.push((
+                        zone,
+                        SpaceButton {
+                            number: group.number,
+                            label: label(group.number, group.name.as_deref()),
+                            state: SpaceState::Shown,
+                            anchor: anchor(zone),
+                        },
+                    ));
+                }
+            }
+        }
+        for hidden in self.spaces.iter().filter(|h| h.location.1 == desktop) {
+            let here = hidden.location.0 == monitor;
+            if !here && !(primary && self.area_for(&hidden.location.0).is_none()) {
+                continue;
+            }
+            let zone = if here {
+                hidden.zone.unwrap_or(0).min(last)
+            } else {
+                usize::MAX
+            };
+            let ws = &hidden.workspace;
+            buttons.push((
+                zone,
+                SpaceButton {
+                    number: ws.number,
+                    label: label(ws.number, ws.name.as_deref()),
+                    state: SpaceState::Hidden,
+                    anchor: if here { anchor(zone) } else { None },
+                },
+            ));
+        }
+        buttons.sort_by_key(|(zone, b)| (*zone, b.number));
+        buttons.into_iter().map(|(_, b)| b).collect()
     }
 
     /// The menu of a workspace button: show it, rename it, move it to
@@ -4955,6 +5938,10 @@ impl Wm {
             return;
         };
         let here = slot.monitor.clone();
+        if self.zone_mode() {
+            self.group_menu(bar, number, &here);
+            return;
+        }
         let mut monitors: Vec<&Monitor> = self.monitors.iter().collect();
         monitors.sort_by_key(|m| (m.rect.x, m.rect.y));
         let monitor_ids: Vec<String> = monitors.iter().map(|m| m.id.clone()).collect();
@@ -5010,6 +5997,74 @@ impl Wm {
         self.taskbars_dirty = true;
     }
 
+    /// The menu of a group's button (workspace mode "zone"): show it,
+    /// rename it, move it to a zone of a monitor.
+    fn group_menu(&mut self, bar: usize, number: u32, here: &str) {
+        let desktop = self.current_desktop();
+        let mut monitors: Vec<(String, String)> = self
+            .monitors
+            .iter()
+            .map(|m| (m.id.clone(), m.name.clone()))
+            .collect();
+        monitors.sort_by_key(|(id, _)| {
+            self.monitors
+                .iter()
+                .find(|m| m.id == *id)
+                .map_or((0, 0), |m| (m.rect.x, m.rect.y))
+        });
+        let shown = self.shown_place(number);
+        // (monitor, zone) of each entry of the submenu.
+        let mut targets: Vec<(String, usize)> = Vec::new();
+        let mut entries = Vec::new();
+        for (i, (id, name)) in monitors.iter().enumerate() {
+            let key = (id.clone(), desktop.clone());
+            let zones = self.workspace_mut(&key).zones().len();
+            for zone in 0..zones {
+                let current = shown
+                    .as_ref()
+                    .is_some_and(|(k, z)| *k == key && *z == Some(zone));
+                entries.push(MenuItem::Entry {
+                    id: MENU_SPACE_MONITOR + targets.len() as u32,
+                    label: format!("{}: {name}, zone {}", i + 1, zone + 1),
+                    checked: current,
+                    enabled: !current,
+                });
+                targets.push((id.clone(), zone));
+            }
+        }
+        let items = vec![
+            MenuItem::entry(MENU_SPACE_SHOW, "Show"),
+            MenuItem::entry(MENU_SPACE_RENAME, "Rename\u{2026}"),
+            MenuItem::Submenu {
+                label: "Move to zone".into(),
+                items: entries,
+            },
+        ];
+        let (x, y) = position::cursor_pos();
+        let Some(choice) = self
+            .taskbars
+            .iter()
+            .find(|s| s.id == bar)
+            .and_then(|slot| slot.bar.menu(x, y, &items))
+        else {
+            return;
+        };
+        let result = match choice {
+            MENU_SPACE_SHOW => self.show_workspace(number, Some(here)),
+            MENU_SPACE_RENAME => self.open_rename(number, here),
+            id if id >= MENU_SPACE_MONITOR => match targets.get((id - MENU_SPACE_MONITOR) as usize)
+            {
+                Some((monitor, zone)) => self.move_group_to_zone(number, monitor, *zone),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            tracing::warn!("{e}");
+        }
+        self.taskbars_dirty = true;
+    }
+
     /// A minimized window whose place is in a workspace that is hidden now
     /// goes back into that workspace (see [`Wm::end_privacy`]). `false` if
     /// its workspace is not hidden.
@@ -5033,24 +6088,41 @@ impl Wm {
     /// and place of each, the hidden ones with their windows and
     /// arrangements, and those of the last run that have not come back.
     fn saved_spaces(&self) -> Vec<SavedSpace> {
+        // Those shown: the monitors' workspaces, or the groups in their
+        // zones (workspace mode "zone").
+        let shown = |key: &WsKey, ws: &Workspace| -> Vec<SavedSpace> {
+            if !self.zone_mode() {
+                return vec![SavedSpace {
+                    number: ws.number,
+                    name: ws.name.clone(),
+                    visible: true,
+                    zone: None,
+                    workspace: saved_workspace(key, ws),
+                }];
+            }
+            ws.zones()
+                .iter()
+                .enumerate()
+                .filter_map(|(zone, z)| {
+                    let group = z.group.as_ref()?;
+                    Some(SavedSpace {
+                        number: group.number,
+                        name: group.name.clone(),
+                        visible: true,
+                        zone: Some(zone),
+                        workspace: saved_workspace(key, ws),
+                    })
+                })
+                .collect()
+        };
         let mut saved: Vec<SavedSpace> = self
             .workspaces
             .iter()
-            .map(|(key, ws)| SavedSpace {
-                number: ws.number,
-                name: ws.name.clone(),
-                visible: true,
-                workspace: saved_workspace(key, ws),
-            })
+            .flat_map(|(key, ws)| shown(key, ws))
             .collect();
         for (monitor, desktop, ws) in self.parked.workspaces() {
             let key = (monitor.to_owned(), desktop.clone());
-            saved.push(SavedSpace {
-                number: ws.number,
-                name: ws.name.clone(),
-                visible: true,
-                workspace: saved_workspace(&key, ws),
-            });
+            saved.extend(shown(&key, ws));
         }
         for hidden in self.spaces.iter() {
             let ws = &hidden.workspace;
@@ -5079,7 +6151,8 @@ impl Wm {
                     exe: tracked.exe.clone(),
                     class: tracked.class.clone(),
                     title: tracked.title.clone(),
-                    zone: slot.zone,
+                    // A group has a single zone.
+                    zone: if hidden.zone.is_some() { 0 } else { slot.zone },
                     stack: None,
                     closed: false,
                     hwnd: Some(window.id()),
@@ -5091,6 +6164,7 @@ impl Wm {
                 number: ws.number,
                 name: ws.name.clone(),
                 visible: false,
+                zone: hidden.zone,
                 workspace,
             });
         }
@@ -5118,6 +6192,9 @@ impl Wm {
             .cloned()
             .collect();
         self.space_reserve.retain(|s| s.visible);
+        // Those shown in the other workspace mode do not come back.
+        let zone_mode = self.zone_mode();
+        self.space_reserve.retain(|s| s.zone.is_some() == zone_mode);
         // Those of desktops that are gone do not come back.
         if !self.desktop_ids.is_empty() {
             let desktops = &self.desktop_ids;
@@ -5136,13 +6213,39 @@ impl Wm {
             if !self.desktop_ids.is_empty() && !self.desktop_ids.contains(&location.1) {
                 continue;
             }
-            let mut workspace = match self.layout_zones(&location.0, &saved.workspace.layout) {
-                Some((name, zones, gap)) => Workspace::new(name, &zones, gap),
-                None => Workspace::new(
-                    saved.workspace.layout.clone(),
-                    &vec![Rect::new(0, 0, 1920, 1080); saved.workspace.zones.len().max(1)],
-                    0,
-                ),
+            // Hidden in the other workspace mode: its windows are restored,
+            // as when the mode changes while Tessera runs.
+            if saved.zone.is_some() != zone_mode {
+                let ids = self.match_hidden_windows(&saved.workspace);
+                tracing::info!(
+                    workspace = saved.number,
+                    windows = ids.len(),
+                    "Hidden in the other workspace mode, restoring its windows"
+                );
+                for id in ids.into_values() {
+                    position::show_quietly(Window::from_id(id));
+                }
+                continue;
+            }
+            let mut workspace = match saved.zone {
+                // A group of windows: one zone, as large as the monitor's
+                // area until it is shown in a zone.
+                Some(_) => {
+                    let (area, gap) = self
+                        .area_for(&location.0)
+                        .unwrap_or((Rect::new(0, 0, 1920, 1080), 0));
+                    let mut ws = Workspace::new(GROUP_LAYOUT, &[area], gap);
+                    ws.set_fit(self.fit_for(&location.0));
+                    ws
+                }
+                None => match self.layout_zones(&location.0, &saved.workspace.layout) {
+                    Some((name, zones, gap)) => Workspace::new(name, &zones, gap),
+                    None => Workspace::new(
+                        saved.workspace.layout.clone(),
+                        &vec![Rect::new(0, 0, 1920, 1080); saved.workspace.zones.len().max(1)],
+                        0,
+                    ),
+                },
             };
             workspace.number = saved.number;
             workspace.name.clone_from(&saved.name);
@@ -5172,7 +6275,7 @@ impl Wm {
                 windows = ids.len(),
                 "Hidden workspace back"
             );
-            self.spaces.hide(location, workspace);
+            self.spaces.hide_in(location, saved.zone, workspace);
         }
         self.taskbars_dirty = true;
         if !self.spaces_enabled() {
@@ -5226,6 +6329,7 @@ impl Wm {
     /// Rearranges all windows of a workspace (in a batch phase only at its
     /// end).
     fn apply(&mut self, key: &WsKey) {
+        self.ensure_space_groups(key);
         if let Some(batch) = &mut self.batch {
             if !batch.keys.contains(key) {
                 batch.keys.push(key.clone());
@@ -5533,7 +6637,76 @@ impl Wm {
         if status != self.status {
             self.status = status;
             self.taskbars_dirty = true;
+            // A reading shown in words follows.
+            if let Some((bar, Hover::Indicator(kind))) = self.hover
+                && self.tooltip.is_visible()
+            {
+                self.show_reading(bar, kind);
+            }
         }
+    }
+
+    /// The menu of the mode button of zone `zone` on task bar `bar`: the
+    /// zone modes, the current one checked; the chosen one rearranges the
+    /// zone.
+    fn zone_mode_menu(&mut self, bar: usize, zone: usize) {
+        let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
+            return;
+        };
+        let key = (slot.monitor.clone(), self.current_desktop());
+        let Some(current) = self
+            .workspaces
+            .get(&key)
+            .and_then(|ws| ws.zones().get(zone))
+            .map(|z| z.mode)
+        else {
+            return;
+        };
+        let items: Vec<MenuItem> = ZONE_MODES
+            .iter()
+            .enumerate()
+            .map(|(i, (mode, label))| MenuItem::Entry {
+                id: MENU_ZONE_MODE + i as u32,
+                label: (*label).into(),
+                checked: *mode == current,
+                enabled: true,
+            })
+            .collect();
+        let (x, y) = slot
+            .bar
+            .zone_button_rect(zone)
+            .map_or_else(position::cursor_pos, |r| (r.x, r.bottom()));
+        let previous = position::foreground();
+        let chosen = slot.bar.menu(x, y, &items);
+        let mode = chosen
+            .and_then(|id| id.checked_sub(MENU_ZONE_MODE))
+            .and_then(|i| ZONE_MODES.get(i as usize))
+            .map(|(mode, _)| *mode);
+        if let Some(mode) = mode
+            && mode != current
+            && let Some(ws) = self.workspaces.get_mut(&key)
+            && zone < ws.zones().len()
+        {
+            // The window that had the focus stays in front, if it is there.
+            let keep = previous
+                .map(|w| w.id())
+                .filter(|id| ws.zone_of(*id) == Some(zone))
+                .or_else(|| ws.zones()[zone].tree.windows().first().copied());
+            ws.set_zone_mode(zone, mode, keep);
+            tracing::info!(monitor = key.0, zone = zone + 1, ?mode, "Zone mode changed");
+            self.apply(&key);
+        }
+        // The task bar took the focus for its menu.
+        match previous.filter(|w| w.exists() && !w.is_minimized() && !is_own_window(*w)) {
+            Some(window) => {
+                position::focus(window);
+            }
+            None if position::foreground().is_some_and(is_own_window) => {
+                position::focus_shell();
+            }
+            None => {}
+        }
+        self.taskbars_dirty = true;
     }
 
     /// The power menu of the power button of a task bar: lock, sign out,
@@ -5694,6 +6867,26 @@ impl Wm {
                         segments[i].tasks.push(task);
                     }
                 }
+                // Optionally a mode button at the end of each zone's part.
+                let zone_buttons = match ws {
+                    Some(ws) if config.taskbar.zone_mode_buttons => ws
+                        .zones()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(zone, z)| {
+                            let right = segments
+                                .iter()
+                                .find(|s| (s.left..s.right).contains(&z.rect.x))?
+                                .right;
+                            Some(ZoneButton {
+                                zone,
+                                mode: z.mode,
+                                right,
+                            })
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 // Optionally only the primary monitor shows the indicators
                 // and the power button.
                 let extras = !config.taskbar.indicators_primary_only
@@ -5713,6 +6906,7 @@ impl Wm {
                         primary.is_some_and(|p| p.id == monitor.id),
                     ),
                     segments,
+                    zone_buttons,
                     clock: clock.clone(),
                     status: if extras {
                         self.status.clone()
@@ -5902,6 +7096,19 @@ impl Wm {
         let Some((name, zones, gap)) = self.layout_zones(&key.0, layout) else {
             return;
         };
+        if self.spaces_enabled() && self.zone_mode() {
+            // The groups stay in their zones; those of zones that are gone
+            // are hidden.
+            self.ensure_space_groups(key);
+            let gone = self.workspace_mut(key).regroup_zones(name, &zones, gap);
+            let now = Instant::now();
+            for (zone, content) in gone {
+                self.hide_group(key, zone, content, now);
+                self.timers.set(SPACE_TIMER, SPACE_SETTLE_MS);
+            }
+            self.apply(key);
+            return;
+        }
         self.workspace_mut(key).switch_layout(name, &zones, gap);
         self.apply(key);
     }
@@ -6456,14 +7663,21 @@ impl Wm {
                     .is_some_and(|t| t.minimized)
             })
             .collect();
+        let zone_mode = self.zone_mode();
         for &id in &minimized {
             let zone = workspace.take_out(id);
+            // In workspace mode "zone": the group of its zone.
+            let number = |zone: usize| match workspace.group(zone) {
+                Some(group) if zone_mode => group.number,
+                _ => workspace.number,
+            };
+            let slot = zone.map(|zone| Slot {
+                key: key.clone(),
+                zone,
+                number: number(zone),
+            });
             if let Some(tracked) = self.windows.get_mut(&Window::from_id(id)) {
-                tracked.slot = zone.map(|zone| Slot {
-                    key: key.clone(),
-                    zone,
-                    number: workspace.number,
-                });
+                tracked.slot = slot;
             }
         }
         if !minimized.is_empty() {
@@ -6655,7 +7869,11 @@ impl Wm {
             };
             workspace.paused = paused;
             workspace.restore_modes(&modes);
-            (workspace.number, workspace.name) = self.number_for(key);
+            // In workspace mode "zone" the zones' groups have the numbers
+            // (see `ensure_space_groups`).
+            if !self.zone_mode() {
+                (workspace.number, workspace.name) = self.number_for(key);
+            }
             tracing::debug!(
                 monitor = key.0,
                 workspace = workspace.number,
@@ -6982,6 +8200,17 @@ fn props(tracked: &Tracked) -> WindowProps<'_> {
 }
 
 /// How a workspace is remembered, without its windows and arrangements.
+/// The workspace mode in force: that of the configuration while
+/// workspaces are on; without them a monitor's workspace is all there is.
+fn effective_space_mode(config: &LoadedConfig) -> WorkspaceMode {
+    let general = &config.config.general;
+    if general.workspaces {
+        general.workspace_mode
+    } else {
+        WorkspaceMode::Monitor
+    }
+}
+
 fn saved_workspace((monitor, desktop): &WsKey, ws: &Workspace) -> SavedWorkspace {
     SavedWorkspace {
         monitor: monitor.clone(),

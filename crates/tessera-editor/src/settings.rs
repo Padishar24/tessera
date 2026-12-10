@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use eframe::egui::{self, Color32};
 use tessera_core::config::{
     AutoApply, BarPosition, Color, Config, Displays, DragModifier, Memory, MonitorConfig, TaskBar,
+    WorkspaceMode,
 };
 use tessera_core::geometry::Rect;
 use tessera_core::ipc::{Request, Response};
@@ -359,6 +360,30 @@ impl SettingsApp {
                     ui.checkbox(&mut c.general.workspaces, "");
                 },
             );
+            row(
+                ui,
+                "Workspace is",
+                "Monitor: a workspace is a monitor's layout with its zones and windows, \
+                 and every monitor shows one. Zone: a workspace is a group of windows in \
+                 one zone, and every zone shows one; the keys then show, pull and move \
+                 groups between zones (Win+Ctrl+Alt+arrow: to the neighbouring zone).",
+                |ui| {
+                    ui.add_enabled_ui(c.general.workspaces, |ui| {
+                        egui::ComboBox::from_id_salt("workspace_mode")
+                            .selected_text(workspace_mode_label(c.general.workspace_mode))
+                            .width(CONTROL_WIDTH)
+                            .show_ui(ui, |ui| {
+                                for mode in [WorkspaceMode::Monitor, WorkspaceMode::Zone] {
+                                    ui.selectable_value(
+                                        &mut c.general.workspace_mode,
+                                        mode,
+                                        workspace_mode_label(mode),
+                                    );
+                                }
+                            });
+                    });
+                },
+            );
         });
         section(ui, "Dragging", |ui| {
             row(
@@ -507,7 +532,7 @@ impl SettingsApp {
                 ui,
                 on,
                 "Window preview",
-                "A live picture of the window while the pointer rests on its entry.",
+                "A live picture of the window while the pointer rests on its entry or drags it.",
                 |ui| {
                     ui.checkbox(&mut c.taskbar.preview, "");
                 },
@@ -519,6 +544,17 @@ impl SettingsApp {
                 "A close button at the right end of each window's entry.",
                 |ui| {
                     ui.checkbox(&mut c.taskbar.close_buttons, "");
+                },
+            );
+            row_if(
+                ui,
+                on,
+                "Zone mode buttons",
+                "A button at the end of each zone's part of the bar that shows how the \
+                 zone arranges its windows (auto, stack, columns, rows); a click offers \
+                 the others.",
+                |ui| {
+                    ui.checkbox(&mut c.taskbar.zone_mode_buttons, "");
                 },
             );
             row_if(
@@ -1165,6 +1201,13 @@ fn position(ui: &mut egui::Ui, value: &mut BarPosition) {
         if ui.add(button).clicked() {
             *value = at;
         }
+    }
+}
+
+fn workspace_mode_label(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::Monitor => "A monitor's layout",
+        WorkspaceMode::Zone => "A group in a zone",
     }
 }
 

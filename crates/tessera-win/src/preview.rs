@@ -47,11 +47,17 @@ fn fit(source: (i32, i32), max: (i32, i32)) -> (i32, i32) {
 }
 
 /// Where a popup of `size` goes: centered below `anchor`, moved as far as
-/// needed to stay within `bounds`.
-fn place(anchor: Rect, size: (i32, i32), distance: i32, bounds: Rect) -> Rect {
+/// needed to stay within `bounds`; above it where there is no room below.
+pub(crate) fn place(anchor: Rect, size: (i32, i32), distance: i32, bounds: Rect) -> Rect {
     let x = anchor.x + (anchor.width - size.0) / 2;
     let x = x.min(bounds.right() - size.0).max(bounds.x);
-    Rect::new(x, anchor.bottom() + distance, size.0, size.1)
+    let below = anchor.bottom() + distance;
+    let y = if below + size.1 > bounds.bottom() {
+        (anchor.y - distance - size.1).max(bounds.y)
+    } else {
+        below
+    };
+    Rect::new(x, y, size.0, size.1)
 }
 
 pub struct Preview {
@@ -268,5 +274,8 @@ mod tests {
             place(Rect::new(-1900, 3, 60, 26), (332, 192), 4, other).x,
             -1920
         );
+        // No room below: above the anchor.
+        let low = Rect::new(400, 1000, 4, 20);
+        assert_eq!(place(low, (332, 192), 4, bounds).y, 1000 - 4 - 192);
     }
 }

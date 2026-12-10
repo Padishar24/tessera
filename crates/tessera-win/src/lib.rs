@@ -25,5 +25,6 @@ pub mod recorder;
 pub mod shell;
 pub mod tabbar;
 pub mod taskbar;
+pub mod tooltip;
 pub mod vdesk;
 pub mod window;
