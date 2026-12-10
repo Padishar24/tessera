@@ -46,6 +46,9 @@ pub enum Action {
     /// Workspace, by its number: shown on its monitor, or brought to the
     /// one in use from another desktop; created if it does not exist.
     ShowWorkspace(u8),
+    /// Workspace, by its number, shown on the monitor in use, wherever it
+    /// is now; created there if it does not exist.
+    PullWorkspace(u8),
     /// The focused window into a workspace, by its number.
     MoveToWorkspace(u8),
     /// The workspace in use to the monitor in that direction.
@@ -130,9 +133,10 @@ impl Action {
             | Action::Resize(_)
             | Action::ToggleMonocle
             | Action::CycleLayout(_) => Group::StacksAndLayout,
-            Action::ShowWorkspace(_) | Action::MoveToWorkspace(_) | Action::MoveWorkspace(_) => {
-                Group::Workspaces
-            }
+            Action::ShowWorkspace(_)
+            | Action::PullWorkspace(_)
+            | Action::MoveToWorkspace(_)
+            | Action::MoveWorkspace(_) => Group::Workspaces,
             Action::SwitchDesktop(_) | Action::MoveToDesktop(_) => Group::Desktops,
             Action::ToggleScratchpad(_) | Action::TogglePrivacy => Group::Scratchpads,
             Action::OpenEditor
@@ -163,6 +167,7 @@ impl Action {
             Action::CycleLayout(Cycle::Prev) => "Previous layout".into(),
             Action::TogglePause => "Pause tiling on this monitor".into(),
             Action::ShowWorkspace(n) => format!("Show workspace {n}"),
+            Action::PullWorkspace(n) => format!("Pull workspace {n} to this monitor"),
             Action::MoveToWorkspace(n) => format!("Move window to workspace {n}"),
             Action::MoveWorkspace(d) => {
                 let side = match d {
@@ -218,6 +223,7 @@ impl Action {
             Action::CycleLayout(Cycle::Prev),
         ]);
         all.extend(numbers.clone().map(Action::ShowWorkspace));
+        all.extend(numbers.clone().map(Action::PullWorkspace));
         all.extend(numbers.clone().map(Action::MoveToWorkspace));
         all.extend(directions.map(Action::MoveWorkspace));
         all.extend(numbers.clone().map(Action::SwitchDesktop));
@@ -320,6 +326,7 @@ impl FromStr for Action {
             "cycle-layout" => Ok(Action::CycleLayout(cycle()?)),
             "toggle-pause" => none(Action::TogglePause),
             "workspace" => Ok(Action::ShowWorkspace(number()?)),
+            "pull-workspace" => Ok(Action::PullWorkspace(number()?)),
             "move-to-workspace" => Ok(Action::MoveToWorkspace(number()?)),
             "move-workspace" => Ok(Action::MoveWorkspace(direction()?)),
             "switch-desktop" => Ok(Action::SwitchDesktop(number()?)),
@@ -377,6 +384,7 @@ impl fmt::Display for Action {
             Action::CycleLayout(c) => write!(f, "cycle-layout {c}"),
             Action::TogglePause => f.write_str("toggle-pause"),
             Action::ShowWorkspace(n) => write!(f, "workspace {n}"),
+            Action::PullWorkspace(n) => write!(f, "pull-workspace {n}"),
             Action::MoveToWorkspace(n) => write!(f, "move-to-workspace {n}"),
             Action::MoveWorkspace(d) => write!(f, "move-workspace {d}"),
             Action::SwitchDesktop(n) => write!(f, "switch-desktop {n}"),
@@ -414,6 +422,7 @@ mod tests {
             "switch-desktop 2",
             "move-to-desktop 9",
             "workspace 3",
+            "pull-workspace 4",
             "move-to-workspace 12",
             "move-workspace right",
             "hint",
@@ -440,6 +449,7 @@ mod tests {
         assert!(!all.contains(&Action::ToggleScratchpad(3)));
         assert!(all.contains(&Action::MoveToDesktop(9)));
         assert!(all.contains(&Action::ShowWorkspace(9)));
+        assert!(all.contains(&Action::PullWorkspace(9)));
         assert!(all.contains(&Action::MoveWorkspace(Direction::Up)));
         assert!(all.windows(2).all(|w| w[0].group() <= w[1].group()));
         for action in all {

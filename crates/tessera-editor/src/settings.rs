@@ -350,7 +350,8 @@ impl SettingsApp {
                 "Workspaces",
                 "Numbered workspaces like in i3: each monitor shows one, the others are \
                  hidden with their windows minimized. Win+Alt+N shows workspace N \
-                 (move-to-zone N goes to Win+Ctrl+N), Win+Alt+Shift+N moves the window \
+                 where it is (move-to-zone N goes to Win+Ctrl+Shift+N), Win+Ctrl+N \
+                 pulls it to the monitor you are on, Win+Alt+Shift+N moves the window \
                  there, Win+Ctrl+Alt+arrow moves the workspace to another monitor; \
                  shortcuts of your own for these keys take precedence. The task bar shows \
                  a button per workspace and the desktop as a label.",

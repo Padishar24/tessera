@@ -3309,6 +3309,7 @@ impl Wm {
             }),
             Action::TogglePause => self.toggle_pause(),
             Action::ShowWorkspace(n) => self.show_workspace(u32::from(n), None),
+            Action::PullWorkspace(n) => self.pull_workspace(u32::from(n)),
             Action::MoveToWorkspace(n) => self.move_to_workspace(u32::from(n)),
             Action::MoveWorkspace(dir) => self.move_workspace_dir(dir),
             Action::SwitchDesktop(n) => {
@@ -4603,6 +4604,19 @@ impl Wm {
         let workspace = self.new_space(number, &here.0);
         self.put_on(&here, workspace, true);
         Ok(())
+    }
+
+    /// Action `pull-workspace N`: shows it on the monitor in use, wherever
+    /// it is now; the monitor it leaves gets back the workspace hidden
+    /// there last. Made there if it does not exist.
+    fn pull_workspace(&mut self, number: u32) -> Result<(), String> {
+        self.spaces_on()?;
+        if self.shown_at(number).is_none() && self.spaces.get(number).is_none() {
+            // Not there yet, or waiting for a monitor that is gone.
+            return self.show_workspace(number, None);
+        }
+        let here = self.current_key()?;
+        self.bring_space(number, &here)
     }
 
     /// Brings workspace `number` to `target` and shows it there: from

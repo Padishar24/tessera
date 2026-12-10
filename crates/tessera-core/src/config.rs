@@ -592,9 +592,10 @@ impl LoadedConfig {
 /// The keys that workspaces take when they are on (`general.workspaces`),
 /// given the action each key is bound to already: Win+Alt+N shows
 /// workspace N unless it is bound to something other than `move-to-zone N`,
-/// which then goes to a free Win+Ctrl+N; Win+Alt+Shift+N moves the window
-/// to workspace N and Win+Ctrl+Alt+arrow the workspace to another monitor,
-/// where free. A pair whose key is bound already replaces that binding.
+/// which then goes to a free Win+Ctrl+Shift+N; Win+Ctrl+N pulls workspace N
+/// to the monitor in use, Win+Alt+Shift+N moves the window to workspace N
+/// and Win+Ctrl+Alt+arrow the workspace to another monitor, where free. A
+/// pair whose key is bound already replaces that binding.
 pub fn workspace_keys(bound: impl Fn(KeyCombo) -> Option<Action>) -> Vec<(KeyCombo, Action)> {
     let combo = |text: String| text.parse::<KeyCombo>().expect("valid key combination");
     let mut keys = Vec::new();
@@ -604,12 +605,16 @@ pub fn workspace_keys(bound: impl Fn(KeyCombo) -> Option<Action>) -> Vec<(KeyCom
             None => keys.push((show, Action::ShowWorkspace(n))),
             Some(Action::MoveToZone(zone)) if zone == n => {
                 keys.push((show, Action::ShowWorkspace(n)));
-                let zone_key = combo(format!("win+ctrl+{n}"));
+                let zone_key = combo(format!("win+ctrl+shift+{n}"));
                 if bound(zone_key).is_none() {
                     keys.push((zone_key, Action::MoveToZone(n)));
                 }
             }
             Some(_) => {}
+        }
+        let pull = combo(format!("win+ctrl+{n}"));
+        if bound(pull).is_none() {
+            keys.push((pull, Action::PullWorkspace(n)));
         }
         let send = combo(format!("win+alt+shift+{n}"));
         if bound(send).is_none() {
@@ -672,7 +677,8 @@ mod tests {
             ("win+alt+3", Action::ShowWorkspace(3)),
             ("win+alt+shift+3", Action::MoveToWorkspace(3)),
             ("win+ctrl+alt+left", Action::MoveWorkspace(Direction::Left)),
-            ("win+ctrl+3", Action::MoveToZone(3)),
+            ("win+ctrl+3", Action::PullWorkspace(3)),
+            ("win+ctrl+shift+3", Action::MoveToZone(3)),
         ] {
             assert_eq!(action_for(&builtin_on, key), Some(action), "{key}");
             assert_ne!(action_for(DEFAULT_CONFIG, key), Some(action), "{key}");
@@ -680,18 +686,21 @@ mod tests {
         // Without bindings of their own: only the workspace keys.
         let on = "[general]\nworkspaces = true\n";
         assert_eq!(action_for(on, "win+alt+3"), Some(Action::ShowWorkspace(3)));
-        assert_eq!(action_for(on, "win+ctrl+3"), None);
+        assert_eq!(action_for(on, "win+ctrl+3"), Some(Action::PullWorkspace(3)));
+        assert_eq!(action_for(on, "win+ctrl+shift+3"), None);
         // A key bound to something else keeps it.
-        let other = format!("{on}[keybindings]\n\"win+alt+3\" = \"quit\"\n");
+        let other =
+            format!("{on}[keybindings]\n\"win+alt+3\" = \"quit\"\n\"win+ctrl+3\" = \"hint\"\n");
         assert_eq!(action_for(&other, "win+alt+3"), Some(Action::Quit));
+        assert_eq!(action_for(&other, "win+ctrl+3"), Some(Action::Hint));
         let taken = format!(
-            "{on}[keybindings]\n\"win+alt+3\" = \"move-to-zone 3\"\n\"win+ctrl+3\" = \"quit\"\n"
+            "{on}[keybindings]\n\"win+alt+3\" = \"move-to-zone 3\"\n\"win+ctrl+shift+3\" = \"quit\"\n"
         );
         assert_eq!(
             action_for(&taken, "win+alt+3"),
             Some(Action::ShowWorkspace(3))
         );
-        assert_eq!(action_for(&taken, "win+ctrl+3"), Some(Action::Quit));
+        assert_eq!(action_for(&taken, "win+ctrl+shift+3"), Some(Action::Quit));
         // Another zone on Win+Alt+N is a binding of its own.
         let zone = format!("{on}[keybindings]\n\"win+alt+3\" = \"move-to-zone 1\"\n");
         assert_eq!(action_for(&zone, "win+alt+3"), Some(Action::MoveToZone(1)));

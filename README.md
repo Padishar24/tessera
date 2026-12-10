@@ -54,7 +54,7 @@ Logs are written to `%LOCALAPPDATA%\Tessera\logs`.
 |---|---|
 | `Win+Alt+H/J/K/L`, `Win+Alt+Arrows` | Focus left/down/up/right, across zones and monitors |
 | `Win+Alt+Shift+H/J/K/L`, `Win+Alt+Shift+Arrows` | Move the window: swap with its neighbor inside the same zone, otherwise move it into the neighboring zone (placed automatically there), or onto the neighboring monitor at the edge |
-| `Win+Alt+1..9` | Move the window to zone *n* (with [workspaces](#workspaces) on: show workspace *n*, and zone *n* is `Win+Ctrl+1..9`) |
+| `Win+Alt+1..9` | Move the window to zone *n* (with [workspaces](#workspaces) on: show workspace *n*, and zone *n* is `Win+Ctrl+Shift+1..9`) |
 | `Win+Alt+^` / `Win+Alt+Shift+^` | Next / previous layout |
 | `Win+Alt+F` | Toggle floating |
 | `Win+Alt+S`, `Win+Alt+Tab` | Turn the whole zone into a stack (or back to auto), cycle through the stack |
@@ -151,11 +151,12 @@ a name.
 
 With workspaces on, these keys are theirs unless your configuration binds them to something
 else; `Win+Alt+1..9` also when it is bound to `move-to-zone N` (the default), which then goes to
-`Win+Ctrl+1..9` if that is free. The actions can also be bound to other keys.
+`Win+Ctrl+Shift+1..9` if that is free. The actions can also be bound to other keys.
 
 | Shortcut | Action | Effect |
 |---|---|---|
 | `Win+Alt+1..9` | `workspace N` | Show workspace *n*. If it does not exist yet, it is made on the monitor you are working on, with that monitor's default layout. If it is shown on another monitor, the focus goes there; if it is on another desktop, or hidden on a monitor that is gone, it comes over to the monitor you are working on. The workspace a disconnected monitor was showing waits for that monitor |
+| `Win+Ctrl+1..9` | `pull-workspace N` | Show workspace *n* on the monitor you are working on, wherever it is now: like `workspace N`, but one shown or hidden on another monitor comes over too. The monitor it leaves gets back the workspace hidden there last |
 | `Win+Alt+Shift+1..9` | `move-to-workspace N` | Move the focused window into workspace *n* (made if needed); into a hidden one it is minimized with it |
 | `Win+Ctrl+Alt+Arrows` | `move-workspace left/right/up/down` | Move the workspace you are working in to the next monitor in that direction, where it is shown; the one hidden last on the old monitor comes back there |
 

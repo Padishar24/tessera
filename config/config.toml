@@ -23,8 +23,9 @@ explorer_tabs = false
 # and desktops; a workspace is made when it is first used. The task bar shows
 # a button per workspace and the desktop as a label (D1, D2, …).
 # On, unless bound to something else here:
-#   Win+Alt+N        shows workspace N (instead of move-to-zone N, which
-#                    goes to Win+Ctrl+N)
+#   Win+Alt+N        shows workspace N where it is (instead of move-to-zone N,
+#                    which goes to Win+Ctrl+Shift+N)
+#   Win+Ctrl+N       pulls workspace N to the monitor you are working on
 #   Win+Alt+Shift+N  moves the window to workspace N
 #   Win+Ctrl+Alt+←↑→↓ moves the workspace to the monitor in that direction
 workspaces = false
