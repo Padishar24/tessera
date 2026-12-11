@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::rules::WindowProps;
-use crate::tree::{SavedTree, WindowId, ZoneMode};
+use crate::tree::{SavedTree, WindowId, ZoneMode, modes_for_file, modes_from_file};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -24,8 +24,12 @@ pub struct SavedWorkspace {
     pub desktop: String,
     pub layout: String,
     pub paused: bool,
-    /// Mode of each zone (auto, stack, columns, rows), in zone order.
+    /// Mode of each zone (auto, stack, columns, ...), in zone order.
     pub zones: Vec<ZoneMode>,
+    /// Only in the file: the modes of `zones` if one is newer than older
+    /// versions know (see [`crate::tree::modes_for_file`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<ZoneMode>,
     pub windows: Vec<SavedWindow>,
     /// How the windows of each zone were arranged (splits, stacks),
     /// with windows by their position in `windows`. Empty: not known.
@@ -44,10 +48,29 @@ pub struct SavedWorkspace {
 pub struct SavedLayout {
     pub layout: String,
     pub zones: Vec<ZoneMode>,
+    /// Only in the file (see [`SavedWorkspace::modes`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<ZoneMode>,
     pub trees: Vec<SavedTree>,
 }
 
 impl SavedWorkspace {
+    /// For the file (see [`crate::tree::modes_for_file`]).
+    pub(crate) fn modes_for_file(&mut self) {
+        modes_for_file(&mut self.zones, &mut self.modes);
+        for other in &mut self.other_layouts {
+            modes_for_file(&mut other.zones, &mut other.modes);
+        }
+    }
+
+    /// From the file (see [`crate::tree::modes_from_file`]).
+    pub(crate) fn modes_from_file(&mut self) {
+        modes_from_file(&mut self.zones, &mut self.modes);
+        for other in &mut self.other_layouts {
+            modes_from_file(&mut other.zones, &mut other.modes);
+        }
+    }
+
     /// Without the arrangements, whose windows are positions in `windows`:
     /// for a copy whose windows are taken away one by one.
     pub fn without_trees(mut self) -> Self {

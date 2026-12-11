@@ -180,6 +180,11 @@ fn option_changes(
             continue;
         };
         for (key, value) in new {
+            // Lists of tables (`[[taskbar.modules]]`) are left to the file:
+            // the settings window does not change them.
+            if matches!(value, toml::Value::Array(_) | toml::Value::Table(_)) {
+                continue;
+            }
             if old.get(key) != Some(value) {
                 changes.push((section, key.clone(), edit_value(value)?));
             }
@@ -412,6 +417,37 @@ mod tests {
             line_of(&text, "win+alt+d"),
             "\"win+alt+d\" = \"quit\"   # ⚠ Show date and time"
         );
+    }
+
+    #[test]
+    fn exec_bindings_keep_their_command_line() {
+        let line = r#"exec "C:\Program Files\App\App.exe" --Open 'x y'"#;
+        let with_exec = DEFAULT_CONFIG.replace(
+            "\"win+alt+p\" = \"toggle-pause\"",
+            &format!("\"win+alt+p\" = {}", toml_edit::Value::from(line)),
+        );
+        assert!(keybindings_of(&with_exec).contains(&("win+alt+p".into(), line.into())));
+        let action: Action = line.parse().unwrap();
+        // Another key for it.
+        let text = bind(
+            &with_exec,
+            DEFAULT_LAYOUTS,
+            combo("win+alt+shift+p"),
+            action,
+            Some(&Source::Keybindings("win+alt+p".into())),
+        )
+        .unwrap();
+        let bindings = keybindings_of(&text);
+        assert!(bindings.contains(&("win+alt+shift+p".into(), line.into())));
+        assert!(!bindings.iter().any(|(k, _)| k == "win+alt+p"));
+        // And removed.
+        let text = unbind(
+            &text,
+            DEFAULT_LAYOUTS,
+            &Source::Keybindings("win+alt+shift+p".into()),
+        )
+        .unwrap();
+        assert!(!keybindings_of(&text).iter().any(|(_, a)| a == line));
     }
 
     #[test]
@@ -715,6 +751,24 @@ mod tests {
         );
         assert!(text.contains("preview = false\r\n"));
         assert!(text.contains("zone_mode_buttons = false\r\nattention = false\r\n"));
+    }
+
+    #[test]
+    fn options_are_saved_beside_task_bar_modules() {
+        let text = DEFAULT_CONFIG.replace("\r\n", "\n").replace(
+            "zone_mode_buttons = false\n",
+            "zone_mode_buttons = false\n\n[[taskbar.modules]]\ncommand = 'a.exe'\n",
+        );
+        let before = config_of(&text);
+        assert_eq!(before.taskbar.modules.len(), 1);
+        let mut after = before.clone();
+        after.taskbar.volume = tessera_core::config::BarPosition::Left;
+        // Even a change to them does not stop the others from being saved.
+        after.taskbar.modules.clear();
+        let saved = set_options(&text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        let read = config_of(&saved);
+        assert_eq!(read.taskbar.volume, tessera_core::config::BarPosition::Left);
+        assert_eq!(read.taskbar.modules, before.taskbar.modules);
     }
 
     #[test]

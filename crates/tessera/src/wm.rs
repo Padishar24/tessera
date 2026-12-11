@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use tessera_core::action::{Action, Cycle, Direction, Resize};
+use tessera_core::action::{Action, Count, Cycle, Direction, Resize};
 use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig, WorkspaceMode};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
@@ -41,6 +41,7 @@ use tessera_win::overlay::{Scene, Style, ZoneOverlay};
 use tessera_win::position;
 use tessera_win::power::{self, PowerAction};
 use tessera_win::preview::Preview;
+use tessera_win::sensors::MediaCommand;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
 use tessera_win::taskbar::{
     self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, SpaceButton,
@@ -51,6 +52,8 @@ use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{self, Cloak, Window};
 
 mod launcher;
+mod modules;
+mod summary;
 
 /// Step size for `resize grow/shrink`.
 const RESIZE_STEP: f32 = 0.05;
@@ -140,12 +143,22 @@ const MENU_WINDOW_SPACE: u32 = 1000;
 /// Entries of the menu of a zone mode button, in the order of
 /// [`ZONE_MODES`] from this base.
 const MENU_ZONE_MODE: u32 = 10;
+/// Entries of the menu of the media module.
+const MENU_MEDIA_PLAY: u32 = 20;
+const MENU_MEDIA_NEXT: u32 = 21;
+const MENU_MEDIA_PREVIOUS: u32 = 22;
+const MENU_MEDIA_PLAYER: u32 = 23;
+/// Volume change per step of the mouse wheel over the volume, in percent.
+const VOLUME_STEP: i32 = 2;
 /// The zone modes as the menu of a zone mode button offers them.
-const ZONE_MODES: [(ZoneMode, &str); 4] = [
+const ZONE_MODES: [(ZoneMode, &str); 7] = [
     (ZoneMode::Auto, "Auto"),
     (ZoneMode::Stack, "Stack"),
     (ZoneMode::Columns, "Columns"),
     (ZoneMode::Rows, "Rows"),
+    (ZoneMode::Master, "Master"),
+    (ZoneMode::Centered, "Centered"),
+    (ZoneMode::Dwindle, "Dwindle"),
 ];
 /// A window that appears this long after its scratchpad's program was
 /// started is shown right away.
@@ -536,8 +549,13 @@ pub struct Wm {
     /// Something the task bars show may have changed; they are redrawn by
     /// [`Wm::flush_taskbars`].
     taskbars_dirty: bool,
-    /// The indicators the task bars show, read by [`Wm::read_status`].
+    /// The indicators the task bars show, see [`Wm::update_status`].
     status: Vec<(Indicator, BarPosition)>,
+    /// Battery, processor and memory as last read by [`Wm::read_status`].
+    health: Vec<(Indicator, BarPosition)>,
+    /// The modules read on threads of their own: volume, network, media,
+    /// commands.
+    modules: modules::Modules,
     cpu_meter: health::CpuMeter,
     /// GUIDs of the virtual desktops in order, for the desktop selector;
     /// kept up to date like `desktop_cache`.
@@ -637,6 +655,8 @@ impl Wm {
             next_taskbar: 0,
             taskbars_dirty: false,
             status: Vec::new(),
+            health: Vec::new(),
+            modules: modules::Modules::default(),
             cpu_meter: health::CpuMeter::default(),
             desktop_ids: Vec::new(),
             attention: HashSet::new(),
@@ -1441,15 +1461,7 @@ impl Wm {
             (Some(BarHit::ZoneMode(zone)), MouseButton::Left | MouseButton::Right) => {
                 self.zone_mode_menu(bar, zone);
             }
-            (Some(BarHit::Indicator(kind)), MouseButton::Left) => {
-                let target = match kind {
-                    IndicatorKind::Battery => "ms-settings:powersleep",
-                    IndicatorKind::Cpu | IndicatorKind::Memory => "taskmgr.exe",
-                };
-                if let Err(e) = tessera_win::shell::open(target) {
-                    tracing::warn!("{target}: {e:#}");
-                }
-            }
+            (Some(BarHit::Indicator(kind)), button) => self.indicator_clicked(bar, kind, button),
             (Some(BarHit::Space(number)), MouseButton::Left) => {
                 let monitor = slot.monitor.clone();
                 if let Err(e) = self.show_workspace(number, Some(&monitor)) {
@@ -1469,6 +1481,91 @@ impl Wm {
             _ => {}
         }
         self.taskbars_dirty = true;
+    }
+
+    /// Click on an indicator: battery, processor and memory open their
+    /// settings or the Task Manager; the volume mutes (right button: the
+    /// sound settings); the media plays or pauses (right button: a menu,
+    /// middle button: the next one); a module runs its `click`.
+    fn indicator_clicked(&mut self, bar: usize, kind: IndicatorKind, button: MouseButton) {
+        let open = |target: &str| {
+            if let Err(e) = tessera_win::shell::open(target) {
+                tracing::warn!("{target}: {e:#}");
+            }
+        };
+        match (kind, button) {
+            (IndicatorKind::Battery, MouseButton::Left) => open("ms-settings:powersleep"),
+            (IndicatorKind::Cpu | IndicatorKind::Memory, MouseButton::Left) => open("taskmgr.exe"),
+            (IndicatorKind::Volume, MouseButton::Left) => self.modules.toggle_mute(),
+            (IndicatorKind::Volume, MouseButton::Right) => open("ms-settings:sound"),
+            (IndicatorKind::Network, MouseButton::Left) => open("ms-settings:network-status"),
+            (IndicatorKind::Media, MouseButton::Left) => {
+                self.modules.media(MediaCommand::PlayPause)
+            }
+            (IndicatorKind::Media, MouseButton::Middle) => self.modules.media(MediaCommand::Next),
+            (IndicatorKind::Media, MouseButton::Right) => self.media_menu(bar),
+            (IndicatorKind::Custom(index), MouseButton::Left) => {
+                let Some(module) = self.config.config.taskbar.modules.get(usize::from(index))
+                else {
+                    return;
+                };
+                let click = module.click.trim().to_owned();
+                if !click.is_empty()
+                    && let Err(e) = self.exec(&click)
+                {
+                    tracing::warn!("taskbar.modules click {click}: {e}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The menu of the media module: play or pause, next, previous, and
+    /// the player itself.
+    fn media_menu(&mut self, bar: usize) {
+        let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
+            return;
+        };
+        let Some(media) = self.modules.media.clone() else {
+            return;
+        };
+        let mut items = vec![
+            MenuItem::entry(
+                MENU_MEDIA_PLAY,
+                if media.playing { "Pause" } else { "Play" },
+            ),
+            MenuItem::entry(MENU_MEDIA_NEXT, "Next"),
+            MenuItem::entry(MENU_MEDIA_PREVIOUS, "Previous"),
+        ];
+        if !media.app.is_empty() {
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::entry(MENU_MEDIA_PLAYER, "Open the player"));
+        }
+        let previous = position::foreground();
+        let (x, y) = match (
+            slot.bar.indicator_rect(IndicatorKind::Media),
+            slot.bar.strip(),
+        ) {
+            (Some(module), Some(strip)) => (module.x, strip.bottom()),
+            _ => position::cursor_pos(),
+        };
+        let chosen = slot.bar.menu(x, y, &items);
+        // The task bar took the focus for its menu.
+        if let Some(window) = previous.filter(|w| w.exists() && !w.is_minimized()) {
+            position::focus(window);
+        }
+        match chosen {
+            Some(MENU_MEDIA_PLAY) => self.modules.media(MediaCommand::PlayPause),
+            Some(MENU_MEDIA_NEXT) => self.modules.media(MediaCommand::Next),
+            Some(MENU_MEDIA_PREVIOUS) => self.modules.media(MediaCommand::Previous),
+            Some(MENU_MEDIA_PLAYER) => {
+                let target = format!("shell:AppsFolder\\{}", media.app);
+                if let Err(e) = tessera_win::shell::open(&target) {
+                    tracing::warn!("{target}: {e:#}");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The menu of a task bar entry: float or tile the window, move it to
@@ -1769,8 +1866,15 @@ impl Wm {
             .iter()
             .find(|s| s.id == bar)
             .and_then(|s| s.bar.hit_at(x));
-        let Some(BarHit::Task(window)) = hit else {
-            return;
+        let window = match hit {
+            Some(BarHit::Task(window)) => window,
+            // Up: louder.
+            Some(BarHit::Indicator(IndicatorKind::Volume)) => {
+                return self
+                    .modules
+                    .change_volume(steps.clamp(-10, 10) * VOLUME_STEP);
+            }
+            _ => return,
         };
         let Some(key) = self.workspace_of(window) else {
             return;
@@ -2484,8 +2588,10 @@ impl Wm {
         if mode != self.space_mode {
             self.change_space_mode(mode);
         }
-        // The task bars show the desktop buttons or a label anew.
+        // The task bars show the desktop buttons or a label anew, and other
+        // indicators or modules.
         self.taskbars_dirty = true;
+        self.arm_status();
         // The pictures and the attention marks may have been switched off.
         self.hide_preview();
         if !self.config.config.taskbar.attention && !self.attention.is_empty() {
@@ -3528,9 +3634,13 @@ impl Wm {
             Action::ToggleOrientation => self.change_zone_mode(|mode, zone| match mode {
                 ZoneMode::Columns => ZoneMode::Rows,
                 ZoneMode::Rows => ZoneMode::Columns,
-                // From auto or stack: rotate the visible split, otherwise take
+                // From the others: rotate the visible split, otherwise take
                 // the direction that matches the zone's shape.
-                ZoneMode::Auto | ZoneMode::Stack => match zone.tree.root() {
+                ZoneMode::Auto
+                | ZoneMode::Stack
+                | ZoneMode::Master
+                | ZoneMode::Centered
+                | ZoneMode::Dwindle => match zone.tree.root() {
                     Some(Node::Split {
                         orientation: Orientation::Horizontal,
                         ..
@@ -3545,6 +3655,22 @@ impl Wm {
                     _ => ZoneMode::Rows,
                 },
             }),
+            Action::SetZoneMode(mode) => self.change_zone_mode(|_, _| mode),
+            Action::Promote => {
+                let (window, key) = self.focused_tiled()?;
+                if self.workspace_mut(&key).promote(window.id()) {
+                    self.apply(&key);
+                }
+                Ok(())
+            }
+            Action::MasterCount(count) => {
+                let (window, key) = self.focused_tiled()?;
+                let more = count == Count::More;
+                if self.workspace_mut(&key).change_masters(window.id(), more) {
+                    self.apply(&key);
+                }
+                Ok(())
+            }
             Action::Resize(resize) => {
                 let delta = match resize {
                     Resize::Grow => RESIZE_STEP,
@@ -3574,6 +3700,7 @@ impl Wm {
             Action::Launch => self.toggle_launcher(),
             Action::ToggleScratchpad(n) => self.toggle_scratchpad(usize::from(n) - 1),
             Action::TogglePrivacy => self.toggle_privacy(),
+            Action::Exec(line) => self.exec(line),
             Action::OpenEditor
             | Action::OpenShortcuts
             | Action::OpenSettings
@@ -4271,6 +4398,7 @@ impl Wm {
                     ),
                     zones: ws
                         .map_or_else(Vec::new, |ws| ws.zones().iter().map(|z| z.mode).collect()),
+                    modes: Vec::new(),
                     windows: ws.map_or_else(Vec::new, |ws| {
                         ws.windows()
                             .into_iter()
@@ -6596,18 +6724,83 @@ impl Wm {
     /// Reads the indicators right away and then every [`STATUS_MS`] while
     /// a task bar shows any; otherwise stops.
     fn arm_status(&mut self) {
+        let on = !self.taskbars.is_empty();
+        if self.modules.configure(&self.config.config.taskbar, on) {
+            self.update_status();
+        }
         let config = &self.config.config.taskbar;
         let shown = [config.battery, config.cpu, config.memory]
             .iter()
             .any(|at| *at != BarPosition::Off);
         if self.taskbars.is_empty() || !shown {
             self.timers.kill(STATUS_TIMER);
-            self.status.clear();
+            self.health.clear();
             self.cpu_meter.reset();
+            self.update_status();
             return;
         }
         self.read_status();
         self.timers.set(STATUS_TIMER, STATUS_MS);
+    }
+
+    /// Takes the readings of the modules that came from their threads.
+    pub fn poll_modules(&mut self) {
+        if self.modules.poll() {
+            self.update_status();
+        }
+    }
+
+    /// The indicators in the order they are shown at each end: media,
+    /// the modules of the configuration, network, volume, battery,
+    /// processor, memory.
+    fn update_status(&mut self) {
+        let config = &self.config.config.taskbar;
+        let modules = &self.modules;
+        let mut status = Vec::new();
+        if let Some(media) = &modules.media
+            && config.media != BarPosition::Off
+        {
+            let media = Indicator::Media {
+                media: media.clone(),
+                max_width: config.media_width,
+            };
+            status.push((media, config.media));
+        }
+        for (i, text) in modules.custom.iter().enumerate() {
+            let (Some(text), Some(module), Ok(index)) =
+                (text, config.modules.get(i), u8::try_from(i))
+            else {
+                continue;
+            };
+            let custom = Indicator::Custom {
+                index,
+                text: text.clone(),
+                max_width: module.width,
+            };
+            status.push((custom, module.position));
+        }
+        if let Some(network) = modules.network
+            && config.network != BarPosition::Off
+        {
+            status.push((Indicator::Network(network), config.network));
+        }
+        if let Some(volume) = modules.volume
+            && config.volume != BarPosition::Off
+        {
+            status.push((Indicator::Volume(volume), config.volume));
+        }
+        status.extend(self.health.iter().cloned());
+        status.retain(|(_, at)| *at != BarPosition::Off);
+        if status != self.status {
+            self.status = status;
+            self.taskbars_dirty = true;
+            // A reading shown in words follows.
+            if let Some((bar, Hover::Indicator(kind))) = self.hover
+                && self.tooltip.is_visible()
+            {
+                self.show_reading(bar, kind);
+            }
+        }
     }
 
     /// Reads battery, processor load and memory, as far as they are shown,
@@ -6634,16 +6827,8 @@ impl Wm {
         {
             status.push((Indicator::Memory(used), config.memory));
         }
-        if status != self.status {
-            self.status = status;
-            self.taskbars_dirty = true;
-            // A reading shown in words follows.
-            if let Some((bar, Hover::Indicator(kind))) = self.hover
-                && self.tooltip.is_visible()
-            {
-                self.show_reading(bar, kind);
-            }
-        }
+        self.health = status;
+        self.update_status();
     }
 
     /// The menu of the mode button of zone `zone` on task bar `bar`: the

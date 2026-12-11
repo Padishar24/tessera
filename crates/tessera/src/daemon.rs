@@ -10,6 +10,7 @@ use anyhow::Context;
 use tessera_core::action::Action;
 use tessera_core::config::{AutoApply, LoadedConfig, Memory};
 use tessera_core::display::{Command, DisplayWatcher, RetryStep, SceneStep, Timer};
+use tessera_core::events::{self as change, Event as Change, Summary};
 use tessera_core::ipc::{Request, Response, SceneSummary};
 use tessera_core::keys::Modifiers;
 use tessera_core::placement::PlacementStore;
@@ -19,6 +20,7 @@ use tessera_win::events::{self, Event, EventHooks};
 use tessera_win::explorer;
 use tessera_win::hotkeys::{HookEvent, Hotkeys};
 use tessera_win::msgloop::{self, MessageWindow, Timers, Waker};
+use tessera_win::pipe::{EventHub, Reply};
 use tessera_win::shell::{self, MessageKind};
 use tessera_win::vdesk::{self, DesktopListener, DesktopManager, DesktopNotice};
 use tessera_win::window;
@@ -101,6 +103,10 @@ struct Daemon {
     tray: tray::Tray,
     /// When the monitors are read and the automatic scene is applied.
     displays: DisplayWatcher,
+    /// Clients subscribed to events (`tesserac subscribe`).
+    hub: EventHub,
+    /// The state as subscribers last saw it; kept only while there are any.
+    last_summary: Option<Summary>,
 }
 
 pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
@@ -196,7 +202,8 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     })
     .inspect_err(|e| tracing::warn!("Automatic reload not available: {e:#}"))
     .ok();
-    if let Err(e) = tessera_win::pipe::serve(move |line| handle_ipc_line(line, &tx, waker)) {
+    let hub = EventHub::new();
+    if let Err(e) = tessera_win::pipe::serve(move |line| handle_ipc_line(line, &tx, waker), &hub) {
         tracing::error!("IPC not available, tesserac cannot reach the daemon: {e:#}");
     }
 
@@ -223,6 +230,8 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         capturing: false,
         tray,
         displays: DisplayWatcher::default(),
+        hub,
+        last_summary: None,
     };
     daemon.apply_bindings();
     daemon.report_warnings();
@@ -272,11 +281,18 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 /// Runs on the IPC thread: pass the request to the main thread and wait for
-/// the response.
-fn handle_ipc_line(line: &str, tx: &Sender<AppEvent>, waker: Waker) -> String {
+/// the response. A subscription stays on the IPC side.
+fn handle_ipc_line(line: &str, tx: &Sender<AppEvent>, waker: Waker) -> Reply {
     let response = match serde_json::from_str::<Request>(line) {
         Err(e) => Response::Error {
             message: format!("invalid request: {e}"),
+        },
+        Ok(Request::Subscribe { events }) => match change::check_names(&events) {
+            Ok(events) => {
+                let ack = serde_json::to_string(&Response::Ok).expect("response is serializable");
+                return Reply::Stream { ack, events };
+            }
+            Err(message) => Response::Error { message },
         },
         Ok(request) => {
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -294,7 +310,7 @@ fn handle_ipc_line(line: &str, tx: &Sender<AppEvent>, waker: Waker) -> String {
             }
         }
     };
-    serde_json::to_string(&response).expect("response is serializable")
+    Reply::Line(serde_json::to_string(&response).expect("response is serializable"))
 }
 
 impl Daemon {
@@ -374,7 +390,9 @@ impl Daemon {
             }
         }
         self.wm.poll_launcher();
+        self.wm.poll_modules();
         self.wm.flush_taskbars();
+        self.publish_changes();
         // Hints end on their own (timeout, a window was chosen): release the
         // keyboard then.
         let capture = self.wm.hints_active();
@@ -382,6 +400,29 @@ impl Daemon {
             self.capturing = capture;
             self.hotkeys.set_capture(capture);
         }
+    }
+
+    /// Tells the subscribers what changed since the last look. Nothing is
+    /// compared while there are none.
+    fn publish_changes(&mut self) {
+        if self.hub.subscribers() == 0 {
+            self.last_summary = None;
+            return;
+        }
+        let Some(summary) = self.wm.summary() else {
+            return;
+        };
+        // The first look after a client subscribed is the starting point.
+        if let Some(old) = &self.last_summary {
+            for event in change::diff(old, &summary) {
+                self.publish(&event);
+            }
+        }
+        self.last_summary = Some(summary);
+    }
+
+    fn publish(&self, event: &Change) {
+        self.hub.publish(event.name(), &event.to_line());
     }
 
     /// Windows reports a change of the displays: read the monitors once it
@@ -673,6 +714,8 @@ impl Daemon {
             }
             Request::ApplyScene { name } => self.apply_scene(&name).map(drop),
             Request::DeleteScene { name } => self.delete_scene(&name).map(drop),
+            // Taken care of on the IPC thread.
+            Request::Subscribe { .. } => Err("subscribe on a connection of its own".into()),
             Request::ListScenes => {
                 return match self.scene_summaries() {
                     Ok(scenes) => Response::Scenes { scenes },
@@ -730,6 +773,9 @@ impl Daemon {
             rules = self.wm.config.rules.len(),
             "Configuration reloaded"
         );
+        self.publish(&Change::ConfigReloaded {
+            warnings: self.wm.config.warnings.len(),
+        });
         Ok(())
     }
 
@@ -810,7 +856,7 @@ The previous configuration remains active."
             }
             return PlacementStore::from_state(state);
         };
-        match serde_json::from_str(&text) {
+        match PlacementStore::from_json(&text) {
             Ok(store) => {
                 self.saved_placement = text;
                 store
@@ -844,8 +890,7 @@ The previous configuration remains active."
 
     /// Writes `placement.json` if something has changed since the last time.
     fn save_placement(&mut self) {
-        let text =
-            serde_json::to_string_pretty(self.wm.placement()).expect("placement is serializable");
+        let text = self.wm.placement().to_json();
         if text == self.saved_placement {
             return;
         }

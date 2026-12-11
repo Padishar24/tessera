@@ -97,6 +97,16 @@ clock_command = ""
 battery = "right"
 cpu = "right"
 memory = "right"
+# More indicators, "off" by default: the volume (a click mutes, the mouse
+# wheel changes it, a right-click opens the sound settings), the network
+# (wired, Wi-Fi, ...; marked without internet; a click opens the network
+# settings) and the media playing (a click plays or pauses, a right-click
+# offers next, previous and the player). media_width: its width, so that the
+# bar does not move with each title; a longer one is cut off.
+volume = "off"
+network = "off"
+media = "off"
+media_width = 240
 # A button that opens a menu: lock, sign out, sleep, hibernate, restart, shut
 # down. "right" (in the corner), "left" (at the left edge) or "off".
 power_button = "right"
@@ -108,8 +118,23 @@ percentages = true
 # monitor.
 indicators_primary_only = false
 # A button at the end of each zone's part of the bar that shows how the zone
-# arranges its windows (auto, stack, columns, rows); a click offers the others.
+# arranges its windows (auto, stack, columns, rows, master, centered,
+# dwindle); a click offers the others.
 zone_mode_buttons = false
+
+# Modules that show the first line a command prints, next to the indicators:
+# run every `interval` seconds (at least 2; a run is stopped after 30), or
+# with watch = true kept running, each line it prints replacing the last (an
+# empty line hides the module).
+# `click`: a command line run by a click on the module. position "right",
+# "left" or "off"; width: the widest it gets, in logical pixels.
+# examples/claude-code in the repository has a watch module that shows the
+# state of your Claude Code sessions.
+# [[taskbar.modules]]
+# command = 'powershell -NoProfile -Command "(Get-Date).DayOfYear"'
+# interval = 3600
+# click = "ms-settings:dateandtime"
+# width = 120
 
 [drag]
 # Key held while dragging a window to make zones appear:
@@ -143,7 +168,8 @@ auto_apply = "new-setup"
 
 # Layout and zone modes a monitor starts with where nothing is remembered
 # for it. The first entry whose criteria (model, serial, internal) all fit
-# applies; model and serial as in the monitor's identifier.
+# applies; model and serial as in the monitor's identifier. Zone modes: auto,
+# stack, columns, rows, master, centered, dwindle.
 # [[monitors]]
 # model = "DELD12C"
 # layout = "columns-2"
@@ -191,9 +217,11 @@ miracast = true
 # Actions: focus|move|swap <left|right|up|down>, move-to-zone <n>,
 #          toggle-float, toggle-stack, cycle-stack <next|prev>,
 #          toggle-orientation, resize <grow|shrink>, toggle-monocle,
+#          zone-mode <auto|stack|columns|rows|master|centered|dwindle>,
+#          promote, master-count <more|fewer>,
 #          cycle-layout <next|prev>, toggle-pause, switch-desktop <n>,
 #          move-to-desktop <n>, hint, focus-last, launch, toggle-scratchpad <n>,
-#          toggle-privacy,
+#          toggle-privacy, exec <command line>,
 #          open-editor, open-shortcuts, open-settings, open-explorer,
 #          reload-config, quit
 #
@@ -265,6 +293,23 @@ miracast = true
 
 "win+alt+e" = "open-editor"
 "win+alt+shift+c" = "reload-config"
+
+# Zone modes with a main window ("master": on the left, the others on the
+# right; "centered": in the middle). "promote" swaps the focused window with
+# the main window, "master-count" puts one window more or fewer beside it.
+# A main window without room for a column beside it gets the others below it,
+# as in "auto".
+# "win+alt+m" = "zone-mode master"
+# "win+alt+shift+m" = "zone-mode centered"
+# "win+alt+enter" = "promote"
+# "win+alt+i" = "master-count more"
+# "win+alt+shift+i" = "master-count fewer"
+
+# "exec <command line>" runs a command line as the Run dialog (Win+R) would;
+# the window it opens goes into the zone you are working in. Quotes and
+# backslashes: write the value in single quotes, e.g.
+# "win+alt+t" = "exec wt.exe"
+# "win+alt+b" = 'exec "C:\Program Files\Mozilla Firefox\firefox.exe" -new-window'
 
 # Window rules – the first matching rule applies.
 # exe and class must match completely, title only needs to be contained

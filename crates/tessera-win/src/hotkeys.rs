@@ -301,8 +301,13 @@ fn handle(message: u32, vk: u16) -> bool {
                 tap_dummy_key();
             }
             // The launcher opens and closes with the same key, `focus-last`
-            // goes back and forth: holding the key must not repeat that.
-            if !shared.swallowed.insert(vk) && matches!(action, Action::Launch | Action::FocusLast)
+            // goes back and forth, `exec` starts a program, `promote` swaps
+            // back and forth: holding the key must not repeat that.
+            if !shared.swallowed.insert(vk)
+                && matches!(
+                    action,
+                    Action::Launch | Action::FocusLast | Action::Exec(_) | Action::Promote
+                )
             {
                 return true;
             }

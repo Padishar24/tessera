@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::action::Direction;
 use crate::geometry::Rect;
 
+mod master;
+use master::Placed;
+pub use master::{CENTER_SHARE, MASTER_SHARE};
+
 /// Window identifier (on Windows the HWND as a number).
 pub type WindowId = u64;
 
@@ -81,7 +85,7 @@ pub enum Node {
 }
 
 /// How the windows of a zone are arranged.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ZoneMode {
     /// Cosmic behavior: a new window splits the focused one along
@@ -94,6 +98,93 @@ pub enum ZoneMode {
     Columns,
     /// All windows one above the other.
     Rows,
+    /// A main window on the left, the others above each other on the right.
+    Master,
+    /// The main window in the middle, the others on its right and left,
+    /// taking turns.
+    Centered,
+    /// Each new window splits the newest tile along its longer side, so
+    /// that the tiles wind inwards.
+    Dwindle,
+}
+
+impl ZoneMode {
+    /// Every mode, in the order menus offer them.
+    pub const ALL: [ZoneMode; 7] = [
+        ZoneMode::Auto,
+        ZoneMode::Stack,
+        ZoneMode::Columns,
+        ZoneMode::Rows,
+        ZoneMode::Master,
+        ZoneMode::Centered,
+        ZoneMode::Dwindle,
+    ];
+
+    /// The name in files and actions, e.g. `columns`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ZoneMode::Auto => "auto",
+            ZoneMode::Stack => "stack",
+            ZoneMode::Columns => "columns",
+            ZoneMode::Rows => "rows",
+            ZoneMode::Master => "master",
+            ZoneMode::Centered => "centered",
+            ZoneMode::Dwindle => "dwindle",
+        }
+    }
+
+    /// The modes older versions know (up to 1.15): what they read in
+    /// place of a newer mode in the files Tessera saves.
+    pub fn known_to_older_versions(self) -> ZoneMode {
+        match self {
+            ZoneMode::Master | ZoneMode::Centered | ZoneMode::Dwindle => ZoneMode::Auto,
+            other => other,
+        }
+    }
+}
+
+/// Zone modes as the files Tessera writes keep them (`placement.json`,
+/// `scenes.toml`), so that an older version can still read them: `zones`
+/// gets what an older version knows, `modes` the modes themselves if any is
+/// newer (older versions ignore it).
+pub fn modes_for_file(zones: &mut [ZoneMode], modes: &mut Vec<ZoneMode>) {
+    modes.clear();
+    if zones.iter().any(|m| m.known_to_older_versions() != *m) {
+        modes.extend_from_slice(zones);
+        zones
+            .iter_mut()
+            .for_each(|m| *m = m.known_to_older_versions());
+    }
+}
+
+/// The reverse of [`modes_for_file`]: the modes of `modes` if it is there and
+/// still matches the zones (an older version may have changed them and
+/// dropped it); `modes` is empty afterwards.
+pub fn modes_from_file(zones: &mut Vec<ZoneMode>, modes: &mut Vec<ZoneMode>) {
+    let newer = std::mem::take(modes);
+    if newer.len() == zones.len()
+        && newer
+            .iter()
+            .zip(zones.iter())
+            .all(|(new, old)| new.known_to_older_versions() == *old)
+    {
+        *zones = newer;
+    }
+}
+
+impl std::str::FromStr for ZoneMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim().to_ascii_lowercase();
+        ZoneMode::ALL
+            .into_iter()
+            .find(|m| m.name() == s)
+            .ok_or_else(|| {
+                let names: Vec<&str> = ZoneMode::ALL.iter().map(|m| m.name()).collect();
+                format!("unknown zone mode `{s}` (known: {})", names.join(", "))
+            })
+    }
 }
 
 /// Smallest size of a tile or a window, in pixels.
@@ -1010,11 +1101,50 @@ impl Tree {
                 .checked_sub(1)
                 .map(|i| windows[i])
                 .or_else(|| windows.get(at + 1).copied());
-            self.remove(id);
+            self.remove_in_mode(id, mode);
             self.insert_in_mode(id, mode, neighbor, area, gap, fit);
             moved.insert(id);
             changed = true;
         }
+    }
+
+    /// After windows changed places (promote, swap, a main window that
+    /// closed): [`repair`](Self::repair), and a window left with a sliver
+    /// (less than half the smallest tile, which no resize allows) joins the
+    /// stack of its neighbor where it is, as an overflow stack. Joining
+    /// in place keeps the shape of the mode: inserted anew, a window may
+    /// push another one into the same corner. A narrow tile that is still
+    /// usable stays. `true` if anything changed.
+    pub fn refit(&mut self, mode: ZoneMode, area: Rect, gap: i32, fit: &Fit) -> bool {
+        let mut changed = self.repair(mode, area, gap, fit);
+        // In a zone smaller than a tile everything is a sliver.
+        let thin = |room: i32, tile: i32, zone: i32| room < tile / 2 && zone >= tile;
+        for _ in 0..self.windows().len() {
+            let sliver = self
+                .layout(area, gap)
+                .iter()
+                .filter(|p| p.visible && !p.stacked)
+                .find(|p| {
+                    let room = fit.room(p, area);
+                    thin(room.width, fit.tile.width, area.width)
+                        || thin(room.height, fit.tile.height, area.height)
+                })
+                .map(|p| p.id);
+            let Some(id) = sliver else { break };
+            let windows = self.windows();
+            let at = windows.iter().position(|w| *w == id).expect("in the tree");
+            let Some(neighbor) = at
+                .checked_sub(1)
+                .map(|i| windows[i])
+                .or_else(|| windows.get(at + 1).copied())
+            else {
+                break;
+            };
+            self.remove(id);
+            self.overflow(id, neighbor, area, gap, fit);
+            changed = true;
+        }
+        changed
     }
 
     /// Moves edge `edge` of window `id` by `delta` pixels
@@ -1118,6 +1248,13 @@ impl Tree {
         }
         let orientation = match mode {
             ZoneMode::Auto => return self.insert_fitting(id, focus, area, gap, fit),
+            // The newest tile is the last one.
+            ZoneMode::Dwindle => return self.insert_fitting(id, None, area, gap, fit),
+            ZoneMode::Master | ZoneMode::Centered => {
+                self.monocle = None;
+                self.insert_mode_shaped(id, mode, focus, area, gap, fit);
+                return;
+            }
             ZoneMode::Stack => {
                 let target = focus
                     .filter(|f| self.contains(*f))
@@ -1244,6 +1381,14 @@ impl Tree {
                     let path = candidate.path(stays).expect("still there");
                     candidate.split_somewhere(leaves, &path, area, gap, fit)
                 }
+                ZoneMode::Dwindle => {
+                    let newest = *candidate.windows().last().expect("still there");
+                    let path = candidate.path(newest).expect("still there");
+                    candidate.split_somewhere(leaves, &path, area, gap, fit)
+                }
+                ZoneMode::Master | ZoneMode::Centered => {
+                    candidate.insert_shaped(leaves, mode, area, gap, fit) == Placed::Yes
+                }
                 ZoneMode::Columns => {
                     candidate.append_fitting(leaves, Orientation::Horizontal, area, gap, fit)
                 }
@@ -1271,7 +1416,22 @@ impl Tree {
         gap: i32,
         fit: &Fit,
     ) {
-        let windows = self.windows();
+        self.rebuild_from(mode, mode, focus, area, gap, fit);
+    }
+
+    /// [`rebuild`](Self::rebuild) of a zone that had mode `old`: the main
+    /// window of a `master` or `centered` zone stays the first, the others
+    /// keep the order they came in.
+    pub fn rebuild_from(
+        &mut self,
+        old: ZoneMode,
+        mode: ZoneMode,
+        focus: Option<WindowId>,
+        area: Rect,
+        gap: i32,
+        fit: &Fit,
+    ) {
+        let windows = self.order_in(old);
         self.root = None;
         self.monocle = None;
         if windows.is_empty() {
@@ -1300,6 +1460,14 @@ impl Tree {
                 for id in windows {
                     self.insert_in_mode(id, mode, None, area, gap, fit);
                 }
+            }
+            ZoneMode::Dwindle => {
+                for id in windows {
+                    self.insert_fitting(id, None, area, gap, fit);
+                }
+            }
+            ZoneMode::Master | ZoneMode::Centered => {
+                self.rebuild_shaped(&windows, mode, area, gap, fit);
             }
         }
         // In front of the overflow stack if it landed there.

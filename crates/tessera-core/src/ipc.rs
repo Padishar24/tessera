@@ -39,6 +39,13 @@ pub enum Request {
     },
     /// All saved scenes.
     ListScenes,
+    /// Keep the connection open and send one line per event (see
+    /// [`crate::events`]), after [`Response::Ok`]; `events` are names from
+    /// [`crate::events::EVENT_NAMES`], none or `all` for every event.
+    Subscribe {
+        #[serde(default)]
+        events: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +159,17 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Request::QueryState).unwrap(),
             r#"{"type":"query-state"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"type":"subscribe"}"#).unwrap(),
+            Request::Subscribe { events: vec![] }
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Subscribe {
+                events: vec!["focus".into()]
+            })
+            .unwrap(),
+            r#"{"type":"subscribe","events":["focus"]}"#
         );
     }
 

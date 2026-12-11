@@ -193,6 +193,19 @@ pub struct TaskBar {
     pub cpu: BarPosition,
     /// Memory in use.
     pub memory: BarPosition,
+    /// Volume of the default playback device: a click mutes it, the mouse
+    /// wheel changes it.
+    pub volume: BarPosition,
+    /// How the computer is connected (wired, Wi-Fi, ...) and whether it
+    /// reaches the internet.
+    pub network: BarPosition,
+    /// What a media player plays: a click plays or pauses.
+    pub media: BarPosition,
+    /// The width of the media module, in logical pixels; a longer title is
+    /// cut off.
+    pub media_width: u32,
+    /// Modules that show the output of a command (`[[taskbar.modules]]`).
+    pub modules: Vec<TaskBarModule>,
     /// A button that opens a menu to lock, sign out, sleep, restart or shut
     /// down.
     pub power_button: BarPosition,
@@ -203,9 +216,50 @@ pub struct TaskBar {
     /// primary monitor; the other task bars leave them out.
     pub indicators_primary_only: bool,
     /// A button at the end of each zone's part of the bar that shows how
-    /// the zone arranges its windows (auto, stack, columns, rows); a click
+    /// the zone arranges its windows (auto, stack, columns, rows, master, centered, dwindle); a click
     /// offers the others.
     pub zone_mode_buttons: bool,
+}
+
+/// A module of the task bar that shows the output of a command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskBarModule {
+    /// The command line, run as the Run dialog would; its first line of
+    /// output is shown. No output: the module is left out.
+    pub command: String,
+    /// Seconds between runs (at least [`TaskBarModule::MIN_INTERVAL`]);
+    /// with `watch`, the wait before the command is started again after it
+    /// ended.
+    pub interval: u32,
+    /// The command keeps running and prints a line for every update; an
+    /// empty line leaves the module out until the next one.
+    pub watch: bool,
+    pub position: BarPosition,
+    /// Command line run by a click on the module; empty: nothing.
+    pub click: String,
+    /// The widest it gets, in logical pixels.
+    pub width: u32,
+}
+
+impl TaskBarModule {
+    /// Shortest interval between runs, in seconds.
+    pub const MIN_INTERVAL: u32 = 2;
+    /// Longest a run may take, in seconds; it is stopped then.
+    pub const MAX_RUN: u32 = 30;
+}
+
+impl Default for TaskBarModule {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            interval: 60,
+            watch: false,
+            position: BarPosition::Right,
+            click: String::new(),
+            width: 200,
+        }
+    }
 }
 
 /// Where an indicator or the power button of the task bar sits.
@@ -242,6 +296,11 @@ impl Default for TaskBar {
             battery: BarPosition::Right,
             cpu: BarPosition::Right,
             memory: BarPosition::Right,
+            volume: BarPosition::Off,
+            network: BarPosition::Off,
+            media: BarPosition::Off,
+            media_width: 240,
+            modules: Vec::new(),
             power_button: BarPosition::Right,
             percentages: true,
             indicators_primary_only: false,
@@ -1109,6 +1168,37 @@ float = true
         assert_eq!(loaded.rules.len(), builtin.rules.len() + 1);
         assert_eq!(loaded.bindings, builtin.bindings);
         assert_eq!(loaded.warnings.len(), 5, "{:#?}", loaded.warnings);
+    }
+
+    #[test]
+    fn task_bar_modules_with_options_of_a_newer_version_are_left_out() {
+        let text = r#"
+            [taskbar]
+            volume = "left"
+
+            [[taskbar.modules]]
+            command = "weather.exe"
+            interval = 600
+
+            [[taskbar.modules]]
+            command = "later.exe"
+            colour = "red"
+
+            [[taskbar.modules]]
+            command = "clock.exe"
+            watch = true
+            position = "left"
+        "#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        let taskbar = &loaded.config.taskbar;
+        assert_eq!(taskbar.volume, BarPosition::Left);
+        assert_eq!(taskbar.network, BarPosition::Off);
+        let commands: Vec<_> = taskbar.modules.iter().map(|m| m.command.as_str()).collect();
+        assert_eq!(commands, ["weather.exe", "clock.exe"]);
+        assert_eq!(taskbar.modules[0].interval, 600);
+        assert_eq!(taskbar.modules[0].width, 200);
+        assert!(taskbar.modules[1].watch);
+        assert_eq!(loaded.warnings.len(), 1, "{:#?}", loaded.warnings);
     }
 
     #[test]

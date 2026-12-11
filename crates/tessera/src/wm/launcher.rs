@@ -21,7 +21,7 @@ use tessera_win::msgloop::Waker;
 use tessera_win::shell;
 use tessera_win::window::{self, Window};
 
-use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, position};
+use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, WsKey, position};
 use crate::paths;
 use tessera_core::geometry::Rect;
 
@@ -152,6 +152,9 @@ impl Wm {
         };
         launcher.history_path = Some(history_path);
         launcher.waker = Some(waker);
+        // The modules of task bars made before need the waker to start.
+        self.modules.init(waker);
+        self.arm_status();
         self.read_apps();
     }
 
@@ -233,17 +236,7 @@ impl Wm {
         }
         self.end_hints();
         let key = self.current_key()?;
-        let focused = self.focused();
-        let zone = focused
-            .filter(|w| self.windows.get(w).is_some_and(|t| t.mode == Mode::Tiled))
-            .and_then(|w| {
-                let ws = self.workspaces.get(&key)?;
-                ws.zone_of(w.id())
-            })
-            .or_else(|| {
-                let (x, y) = position::cursor_pos();
-                self.workspaces.get(&key)?.zone_at(x, y)
-            });
+        let zone = self.working_zone(&key);
         let stale = self
             .launcher
             .read_at
@@ -1017,29 +1010,44 @@ impl Wm {
         self.save_launcher_history();
     }
 
-    /// Runs a command line: a path as it is, otherwise the program in
-    /// quotes or up to the first space and the rest as its parameters.
-    /// `%VARIABLES%` are expanded.
+    /// The zone of `key` you are working in: that of the focused window if
+    /// it is tiled there, otherwise the one under the mouse pointer.
+    pub(super) fn working_zone(&self, key: &WsKey) -> Option<usize> {
+        self.focused()
+            .filter(|w| self.windows.get(w).is_some_and(|t| t.mode == Mode::Tiled))
+            .and_then(|w| self.workspaces.get(key)?.zone_of(w.id()))
+            .or_else(|| {
+                let (x, y) = position::cursor_pos();
+                self.workspaces.get(key)?.zone_at(x, y)
+            })
+    }
+
+    /// Action `exec`: runs a command line as the launcher's `>` does; the
+    /// window it opens goes into the zone you are working in.
+    pub(super) fn exec(&mut self, line: &str) -> Result<(), String> {
+        let place = self
+            .current_key()
+            .ok()
+            .and_then(|key| Some((self.working_zone(&key)?, key)));
+        let exe = start_command(line)?;
+        tracing::info!(command = line, "Command started");
+        if let (Some((zone, key)), Some(exe)) = (place, exe) {
+            self.pending.push(PendingWindow {
+                monitor: key.0,
+                zone,
+                exe,
+                class: None,
+                app_id: None,
+                focus_ignored: self.focused(),
+                until: Instant::now() + LAUNCH_WAIT,
+            });
+        }
+        Ok(())
+    }
+
+    /// Runs a command line from the launcher's `>`.
     fn run_command(&mut self, line: &str) -> Result<(), String> {
-        let expanded = expand_env(line, |name| std::env::var(name).ok());
-        let expanded = expanded.trim();
-        let whole = Path::new(expanded);
-        let program = if whole.is_absolute() && whole.exists() {
-            shell::open(expanded).map_err(|e| format!("{e:#}"))?;
-            expanded
-        } else {
-            let (program, parameters) = search::split_command(expanded).ok_or("nothing to run")?;
-            shell::run(program, parameters).map_err(|e| format!("{e:#}"))?;
-            program
-        };
-        let exe = program_file(program).or_else(|| {
-            // `notepad`: the window belongs to `notepad.exe`.
-            let name = Path::new(program)
-                .file_name()?
-                .to_string_lossy()
-                .into_owned();
-            (!name.contains('.') && !name.contains(':')).then(|| format!("{name}.exe"))
-        });
+        let exe = start_command(line)?;
         self.expect_window(exe, None);
         let commands = &mut self.launcher.commands;
         commands.retain(|c| c != line);
@@ -1081,6 +1089,32 @@ impl Wm {
             tracing::warn!("{} not writable: {e}", path.display());
         }
     }
+}
+
+/// Runs a command line as the Run dialog would: a path as it is, otherwise
+/// the program in quotes or up to the first space and the rest as its
+/// parameters. `%VARIABLES%` are expanded. Returns the file name of the
+/// program whose window is expected, e.g. `notepad.exe`.
+fn start_command(line: &str) -> Result<Option<String>, String> {
+    let expanded = expand_env(line, |name| std::env::var(name).ok());
+    let expanded = expanded.trim();
+    let whole = Path::new(expanded);
+    let program = if whole.is_absolute() && whole.exists() {
+        shell::open(expanded).map_err(|e| format!("{e:#}"))?;
+        expanded
+    } else {
+        let (program, parameters) = search::split_command(expanded).ok_or("nothing to run")?;
+        shell::run(program, parameters).map_err(|e| format!("{e:#}"))?;
+        program
+    };
+    Ok(program_file(program).or_else(|| {
+        // `notepad`: the window belongs to `notepad.exe`.
+        let name = Path::new(program)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        (!name.contains('.') && !name.contains(':')).then(|| format!("{name}.exe"))
+    }))
 }
 
 /// What a window without an app is found by: its program's file name

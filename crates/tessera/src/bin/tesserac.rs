@@ -22,8 +22,10 @@ struct Cli {
 enum Command {
     /// Send an action to the running daemon, e.g. `msg focus left`.
     Msg {
-        /// Action with argument, e.g. `move-to-zone 2`.
-        #[arg(required = true, num_args = 1..)]
+        /// Action with argument, e.g. `move-to-zone 2`. A command line for
+        /// `exec` keeps its quotes only if the whole action is one argument:
+        /// `msg 'exec "C:\Program Files\App\app.exe" --new'`.
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
         action: Vec<String>,
     },
     /// Set the layout on a monitor (current desktop).
@@ -33,6 +35,17 @@ enum Command {
         /// Monitor ID (default: primary monitor).
         #[arg(long)]
         monitor: Option<String>,
+    },
+    /// Print one JSON line per event until stopped (Ctrl+C), e.g.
+    /// `subscribe focus workspace-shown`. Without names: every event.
+    Subscribe {
+        /// Event names: focus, window-opened, window-closed, window-moved,
+        /// title-changed, workspace-shown, workspace-hidden,
+        /// workspace-renamed, workspace-moved, workspace-removed,
+        /// layout-changed, zone-mode-changed, pause-changed,
+        /// desktop-switched, monitors-changed, screen-sharing,
+        /// private-windows, config-reloaded, or all.
+        events: Vec<String>,
     },
     /// Query the state of the running daemon.
     Query {
@@ -108,6 +121,7 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Msg { action } => msg(&action.join(" ")),
         Command::Query { what } => query(what),
+        Command::Subscribe { events } => subscribe(events),
         Command::SetLayout { layout, monitor } => set_layout(layout, monitor),
         Command::CheckConfig { path } => check_config(path),
         Command::Scene { command } => scene(command),
@@ -132,6 +146,25 @@ fn main() -> ExitCode {
             println!("Configuration: {}", paths::config_file().display());
             println!("Logs:          {}", paths::log_dir().display());
             ExitCode::SUCCESS
+        }
+    }
+}
+
+/// Prints the events as they come; ends with an error when the daemon
+/// stops or refuses the subscription.
+fn subscribe(events: Vec<String>) -> ExitCode {
+    use std::io::Write;
+    let request = Request::Subscribe { events };
+    let mut out = std::io::stdout().lock();
+    let result = tessera_win::pipe::subscribe(&request, Duration::from_secs(10), |line| {
+        // Stop once nobody reads the output any more (e.g. a closed pipe).
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -332,15 +365,7 @@ fn zone_modes(modes: &[ZoneMode]) -> String {
     if modes.is_empty() {
         return String::new();
     }
-    let names: Vec<&str> = modes
-        .iter()
-        .map(|m| match m {
-            ZoneMode::Auto => "auto",
-            ZoneMode::Stack => "stack",
-            ZoneMode::Columns => "columns",
-            ZoneMode::Rows => "rows",
-        })
-        .collect();
+    let names: Vec<&str> = modes.iter().map(|m| m.name()).collect();
     format!(": {}", names.join(", "))
 }
 

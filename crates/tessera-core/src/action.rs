@@ -3,10 +3,14 @@
 //! Text form (config and IPC): `"<name> [argument]"`, e.g. `"focus left"`,
 //! `"move-to-zone 3"`, `"toggle-float"`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 
 use thiserror::Error;
+
+use crate::tree::ZoneMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
@@ -28,6 +32,13 @@ pub enum Resize {
     Shrink,
 }
 
+/// One more or one fewer (of the main windows of a zone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Count {
+    More,
+    Fewer,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     Focus(Direction),
@@ -39,6 +50,13 @@ pub enum Action {
     ToggleStack,
     CycleStack(Cycle),
     ToggleOrientation,
+    /// The zone of the focused window in that mode.
+    SetZoneMode(ZoneMode),
+    /// The focused window swaps with the main window of its zone (`master`,
+    /// `centered`); the main window with the next one.
+    Promote,
+    /// One window more or fewer in the main column (`master`).
+    MasterCount(Count),
     Resize(Resize),
     ToggleMonocle,
     CycleLayout(Cycle),
@@ -74,8 +92,26 @@ pub enum Action {
     OpenSettings,
     /// New tab in the topmost File Explorer window, otherwise a new window.
     OpenExplorer,
+    /// Run a command line, as the Run dialog would (`exec <command line>`).
+    /// The text is kept as written; see [`intern`].
+    Exec(&'static str),
     ReloadConfig,
     Quit,
+}
+
+/// The command line `text` as a `&'static str`, so that [`Action`] stays
+/// `Copy`: each distinct text is kept once for the life of the process, so
+/// reloading the configuration does not add copies.
+pub fn intern(text: &str) -> &'static str {
+    static TEXTS: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
+    let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let texts = texts.get_or_insert_with(HashSet::new);
+    if let Some(known) = texts.get(text) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    texts.insert(leaked);
+    leaked
 }
 
 /// Topic an action is listed under in the shortcuts window.
@@ -87,17 +123,19 @@ pub enum Group {
     Workspaces,
     Desktops,
     Scratchpads,
+    Commands,
     Tessera,
 }
 
 impl Group {
-    pub const ALL: [Group; 7] = [
+    pub const ALL: [Group; 8] = [
         Group::FocusAndMove,
         Group::Zones,
         Group::StacksAndLayout,
         Group::Workspaces,
         Group::Desktops,
         Group::Scratchpads,
+        Group::Commands,
         Group::Tessera,
     ];
 
@@ -109,6 +147,7 @@ impl Group {
             Group::Workspaces => "Workspaces",
             Group::Desktops => "Virtual desktops",
             Group::Scratchpads => "Scratchpads",
+            Group::Commands => "Commands",
             Group::Tessera => "Tessera",
         }
     }
@@ -130,6 +169,9 @@ impl Action {
             Action::ToggleStack
             | Action::CycleStack(_)
             | Action::ToggleOrientation
+            | Action::SetZoneMode(_)
+            | Action::Promote
+            | Action::MasterCount(_)
             | Action::Resize(_)
             | Action::ToggleMonocle
             | Action::CycleLayout(_) => Group::StacksAndLayout,
@@ -139,6 +181,7 @@ impl Action {
             | Action::MoveWorkspace(_) => Group::Workspaces,
             Action::SwitchDesktop(_) | Action::MoveToDesktop(_) => Group::Desktops,
             Action::ToggleScratchpad(_) | Action::TogglePrivacy => Group::Scratchpads,
+            Action::Exec(_) => Group::Commands,
             Action::OpenEditor
             | Action::OpenShortcuts
             | Action::OpenSettings
@@ -160,6 +203,10 @@ impl Action {
             Action::CycleStack(Cycle::Next) => "Next window in the stack".into(),
             Action::CycleStack(Cycle::Prev) => "Previous window in the stack".into(),
             Action::ToggleOrientation => "Switch split orientation".into(),
+            Action::SetZoneMode(mode) => format!("Zone mode {}", mode.name()),
+            Action::Promote => "Swap with the main window".into(),
+            Action::MasterCount(Count::More) => "One more main window".into(),
+            Action::MasterCount(Count::Fewer) => "One main window fewer".into(),
             Action::Resize(Resize::Grow) => "Grow the window".into(),
             Action::Resize(Resize::Shrink) => "Shrink the window".into(),
             Action::ToggleMonocle => "Monocle (one window fills the monitor)".into(),
@@ -189,6 +236,7 @@ impl Action {
             Action::OpenShortcuts => "Open the keyboard shortcuts".into(),
             Action::OpenSettings => "Open the settings".into(),
             Action::OpenExplorer => "Open File Explorer".into(),
+            Action::Exec(line) => format!("Run {line}"),
             Action::ReloadConfig => "Reload the configuration".into(),
             Action::Quit => "Exit Tessera".into(),
         }
@@ -216,6 +264,12 @@ impl Action {
             Action::CycleStack(Cycle::Next),
             Action::CycleStack(Cycle::Prev),
             Action::ToggleOrientation,
+        ]);
+        all.extend(ZoneMode::ALL.map(Action::SetZoneMode));
+        all.extend([
+            Action::Promote,
+            Action::MasterCount(Count::More),
+            Action::MasterCount(Count::Fewer),
             Action::Resize(Resize::Grow),
             Action::Resize(Resize::Shrink),
             Action::ToggleMonocle,
@@ -259,6 +313,22 @@ impl FromStr for Action {
     type Err = ActionParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // `exec` keeps the rest of the line as written: case, quotes and
+        // backslashes matter to the program it starts.
+        let trimmed = s.trim();
+        let (first, rest) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
+        if first.eq_ignore_ascii_case("exec") {
+            let line = rest.trim();
+            if line.is_empty() {
+                return Err(ActionParseError::BadArgument {
+                    action: "exec".into(),
+                    expected: "a command line",
+                });
+            }
+            return Ok(Action::Exec(intern(line)));
+        }
         let mut parts = s.split_whitespace();
         let name = parts
             .next()
@@ -314,6 +384,23 @@ impl FromStr for Action {
             "toggle-stack" => none(Action::ToggleStack),
             "cycle-stack" => Ok(Action::CycleStack(cycle()?)),
             "toggle-orientation" => none(Action::ToggleOrientation),
+            "zone-mode" => {
+                const EXPECTED: &str =
+                    "a zone mode (auto|stack|columns|rows|master|centered|dwindle)";
+                one(EXPECTED)?
+                    .parse()
+                    .map(Action::SetZoneMode)
+                    .map_err(|_| bad(EXPECTED))
+            }
+            "promote" => none(Action::Promote),
+            "master-count" => {
+                const EXPECTED: &str = "more or fewer";
+                match one(EXPECTED)? {
+                    "more" | "+" => Ok(Action::MasterCount(Count::More)),
+                    "fewer" | "less" | "-" => Ok(Action::MasterCount(Count::Fewer)),
+                    _ => Err(bad(EXPECTED)),
+                }
+            }
             "resize" => {
                 const EXPECTED: &str = "grow or shrink";
                 match one(EXPECTED)? {
@@ -378,6 +465,10 @@ impl fmt::Display for Action {
             Action::ToggleStack => f.write_str("toggle-stack"),
             Action::CycleStack(c) => write!(f, "cycle-stack {c}"),
             Action::ToggleOrientation => f.write_str("toggle-orientation"),
+            Action::SetZoneMode(mode) => write!(f, "zone-mode {}", mode.name()),
+            Action::Promote => f.write_str("promote"),
+            Action::MasterCount(Count::More) => f.write_str("master-count more"),
+            Action::MasterCount(Count::Fewer) => f.write_str("master-count fewer"),
             Action::Resize(Resize::Grow) => f.write_str("resize grow"),
             Action::Resize(Resize::Shrink) => f.write_str("resize shrink"),
             Action::ToggleMonocle => f.write_str("toggle-monocle"),
@@ -398,6 +489,7 @@ impl fmt::Display for Action {
             Action::OpenShortcuts => f.write_str("open-shortcuts"),
             Action::OpenSettings => f.write_str("open-settings"),
             Action::OpenExplorer => f.write_str("open-explorer"),
+            Action::Exec(line) => write!(f, "exec {line}"),
             Action::ReloadConfig => f.write_str("reload-config"),
             Action::Quit => f.write_str("quit"),
         }
@@ -417,6 +509,10 @@ mod tests {
             "move-to-zone 3",
             "toggle-float",
             "cycle-stack prev",
+            "zone-mode centered",
+            "promote",
+            "master-count more",
+            "master-count fewer",
             "resize grow",
             "cycle-layout next",
             "switch-desktop 2",
@@ -455,6 +551,37 @@ mod tests {
         for action in all {
             assert_eq!(action.to_string().parse::<Action>(), Ok(action));
         }
+    }
+
+    #[test]
+    fn exec_keeps_the_command_line_as_written() {
+        let line = r#"  EXEC   "C:\Program Files\App\App.exe" -Open  "My File.txt"  "#;
+        let action: Action = line.parse().unwrap();
+        assert_eq!(
+            action,
+            Action::Exec(r#""C:\Program Files\App\App.exe" -Open  "My File.txt""#)
+        );
+        let text = action.to_string();
+        assert_eq!(
+            text,
+            r#"exec "C:\Program Files\App\App.exe" -Open  "My File.txt""#
+        );
+        assert_eq!(text.parse::<Action>(), Ok(action));
+        assert_eq!(action.group(), Group::Commands);
+        assert!(matches!(
+            "exec".parse::<Action>(),
+            Err(ActionParseError::BadArgument { .. })
+        ));
+        assert!("exec   ".parse::<Action>().is_err());
+        // Not a prefix match.
+        assert!("executor x".parse::<Action>().is_err());
+    }
+
+    #[test]
+    fn interned_texts_are_kept_once() {
+        let a = intern("wt.exe -d .");
+        let b = intern(&String::from("wt.exe -d ."));
+        assert!(std::ptr::eq(a, b));
     }
 
     #[test]

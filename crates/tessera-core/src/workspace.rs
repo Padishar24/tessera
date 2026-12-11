@@ -437,6 +437,7 @@ impl Workspace {
                 layout: layout.clone(),
                 zones: zones.iter().map(|(_, mode)| *mode).collect(),
                 trees: zones.iter().map(|(t, _)| t.to_saved(&index_of)).collect(),
+                modes: Vec::new(),
             })
             .collect();
         others.sort_by(|a, b| a.layout.cmp(&b.layout));
@@ -536,8 +537,9 @@ impl Workspace {
     pub fn set_zone_mode(&mut self, zone: usize, mode: ZoneMode, focus: Option<WindowId>) {
         let gap = self.gap;
         if let Some(zone) = self.zones.get_mut(zone) {
-            zone.mode = mode;
-            zone.tree.rebuild(mode, focus, zone.rect, gap, &self.fit);
+            let old = std::mem::replace(&mut zone.mode, mode);
+            zone.tree
+                .rebuild_from(old, mode, focus, zone.rect, gap, &self.fit);
             zone.remembered = None;
         }
     }
@@ -692,10 +694,26 @@ impl Workspace {
                 freed.push(index);
             }
         }
-        let removed = self.detach(id);
+        // A main window that goes is followed by the next one (`master`,
+        // `centered`); a minimized one is only detached (`take_out`), so
+        // that it finds its place again.
+        let shaped = self.zone_of(id).filter(|index| {
+            let zone = &mut self.zones[*index];
+            zone.mode.has_master() && zone.tree.remove_shaped(id, zone.mode)
+        });
+        let removed = match shaped {
+            Some(index) => {
+                if self.last_focus == Some(id) {
+                    self.last_focus = None;
+                }
+                Some(index)
+            }
+            None => self.detach(id),
+        };
         freed.extend(removed);
         for index in freed {
-            self.spread(index);
+            // The window that follows a main window may need more room.
+            self.refit(index);
         }
         removed.is_some()
     }
@@ -718,6 +736,19 @@ impl Workspace {
         if !zone.has_windows_out() {
             zone.tree.repair(zone.mode, zone.rect, self.gap, &self.fit);
         }
+    }
+
+    /// After windows changed places in zone `index`: each gets the room its
+    /// program requires, a window left with a sliver joins an overflow
+    /// stack (see [`Tree::refit`]), and windows of overflow stacks
+    /// get a tile of their own where room came free
+    /// ([`spread`](Self::spread)).
+    fn refit(&mut self, index: usize) {
+        let zone = &mut self.zones[index];
+        if !zone.has_windows_out() {
+            zone.tree.refit(zone.mode, zone.rect, self.gap, &self.fit);
+        }
+        self.spread(index);
     }
 
     /// Grows (`delta > 0`) or shrinks the share of window `id` in its split,
@@ -791,6 +822,35 @@ impl Workspace {
         // Room that came free while it was out (once all are back).
         self.spread(index);
         true
+    }
+
+    /// Swaps `id` with the main window of its zone (see [`Tree::promote`]).
+    pub fn promote(&mut self, id: WindowId) -> bool {
+        let Some(index) = self.zone_of(id) else {
+            return false;
+        };
+        let zone = &mut self.zones[index];
+        let mode = zone.mode;
+        let changed = zone.tree.promote(id, mode);
+        if changed {
+            self.refit(index);
+        }
+        changed
+    }
+
+    /// One main window more or fewer in the zone of `id` (see
+    /// [`Tree::change_masters`]).
+    pub fn change_masters(&mut self, id: WindowId, more: bool) -> bool {
+        let Some(index) = self.zone_of(id) else {
+            return false;
+        };
+        let zone = &mut self.zones[index];
+        let mode = zone.mode;
+        let changed = zone.tree.change_masters(mode, more);
+        if changed {
+            self.refit(index);
+        }
+        changed
     }
 
     /// Moves a (contained or new) window into zone `zone`.
@@ -886,7 +946,11 @@ impl Workspace {
             return false;
         };
         if za == zb {
-            return self.zones[za].tree.swap(a, b);
+            let swapped = self.zones[za].tree.swap(a, b);
+            if swapped {
+                self.refit(za);
+            }
+            return swapped;
         }
         // Across zones: placeholder swap across both trees.
         const PLACEHOLDER: WindowId = WindowId::MAX;
@@ -894,6 +958,10 @@ impl Workspace {
             && self.zones[zb].tree.swap_out(b, a)
             && self.zones[za].tree.swap_out(PLACEHOLDER, b);
         debug_assert!(ok);
+        if ok {
+            self.refit(za);
+            self.refit(zb);
+        }
         ok
     }
 
@@ -1035,6 +1103,7 @@ fn drop_side(rect: Rect, x: i32, y: i32) -> DropSide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::MinSize;
 
     const AREA: Rect = Rect::new(0, 0, 1000, 600);
     const LEFT: Rect = Rect::new(0, 0, 500, 600);
@@ -1250,6 +1319,268 @@ mod tests {
         assert_eq!(fresh.zones()[1].mode, ZoneMode::Auto);
         fresh.restore_modes(&[ZoneMode::Columns, ZoneMode::Stack]);
         assert_eq!(fresh.zones()[1].mode, ZoneMode::Stack);
+    }
+
+    #[test]
+    fn the_main_window_goes_and_comes_back() {
+        let mut ws = Workspace::new("single", &[AREA], 10);
+        ws.set_zone_mode(0, ZoneMode::Master, None);
+        for id in 1..=3 {
+            ws.insert(id, Some(0), Some(id.max(2) - 1));
+        }
+        let main = ws.rect_of(1).unwrap();
+        // Minimized and back: the same place.
+        assert_eq!(ws.take_out(1), Some(0));
+        assert!(ws.put_back(1, 0));
+        assert_eq!(ws.rect_of(1), Some(main));
+        assert_eq!(ws.zones()[0].tree.master(ZoneMode::Master), Some(1));
+        // Closed: the next one follows it.
+        assert!(ws.remove(1));
+        assert_eq!(ws.rect_of(2), Some(main));
+        assert!(ws.promote(3));
+        assert_eq!(ws.rect_of(3), Some(main));
+        assert!(!ws.change_masters(3, false));
+        assert!(!ws.promote(99));
+    }
+
+    /// A `master` zone with window 9 that needs 600×400: the main window 1,
+    /// the others 9, 2, 3 above each other.
+    fn master_with_a_big_window(big: MinSize) -> Workspace {
+        let mut ws = Workspace::new("single", &[Rect::new(0, 0, 1000, 1000)], 10);
+        ws.set_fit(Fit {
+            tile: MinSize::new(100, 100),
+            windows: HashMap::from([(9, big)]),
+            ..Fit::default()
+        });
+        ws.set_zone_mode(0, ZoneMode::Master, None);
+        for (id, focus) in [(1, None), (9, Some(1)), (2, Some(9)), (3, Some(2))] {
+            ws.insert(id, Some(0), focus);
+        }
+        ws
+    }
+
+    /// Every window has at least the room its program requires.
+    fn assert_roomy(ws: &Workspace, what: &str) {
+        for p in ws.placements() {
+            if let Some(min) = ws.fit.windows.get(&p.id) {
+                assert!(
+                    p.rect.width >= min.width && p.rect.height >= min.height,
+                    "{what}: window {} has {:?}, needs {min:?}",
+                    p.id,
+                    p.rect
+                );
+            }
+        }
+    }
+
+    /// Windows that change places get the room they need where they land:
+    /// a large window that becomes the main window, joins the main column
+    /// or follows a main window that closed.
+    #[test]
+    fn windows_that_change_places_keep_their_minimum_size() {
+        let big = MinSize::new(600, 400);
+        let ws = master_with_a_big_window(big);
+        assert_roomy(&ws, "set up");
+        assert_eq!(ws.zones()[0].tree.master(ZoneMode::Master), Some(1));
+
+        let mut promoted = ws.clone();
+        assert!(promoted.promote(9));
+        assert_eq!(promoted.zones()[0].tree.master(ZoneMode::Master), Some(9));
+        assert_roomy(&promoted, "promote");
+
+        let mut more = ws.clone();
+        assert!(more.change_masters(1, true));
+        assert_roomy(&more, "master-count more");
+
+        let mut swapped = ws.clone();
+        assert!(swapped.swap(9, 1));
+        assert_roomy(&swapped, "swap");
+
+        let mut closed = ws.clone();
+        assert!(closed.remove(1));
+        assert_eq!(closed.zones()[0].tree.master(ZoneMode::Master), Some(9));
+        assert_roomy(&closed, "main window closed");
+    }
+
+    /// A window that the room of a larger one would leave with a sliver
+    /// joins an overflow stack instead.
+    #[test]
+    fn a_window_squeezed_below_the_smallest_tile_joins_a_stack() {
+        let mut ws = Workspace::new("single", &[Rect::new(0, 0, 1000, 1000)], 10);
+        let fit = Fit {
+            tile: MinSize::new(100, 400),
+            windows: HashMap::from([(9, MinSize::new(300, 850))]),
+            ..Fit::default()
+        };
+        ws.set_fit(fit.clone());
+        ws.set_zone_mode(0, ZoneMode::Master, None);
+        for (id, focus) in [(9, None), (2, Some(9)), (3, Some(2))] {
+            ws.insert(id, Some(0), focus);
+        }
+        assert!(ws.swap(9, 2));
+        assert_roomy(&ws, "swap");
+        for p in ws.placements().iter().filter(|p| p.visible && !p.stacked) {
+            assert!(p.rect.height >= fit.tile.height / 2, "sliver: {p:?}");
+        }
+        assert_eq!(ws.zones()[0].tree.windows().len(), 3);
+    }
+
+    /// A sliver that the move itself leaves (no program minimum involved)
+    /// joins a stack too.
+    #[test]
+    fn a_sliver_left_by_a_promote_joins_a_stack() {
+        let mut ws = Workspace::new("single", &[Rect::new(0, 0, 1000, 1000)], 10);
+        ws.set_fit(Fit {
+            tile: MinSize::new(100, 300),
+            ..Fit::default()
+        });
+        ws.set_zone_mode(0, ZoneMode::Master, None);
+        for (id, focus) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(3))] {
+            ws.insert(id, Some(0), focus);
+        }
+        ws.with_tree(4, |t, _, _| {
+            t.resize(4, -0.25);
+        });
+        let thin = |ws: &Workspace| {
+            ws.placements()
+                .into_iter()
+                .filter(|p| p.visible && !p.stacked && p.rect.height < 150)
+                .count()
+        };
+        assert_eq!(thin(&ws), 1, "set up: {:?}", ws.placements());
+        assert!(ws.promote(2));
+        assert_eq!(thin(&ws), 0, "{:?}", ws.placements());
+        assert_eq!(ws.zones()[0].tree.windows().len(), 4);
+    }
+
+    /// Tiles narrower than the smallest tile but still usable keep their
+    /// windows: the column beside a wide main window stays a column.
+    #[test]
+    fn a_narrow_column_beside_a_wide_main_window_stays() {
+        let mut ws = Workspace::new("single", &[Rect::new(0, 0, 1000, 1000)], 10);
+        ws.set_fit(Fit {
+            tile: MinSize::new(400, 100),
+            windows: HashMap::from([(9, MinSize::new(600, 100))]),
+            ..Fit::default()
+        });
+        ws.set_zone_mode(0, ZoneMode::Master, None);
+        // 9 finds no row of its own and joins 3 in a stack; the side
+        // column takes the 600 pixels 9 needs, the main column the rest.
+        for (id, focus) in [(1, None), (2, Some(1)), (3, Some(2)), (9, Some(3))] {
+            ws.insert(id, Some(0), focus);
+        }
+        let tiled = |ws: &Workspace| {
+            ws.placements()
+                .iter()
+                .filter(|p| p.visible && !p.stacked)
+                .count()
+        };
+        let before = tiled(&ws);
+        assert!(ws.promote(9));
+        assert_eq!(ws.zones()[0].tree.master(ZoneMode::Master), Some(9));
+        assert_roomy(&ws, "promote");
+        assert_eq!(tiled(&ws), before, "{:?}", ws.placements());
+        // A second main window joins the main column and stays there.
+        let tree = ws.zones()[0].tree.clone();
+        assert!(ws.change_masters(9, true));
+        assert_ne!(ws.zones()[0].tree, tree);
+        assert_roomy(&ws, "master-count");
+        assert_eq!(tiled(&ws), before, "{:?}", ws.placements());
+    }
+
+    /// `centered` with two large windows on one side (the live case on a
+    /// 1904×1152 panel): promoting a window from the other side moves a
+    /// third one beside them. It joins a stack instead of keeping a sliver;
+    /// inserted anew, it would push another window into the same corner.
+    #[test]
+    fn centered_promote_leaves_no_sliver_beside_large_windows() {
+        let mut ws = Workspace::new("single", &[Rect::new(0, 0, 1904, 1152)], 8);
+        let fit = Fit {
+            tile: MinSize::new(400, 300),
+            windows: HashMap::from([(1, MinSize::new(801, 601)), (4, MinSize::new(587, 494))]),
+            ..Fit::default()
+        };
+        ws.set_fit(fit.clone());
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(0), Some(1));
+        ws.set_zone_mode(0, ZoneMode::Centered, None);
+        for id in 3..=7 {
+            ws.insert(id, Some(0), Some(id - 1));
+        }
+        for id in [4, 1, 2] {
+            assert!(ws.promote(id));
+            assert_roomy(&ws, "promote");
+            for p in ws.placements().iter().filter(|p| p.visible && !p.stacked) {
+                assert!(p.rect.height >= fit.tile.height / 2, "sliver: {p:?}");
+            }
+        }
+        assert_eq!(ws.zones()[0].tree.master(ZoneMode::Centered), Some(2));
+        assert_eq!(ws.zones()[0].tree.windows().len(), 7);
+        // The main window closes: the first of the right column follows it
+        // into the middle, with columns left and right of it.
+        assert!(ws.remove(2));
+        assert_eq!(ws.zones()[0].tree.master(ZoneMode::Centered), Some(1));
+        let main = ws.rect_of(1).unwrap();
+        let placements = ws.placements();
+        assert!(
+            placements.iter().any(|p| p.rect.right() <= main.x),
+            "{placements:?}"
+        );
+        assert!(
+            placements.iter().any(|p| p.rect.x >= main.right()),
+            "{placements:?}"
+        );
+        assert_roomy(&ws, "close");
+    }
+
+    /// A main window that leaves no room for a column beside it (Spotify,
+    /// 801×601, in a 948 pixel zone): the others go below it as in `auto`,
+    /// not into one stack behind it. So also when the zone gets the mode.
+    #[test]
+    fn a_main_window_without_room_beside_it_gets_the_others_below() {
+        let fit = Fit {
+            tile: MinSize::new(400, 300),
+            windows: HashMap::from([(1, MinSize::new(801, 601))]),
+            ..Fit::default()
+        };
+        let in_view = |ws: &Workspace, id: WindowId| {
+            ws.placements()
+                .into_iter()
+                .any(|p| p.id == id && p.visible && !p.stacked)
+        };
+        for mode in [ZoneMode::Master, ZoneMode::Centered] {
+            let mut ws = Workspace::new("single", &[Rect::new(0, 0, 948, 1152)], 8);
+            ws.set_fit(fit.clone());
+            ws.set_zone_mode(0, mode, None);
+            ws.insert(1, Some(0), None);
+            ws.insert(2, Some(0), Some(1));
+            assert_roomy(&ws, "insert");
+            assert!(
+                in_view(&ws, 1) && in_view(&ws, 2),
+                "{mode:?}: {:?}",
+                ws.placements()
+            );
+            let (main, below) = (ws.rect_of(1).unwrap(), ws.rect_of(2).unwrap());
+            assert!(below.y >= main.bottom(), "{mode:?}: {main:?} {below:?}");
+            ws.insert(3, Some(0), Some(2));
+            assert_eq!(ws.zones()[0].tree.windows().len(), 3);
+            assert!(in_view(&ws, 1), "{mode:?}: {:?}", ws.placements());
+
+            // The same windows, the mode set afterwards: none is lost.
+            let mut ws = Workspace::new("single", &[Rect::new(0, 0, 948, 1152)], 8);
+            ws.set_fit(fit.clone());
+            for id in 1..=3 {
+                ws.insert(id, Some(0), Some(id.max(2) - 1));
+            }
+            ws.set_zone_mode(0, mode, None);
+            assert_eq!(ws.zones()[0].tree.windows().len(), 3, "{mode:?}");
+            assert_roomy(&ws, "mode");
+            assert!(
+                in_view(&ws, 1) && in_view(&ws, 2),
+                "{mode:?}: {:?}",
+                ws.placements()
+            );
+        }
     }
 
     /// An automatic scene applies the modes its zones have anyway.
