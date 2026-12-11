@@ -200,7 +200,12 @@ pub enum Indicator {
         text: String,
         max_width: u32,
     },
+    /// The key mode that is active (`key-mode <name>`): its name, marked.
+    KeyMode(String),
 }
+
+/// The widest a key mode's name is shown, in logical pixels.
+const KEY_MODE_WIDTH: u32 = 200;
 
 /// What an [`Indicator`] shows, without the reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -213,6 +218,7 @@ pub enum IndicatorKind {
     Media,
     /// A module of the configuration, 0-based.
     Custom(u8),
+    KeyMode,
 }
 
 /// The readings of the network indicator; the widest sets its width.
@@ -228,6 +234,7 @@ impl Indicator {
             Self::Network(_) => IndicatorKind::Network,
             Self::Media { .. } => IndicatorKind::Media,
             Self::Custom { index, .. } => IndicatorKind::Custom(*index),
+            Self::KeyMode(_) => IndicatorKind::KeyMode,
         }
     }
 
@@ -266,6 +273,7 @@ impl Indicator {
                 ("", format!("{symbol} {text}"))
             }
             Self::Custom { text, .. } => ("", text.clone()),
+            Self::KeyMode(name) => ("", name.clone()),
         }
     }
 
@@ -301,6 +309,9 @@ impl Indicator {
                 }
             }
             Self::Custom { text, .. } => text.clone(),
+            Self::KeyMode(name) => {
+                format!("Key mode {name}: Escape or a click leaves it")
+            }
         }
     }
 
@@ -310,7 +321,7 @@ impl Indicator {
             Self::Battery(b) => !b.plugged && b.percent <= 15,
             Self::Cpu(p) | Self::Memory(p) => *p >= 90,
             Self::Network(n) => !n.internet,
-            Self::Volume(_) | Self::Media { .. } | Self::Custom { .. } => false,
+            Self::Volume(_) | Self::Media { .. } | Self::Custom { .. } | Self::KeyMode(_) => false,
         }
     }
 
@@ -319,6 +330,7 @@ impl Indicator {
     fn max_width(&self) -> Option<u32> {
         match self {
             Self::Media { max_width, .. } | Self::Custom { max_width, .. } => Some(*max_width),
+            Self::KeyMode(_) => Some(KEY_MODE_WIDTH),
             _ => None,
         }
     }
@@ -1336,6 +1348,12 @@ impl TaskBar {
                 let Some(rect) = *rect else {
                     continue;
                 };
+                // A key mode stands out: the keys do something else now.
+                if let Indicator::KeyMode(name) = indicator {
+                    p.fill(rect, bar.attention, 0.9, radius)?;
+                    p.text(name, rect, &centered_bold, white, 1.0)?;
+                    continue;
+                }
                 let color = if indicator.alarming() {
                     bar.attention
                 } else {

@@ -138,6 +138,9 @@ pub struct WindowState {
     pub on_other_desktop: bool,
     pub rule_float: bool,
     pub rule_zone: Option<u8>,
+    /// Workspace a rule sends the window to when it opens.
+    #[serde(default)]
+    pub rule_workspace: Option<u32>,
     /// Name of the scratchpad the window belongs to.
     #[serde(default)]
     pub scratchpad: Option<String>,

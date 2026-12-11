@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::action::{Action, Direction};
+use crate::action::{Action, DEFAULT_KEY_MODE, Direction};
 use crate::geometry::{Rect, scale_px};
 use crate::keys::KeyCombo;
 use crate::layout::{DEFAULT_LAYOUTS, Layouts};
@@ -38,6 +38,10 @@ pub struct Config {
     pub privacy: PrivacyConfig,
     /// Key combination → action, e.g. `"win+alt+h" = "focus left"`.
     pub keybindings: BTreeMap<String, String>,
+    /// Key modes, by name: key → action, keys without a modifier allowed,
+    /// e.g. `[key_modes.resize]` with `"h" = "resize shrink"`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_modes: BTreeMap<String, BTreeMap<String, String>>,
     pub rules: Vec<RuleConfig>,
     pub scratchpads: Vec<ScratchpadConfig>,
 }
@@ -69,6 +73,9 @@ pub struct General {
     /// narrower or lower than that joins a stack instead. 0: no limit.
     pub min_tile_width: u32,
     pub min_tile_height: u32,
+    /// After a shortcut moved the focus to a window on another monitor, the
+    /// mouse pointer goes to the middle of that window.
+    pub cursor_follows_focus: bool,
 }
 
 impl Default for General {
@@ -84,6 +91,7 @@ impl Default for General {
             miracast_screens: false,
             min_tile_width: 400,
             min_tile_height: 300,
+            cursor_follows_focus: false,
         }
     }
 }
@@ -425,14 +433,12 @@ impl MonitorConfig {
     /// Does the entry fit a monitor with this model, serial number and
     /// kind? Criteria that are not given fit any monitor.
     pub fn fits(&self, model: Option<&str>, serial: Option<&str>, internal: bool) -> bool {
-        let same = |wanted: &Option<String>, actual: Option<&str>| {
-            wanted
-                .as_deref()
-                .is_none_or(|w| actual.is_some_and(|a| a.eq_ignore_ascii_case(w)))
-        };
-        same(&self.model, model)
-            && same(&self.serial, serial)
-            && self.internal.is_none_or(|i| i == internal)
+        crate::rules::monitor_fits(
+            self.model.as_deref(),
+            self.serial.as_deref(),
+            self.internal,
+            (model, serial, internal),
+        )
     }
 }
 
@@ -500,6 +506,9 @@ pub struct LoadedConfig {
     pub config: Config,
     /// Sorted by key combination.
     pub bindings: Vec<(KeyCombo, Action)>,
+    /// The key modes by lowercase name, each sorted by key combination;
+    /// Escape leaves every one.
+    pub key_modes: BTreeMap<String, Vec<(KeyCombo, Action)>>,
     pub rules: Rules,
     pub scratchpads: Scratchpads,
     pub privacy: Privacy,
@@ -694,6 +703,16 @@ impl LoadedConfig {
             errors.extend(e);
             Rules::default()
         });
+        if !config.general.workspaces {
+            for (i, rule) in config.rules.iter().enumerate() {
+                if rule.workspace.is_some() {
+                    warnings.push(format!(
+                        "rule {}: `workspace` has no effect while general.workspaces is off",
+                        i + 1
+                    ));
+                }
+            }
+        }
         let scratchpads = Scratchpads::compile(&config.scratchpads).unwrap_or_else(|e| {
             errors.extend(e);
             Scratchpads::default()
@@ -729,11 +748,26 @@ impl LoadedConfig {
             }
         }
 
+        let key_modes = key_modes(&config.key_modes, &mut errors, &mut warnings);
+        // A shortcut to a key mode that does not exist would do nothing.
+        bindings.retain(|_, (text, action)| match action {
+            Action::KeyMode(name)
+                if *name != DEFAULT_KEY_MODE && !key_modes.contains_key(*name) =>
+            {
+                warnings.push(format!(
+                    "keybindings `{text}` left out: key mode `{name}` is not in [key_modes]"
+                ));
+                false
+            }
+            _ => true,
+        });
+
         if !errors.is_empty() {
             return Err(ConfigError::Invalid(errors));
         }
         Ok(Self {
             bindings: bindings.into_iter().map(|(c, (_, a))| (c, a)).collect(),
+            key_modes,
             rules,
             scratchpads,
             privacy,
@@ -742,6 +776,86 @@ impl LoadedConfig {
             warnings,
         })
     }
+}
+
+/// The key modes of `[key_modes]`: names in lowercase, keys parsed (no
+/// modifier needed), Escape bound to leave each. A key or action that does
+/// not parse is left out with a warning, as in `[keybindings]`.
+fn key_modes(
+    modes: &BTreeMap<String, BTreeMap<String, String>>,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, Vec<(KeyCombo, Action)>> {
+    let escape = KeyCombo::parse_in_mode("escape").expect("valid key");
+    let leave = Action::KeyMode(DEFAULT_KEY_MODE);
+    let mut result = BTreeMap::new();
+    for (name, keys) in modes {
+        let entry = format!("key_modes.{name}");
+        let lower = name.to_ascii_lowercase();
+        if lower == DEFAULT_KEY_MODE {
+            errors.push(format!(
+                "{entry}: `{DEFAULT_KEY_MODE}` is the name for leaving a key mode"
+            ));
+            continue;
+        }
+        if lower.is_empty()
+            || !lower
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            errors.push(format!(
+                "{entry}: a name of letters a-z, digits, - and _ is needed"
+            ));
+            continue;
+        }
+        let mut bindings: BTreeMap<KeyCombo, (String, Action)> = BTreeMap::new();
+        for (combo_text, action_text) in keys {
+            let parsed = KeyCombo::parse_in_mode(combo_text)
+                .map_err(|e| e.to_string())
+                .and_then(|combo| {
+                    let action = action_text.parse::<Action>().map_err(|e| e.to_string())?;
+                    Ok((combo, action))
+                });
+            let (combo, action) = match parsed {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warnings.push(format!("{entry} `{combo_text}` left out: {e}"));
+                    continue;
+                }
+            };
+            if combo == escape {
+                warnings.push(format!(
+                    "{entry} `{combo_text}` left out: Escape always leaves the key mode"
+                ));
+                continue;
+            }
+            if let Some((other, _)) = bindings.insert(combo, (combo_text.clone(), action)) {
+                errors.push(format!(
+                    "{entry}: `{other}` and `{combo_text}` are the same key combination"
+                ));
+            }
+        }
+        bindings.insert(escape, ("escape".into(), leave));
+        let bindings: Vec<(KeyCombo, Action)> =
+            bindings.into_iter().map(|(c, (_, a))| (c, a)).collect();
+        if result.insert(lower, bindings).is_some() {
+            errors.push(format!("{entry}: another key mode has the same name"));
+        }
+    }
+    // A key mode may switch to another: that one has to exist.
+    let names: Vec<String> = result.keys().cloned().collect();
+    for (name, bindings) in &mut result {
+        bindings.retain(|(combo, action)| match action {
+            Action::KeyMode(to) if *to != DEFAULT_KEY_MODE && !names.iter().any(|n| n == *to) => {
+                warnings.push(format!(
+                    "key_modes.{name} `{combo}` left out: key mode `{to}` is not in [key_modes]"
+                ));
+                false
+            }
+            _ => true,
+        });
+    }
+    result
 }
 
 /// The keys that workspaces take when they are on (`general.workspaces`),
@@ -913,6 +1027,82 @@ mod tests {
             panic!("expected validation errors");
         };
         assert_eq!(errors.len(), 1, "{errors:#?}");
+    }
+
+    /// A key mode: plain keys, Escape added to leave it, a shortcut that
+    /// enters it; mistakes left out with a warning or refused.
+    #[test]
+    fn key_modes_are_read() {
+        let text = r#"
+[keybindings]
+"win+alt+r" = "launch"
+"win+alt+s" = "key-mode resize"
+"win+alt+x" = "key-mode nowhere"
+
+[key_modes.Resize]
+"h" = "resize shrink"
+"shift+l" = "resize grow"
+"j" = "key-mode nowhere"
+"escape" = "quit"
+"q" = "fly"
+"#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        let resize = &loaded.key_modes["resize"];
+        let keys: Vec<String> = resize
+            .iter()
+            .map(|(combo, action)| format!("{combo} = {action}"))
+            .collect();
+        assert_eq!(resize.len(), 3, "{keys:?}");
+        assert!(resize.contains(&(
+            KeyCombo::parse_in_mode("escape").unwrap(),
+            Action::KeyMode(DEFAULT_KEY_MODE)
+        )));
+        assert!(resize.contains(&(
+            KeyCombo::parse_in_mode("h").unwrap(),
+            Action::Resize(crate::action::Resize::Shrink)
+        )));
+        let enter = "win+alt+s".parse::<KeyCombo>().unwrap();
+        assert!(
+            loaded
+                .bindings
+                .contains(&(enter, Action::KeyMode("resize")))
+        );
+        let nowhere = "win+alt+x".parse::<KeyCombo>().unwrap();
+        assert!(!loaded.bindings.iter().any(|(c, _)| *c == nowhere));
+        // win+alt+x, "j", "escape" and "q".
+        assert_eq!(loaded.warnings.len(), 4, "{:?}", loaded.warnings);
+
+        let ConfigError::Invalid(errors) =
+            LoadedConfig::parse("[key_modes.default]\n\"h\" = \"quit\"\n").unwrap_err()
+        else {
+            panic!("refused");
+        };
+        assert!(errors[0].contains("leaving a key mode"), "{errors:?}");
+    }
+
+    /// Rules with `workspace` and `monitor`; a workspace without workspaces
+    /// switched on is worth a warning.
+    #[test]
+    fn rules_with_workspace_and_monitor_are_read() {
+        let loaded = LoadedConfig::parse(
+            "[[rules]]\nexe = \"outlook\\\\.exe\"\nworkspace = 3\nmonitor = { internal = true }\n",
+        )
+        .unwrap();
+        assert_eq!(loaded.config.rules[0].workspace, Some(3));
+        assert_eq!(
+            loaded.config.rules[0]
+                .monitor
+                .as_ref()
+                .and_then(|m| m.internal),
+            Some(true)
+        );
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert!(loaded.warnings[0].contains("rule 1"));
+        let on = LoadedConfig::parse(
+            "[general]\nworkspaces = true\n[[rules]]\nexe = \"a\"\nworkspace = 2\n",
+        )
+        .unwrap();
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
     }
 
     #[test]

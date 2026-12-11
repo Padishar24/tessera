@@ -63,6 +63,9 @@ struct Shared {
     swallowed: HashSet<u16>,
     /// Tick count (`GetTickCount`) until which all key presses are captured.
     capture_until: Option<u32>,
+    /// A key mode is active: keys without Win, Ctrl or Alt that it does not
+    /// bind are swallowed, so that they do not type into the window.
+    in_mode: bool,
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
@@ -81,6 +84,7 @@ impl Hotkeys {
             on_event: Box::new(on_event),
             swallowed: HashSet::new(),
             capture_until: None,
+            in_mode: false,
         });
 
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -154,7 +158,9 @@ impl Hotkeys {
 
     /// Replaces all bindings. Returns messages for combinations whose
     /// character does not exist on the current keyboard layout.
-    pub fn set_bindings(&self, bindings: &[(KeyCombo, Action)]) -> Vec<String> {
+    /// The shortcuts that count from now on; `in_mode`: those of a key mode,
+    /// which also swallows the plain keys it does not bind.
+    pub fn set_bindings(&self, bindings: &[(KeyCombo, Action)], in_mode: bool) -> Vec<String> {
         let mut errors = Vec::new();
         let mut map = HashMap::with_capacity(bindings.len());
         for (combo, action) in bindings {
@@ -169,6 +175,7 @@ impl Hotkeys {
         }
         if let Some(shared) = lock().as_mut() {
             shared.bindings = map;
+            shared.in_mode = in_mode;
         }
         errors
     }
@@ -295,6 +302,17 @@ fn handle(message: u32, vk: u16) -> bool {
                 shared.capture_until = None;
             }
             let Some(&action) = shared.bindings.get(&(mods, vk)) else {
+                // Auto-repeat of a key whose press was swallowed, e.g. the
+                // Escape that left a key mode: the window never saw it go
+                // down, so it does not see it repeat either.
+                if shared.swallowed.contains(&vk) {
+                    return true;
+                }
+                let command = Modifiers::WIN | Modifiers::CTRL | Modifiers::ALT;
+                if shared.in_mode && !mods.intersects(command) {
+                    shared.swallowed.insert(vk);
+                    return true;
+                }
                 return false;
             };
             if mods.contains(Modifiers::WIN) || mods.contains(Modifiers::ALT) {
@@ -306,7 +324,11 @@ fn handle(message: u32, vk: u16) -> bool {
             if !shared.swallowed.insert(vk)
                 && matches!(
                     action,
-                    Action::Launch | Action::FocusLast | Action::Exec(_) | Action::Promote
+                    Action::Launch
+                        | Action::FocusLast
+                        | Action::Exec(_)
+                        | Action::Promote
+                        | Action::KeyMode(_)
                 )
             {
                 return true;

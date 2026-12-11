@@ -15,6 +15,10 @@ default_layout = "single"
 float_fixed_size = true
 # On exit, restore tiled windows to their original size.
 restore_on_exit = true
+# When a shortcut (or an action on the pipe, a window hint, the launcher)
+# moves the focus to a window on another monitor, the mouse pointer goes to
+# the middle of that window. Not while a mouse button is held.
+cursor_follows_focus = false
 # ⚠ Win+E opens a new tab in the existing File Explorer window (restoring it
 # if minimized) instead of a new window. A binding for win+e below takes precedence.
 explorer_tabs = false
@@ -311,10 +315,34 @@ miracast = true
 # "win+alt+t" = "exec wt.exe"
 # "win+alt+b" = 'exec "C:\Program Files\Mozilla Firefox\firefox.exe" -new-window'
 
+# "key-mode <name>" enters a key mode of [key_modes]: then plain keys act,
+# as in i3's resize mode, until Escape (always) or "key-mode default".
+# The task bar shows its name; other plain keys do nothing meanwhile.
+# "win+alt+s" = "key-mode resize"
+#
+# [key_modes.resize]
+# "h" = "resize shrink"
+# "l" = "resize grow"
+# "left" = "focus left"
+# "right" = "focus right"
+
 # Window rules – the first matching rule applies.
 # exe and class must match completely, title only needs to be contained
 # (regular expressions, case-insensitive).
-# Effect: ignore = true | float = true | zone = <n>
+# Effect: ignore = true | float = true | zone = <n> | workspace = <n>
+#         | monitor = { model = "...", serial = "...", internal = true|false }
+# workspace and monitor place a window that opens while Tessera runs (at the
+# start, the arrangement windows had counts): workspace = <n> sends it there
+# like move-to-workspace (with general.workspaces on), monitor puts it on the
+# first connected monitor that fits, named as in [[monitors]]; zone = <n>
+# picks the zone there. Outlook on workspace 3, Spotify on the laptop's panel:
+# [[rules]]
+# exe = "olk\\.exe|outlook\\.exe"
+# workspace = 3
+#
+# [[rules]]
+# exe = "spotify\\.exe"
+# monitor = { internal = true }
 
 [[rules]]
 # Standard dialogs (Save As, Properties, ...)

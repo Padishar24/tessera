@@ -8,15 +8,18 @@ use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
-    VK_CONTROL, VK_MENU, VK_SHIFT,
+    VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowRect, PostMessageW, SC_RESTORE,
     SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos,
     ShowWindowAsync, WM_CLOSE, WM_SYSCOMMAND,
 };
 
@@ -238,6 +241,34 @@ pub fn cursor_pos() -> (i32, i32) {
     // SAFETY: output parameter points to a local variable.
     let _ = unsafe { GetCursorPos(&mut p) };
     (p.x, p.y)
+}
+
+/// Moves the mouse pointer to the middle of `window` if that is on another
+/// monitor than the pointer, so that the next click or turn of the wheel
+/// lands where the focus went. Not while a mouse button is held (a drag).
+/// `true` if the pointer moved.
+pub fn move_cursor_to(window: Window) -> bool {
+    // SAFETY: pure queries of the button state.
+    let held = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .iter()
+        .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0);
+    if held {
+        return false;
+    }
+    let (x, y) = cursor_pos();
+    // SAFETY: pure queries; both fall back to the nearest monitor.
+    let (here, there) = unsafe {
+        (
+            MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+            MonitorFromWindow(window.0, MONITOR_DEFAULTTONEAREST),
+        )
+    };
+    if here == there {
+        return false;
+    }
+    let rect = window.rect();
+    // SAFETY: plain call with screen coordinates.
+    unsafe { SetCursorPos(rect.x + rect.width / 2, rect.y + rect.height / 2) }.is_ok()
 }
 
 /// Is the key held that shows the zones while dragging?

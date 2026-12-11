@@ -95,6 +95,10 @@ pub enum Action {
     /// Run a command line, as the Run dialog would (`exec <command line>`).
     /// The text is kept as written; see [`intern`].
     Exec(&'static str),
+    /// Switch to a key mode of `[key_modes]` (lowercase name; see
+    /// [`intern`]): only its keys count then, until Escape or
+    /// `key-mode default` leaves it.
+    KeyMode(&'static str),
     ReloadConfig,
     Quit,
 }
@@ -113,6 +117,10 @@ pub fn intern(text: &str) -> &'static str {
     texts.insert(leaked);
     leaked
 }
+
+/// The key mode `key-mode default` goes back to: the shortcuts of
+/// `[keybindings]`.
+pub const DEFAULT_KEY_MODE: &str = "default";
 
 /// Topic an action is listed under in the shortcuts window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -181,7 +189,7 @@ impl Action {
             | Action::MoveWorkspace(_) => Group::Workspaces,
             Action::SwitchDesktop(_) | Action::MoveToDesktop(_) => Group::Desktops,
             Action::ToggleScratchpad(_) | Action::TogglePrivacy => Group::Scratchpads,
-            Action::Exec(_) => Group::Commands,
+            Action::Exec(_) | Action::KeyMode(_) => Group::Commands,
             Action::OpenEditor
             | Action::OpenShortcuts
             | Action::OpenSettings
@@ -237,6 +245,8 @@ impl Action {
             Action::OpenSettings => "Open the settings".into(),
             Action::OpenExplorer => "Open File Explorer".into(),
             Action::Exec(line) => format!("Run {line}"),
+            Action::KeyMode(DEFAULT_KEY_MODE) => "Leave the key mode".into(),
+            Action::KeyMode(name) => format!("Key mode {name}"),
             Action::ReloadConfig => "Reload the configuration".into(),
             Action::Quit => "Exit Tessera".into(),
         }
@@ -427,6 +437,18 @@ impl FromStr for Action {
             "open-shortcuts" => none(Action::OpenShortcuts),
             "open-settings" => none(Action::OpenSettings),
             "open-explorer" => none(Action::OpenExplorer),
+            "key-mode" => {
+                const EXPECTED: &str = "the name of a key mode (letters a-z, digits, - and _)";
+                let name = one(EXPECTED)?;
+                if name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    Ok(Action::KeyMode(intern(name)))
+                } else {
+                    Err(bad(EXPECTED))
+                }
+            }
             "reload-config" => none(Action::ReloadConfig),
             "quit" => none(Action::Quit),
             _ => Err(ActionParseError::Unknown(name)),
@@ -490,6 +512,7 @@ impl fmt::Display for Action {
             Action::OpenSettings => f.write_str("open-settings"),
             Action::OpenExplorer => f.write_str("open-explorer"),
             Action::Exec(line) => write!(f, "exec {line}"),
+            Action::KeyMode(name) => write!(f, "key-mode {name}"),
             Action::ReloadConfig => f.write_str("reload-config"),
             Action::Quit => f.write_str("quit"),
         }
@@ -575,6 +598,22 @@ mod tests {
         assert!("exec   ".parse::<Action>().is_err());
         // Not a prefix match.
         assert!("executor x".parse::<Action>().is_err());
+    }
+
+    #[test]
+    fn key_mode_names_a_mode_in_lowercase() {
+        let action = "key-mode Resize".parse::<Action>().unwrap();
+        assert_eq!(action, Action::KeyMode("resize"));
+        assert_eq!(action.to_string(), "key-mode resize");
+        assert_eq!(action.group(), Group::Commands);
+        assert_eq!(
+            "key-mode default".parse::<Action>().unwrap().label(),
+            "Leave the key mode"
+        );
+        assert!("key-mode".parse::<Action>().is_err());
+        assert!("key-mode a b".parse::<Action>().is_err());
+        assert!("key-mode re$ize".parse::<Action>().is_err());
+        assert!("key-mode größe".parse::<Action>().is_err());
     }
 
     #[test]

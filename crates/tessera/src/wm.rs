@@ -18,7 +18,7 @@ use tessera_core::nav;
 use tessera_core::parked::Parked;
 use tessera_core::placement::{self, LiveWindow, PlacementStore, setup_key};
 use tessera_core::privacy::{self, HideMode};
-use tessera_core::rules::{RuleEffect, WindowProps};
+use tessera_core::rules::{MonitorMatch, RuleEffect, WindowProps};
 use tessera_core::scene::{Scene as SavedScene, SceneMonitor, SceneWindow};
 use tessera_core::scratchpad::expand_env;
 use tessera_core::spaces::{self, Spaces};
@@ -549,6 +549,10 @@ pub struct Wm {
     /// Something the task bars show may have changed; they are redrawn by
     /// [`Wm::flush_taskbars`].
     taskbars_dirty: bool,
+    /// The key mode that is active, shown on the task bars.
+    key_mode: Option<String>,
+    /// Its label was clicked: the daemon leaves the key mode.
+    leave_key_mode: bool,
     /// The indicators the task bars show, see [`Wm::update_status`].
     status: Vec<(Indicator, BarPosition)>,
     /// Battery, processor and memory as last read by [`Wm::read_status`].
@@ -654,6 +658,8 @@ impl Wm {
             taskbars: Vec::new(),
             next_taskbar: 0,
             taskbars_dirty: false,
+            key_mode: None,
+            leave_key_mode: false,
             status: Vec::new(),
             health: Vec::new(),
             modules: modules::Modules::default(),
@@ -1504,6 +1510,7 @@ impl Wm {
             }
             (IndicatorKind::Media, MouseButton::Middle) => self.modules.media(MediaCommand::Next),
             (IndicatorKind::Media, MouseButton::Right) => self.media_menu(bar),
+            (IndicatorKind::KeyMode, MouseButton::Left) => self.leave_key_mode = true,
             (IndicatorKind::Custom(index), MouseButton::Left) => {
                 let Some(module) = self.config.config.taskbar.modules.get(usize::from(index))
                 else {
@@ -2624,8 +2631,9 @@ impl Wm {
             .iter_mut()
             .filter_map(|(window, tracked)| {
                 tracked.rule = self.config.rules.find(props(tracked));
-                (tracked.mode != Mode::Scratchpad && tracked.rule.is_some_and(|r| r.ignore))
-                    .then_some(*window)
+                (tracked.mode != Mode::Scratchpad
+                    && tracked.rule.as_ref().is_some_and(|r| r.ignore))
+                .then_some(*window)
             })
             .collect();
         self.with_batched_apply(|wm| {
@@ -2743,14 +2751,14 @@ impl Wm {
             self.claim_scratchpad(index, window, show);
             return;
         }
-        if tracked.rule.is_some_and(|r| r.ignore) {
+        if tracked.rule.as_ref().is_some_and(|r| r.ignore) {
             tracing::debug!(hwnd = window.id(), exe = tracked.exe, "ignored by rule");
             return;
         }
         let general = &self.config.config.general;
         // Tessera's own windows (the shortcuts window) float unless a rule
         // says otherwise.
-        let floats = tracked.rule.is_some_and(|r| r.float)
+        let floats = tracked.rule.as_ref().is_some_and(|r| r.float)
             || (general.float_fixed_size && !window.is_resizable())
             || !general.auto_tile
             || (tracked.rule.is_none() && is_own_window(window));
@@ -2786,6 +2794,39 @@ impl Wm {
         if private {
             let place = self.place_of(window);
             self.hide_private(window, place);
+        }
+    }
+
+    /// The connected monitor that a rule's `monitor` names (the first that
+    /// fits), as `[[monitors]]` entries find theirs.
+    fn monitor_matching(&self, wanted: &MonitorMatch) -> Option<String> {
+        self.monitors
+            .iter()
+            .find(|m| {
+                let model = m.model.as_deref().or_else(|| model_of(&m.id));
+                wanted.fits(model, serial_of(&m.id), m.internal)
+            })
+            .map(|m| m.id.clone())
+    }
+
+    /// A window that just opened goes to the workspace its rule names, as
+    /// `move-to-workspace` would send it: shown there if that workspace is
+    /// shown, minimized with it if it is hidden.
+    fn follow_rule_workspace(&mut self, window: Window) {
+        let number = self
+            .windows
+            .get(&window)
+            .and_then(|t| t.rule.as_ref())
+            .and_then(|r| r.workspace);
+        let Some(number) = number else {
+            return;
+        };
+        if self.spaces_on().is_err() {
+            return;
+        }
+        match self.send_to_space(window, number) {
+            Ok(()) => tracing::info!(hwnd = window.id(), number, "Sent to workspace by rule"),
+            Err(e) => tracing::info!(hwnd = window.id(), number, "Rule's workspace: {e}"),
         }
     }
 
@@ -2852,7 +2893,29 @@ impl Wm {
     }
 
     /// Inserts a window into its workspace (or into `target`).
+    /// Puts a window into a tiling tree; `target`: into that workspace
+    /// (next to that window), otherwise where it belongs. Tiled for the
+    /// first time while Tessera runs (also one that opened minimized and is
+    /// restored now), it then goes to the workspace its rule names.
     fn tile(&mut self, window: Window, target: Option<(WsKey, Option<WindowId>)>) {
+        let first_time = target.is_none()
+            && !self.adopting
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|t| t.original.is_none());
+        self.tile_here(window, target);
+        if first_time
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|t| t.mode == Mode::Tiled)
+        {
+            self.follow_rule_workspace(window);
+        }
+    }
+
+    fn tile_here(&mut self, window: Window, target: Option<(WsKey, Option<WindowId>)>) {
         if target.is_none() && self.on_cast_screen(window) {
             self.cast_windows.insert(window);
             return;
@@ -2876,18 +2939,34 @@ impl Wm {
         }
         let rule_zone = tracked
             .rule
+            .as_ref()
             .and_then(|r| r.zone)
             .map(|z| usize::from(z) - 1);
-        // Started by a scene: into the scene's monitor and zone. Only for
-        // windows tiled for the first time, not e.g. restored ones.
-        let pending = match (&target, rule_zone) {
-            (None, None) if first_time => self.take_pending(window),
+        // A rule's monitor: only for a window that opens while Tessera
+        // runs; at the start the arrangement it had counts.
+        let rule_monitor = tracked
+            .rule
+            .as_ref()
+            .and_then(|r| r.monitor.clone())
+            .filter(|_| first_time && !targeted && !self.adopting)
+            .and_then(|wanted| self.monitor_matching(&wanted));
+        // Started by a scene or `exec`: into its monitor and zone. Only for
+        // windows tiled for the first time, not e.g. restored ones; a rule
+        // that names a monitor or zone wins.
+        let pending = match (&target, rule_zone, &rule_monitor) {
+            (None, None, None) if first_time => self.take_pending(window),
             _ => None,
         };
         let (key, next_to) = match (target, &pending) {
             (Some(target), _) => target,
             (None, Some((monitor, _))) => ((monitor.clone(), self.key_for_window(window).1), None),
-            (None, None) => (self.key_for_window(window), None),
+            (None, None) => {
+                let key = self.key_for_window(window);
+                match rule_monitor {
+                    Some(monitor) => ((monitor, key.1), None),
+                    None => (key, None),
+                }
+            }
         };
         // Back from hiding on its own desktop: to its old place.
         let back = self
@@ -3705,6 +3784,7 @@ impl Wm {
             | Action::OpenShortcuts
             | Action::OpenSettings
             | Action::OpenExplorer
+            | Action::KeyMode(_)
             | Action::ReloadConfig
             | Action::Quit => {
                 unreachable!("handled by the daemon")
@@ -6743,6 +6823,19 @@ impl Wm {
         self.timers.set(STATUS_TIMER, STATUS_MS);
     }
 
+    /// The key mode that is active (`None`: the usual shortcuts), for the
+    /// task bars.
+    pub fn set_key_mode(&mut self, name: Option<&str>) {
+        self.key_mode = name.map(str::to_owned);
+        self.leave_key_mode = false;
+        self.update_status();
+    }
+
+    /// The key mode's label was clicked since the last look.
+    pub fn take_leave_key_mode(&mut self) -> bool {
+        std::mem::take(&mut self.leave_key_mode)
+    }
+
     /// Takes the readings of the modules that came from their threads.
     pub fn poll_modules(&mut self) {
         if self.modules.poll() {
@@ -6791,6 +6884,10 @@ impl Wm {
         }
         status.extend(self.health.iter().cloned());
         status.retain(|(_, at)| *at != BarPosition::Off);
+        // The key mode first, at the left end: where the eye starts.
+        if let Some(name) = &self.key_mode {
+            status.insert(0, (Indicator::KeyMode(name.clone()), BarPosition::Left));
+        }
         if status != self.status {
             self.status = status;
             self.taskbars_dirty = true;
@@ -7093,10 +7190,16 @@ impl Wm {
                     segments,
                     zone_buttons,
                     clock: clock.clone(),
+                    // The key mode concerns every keyboard shortcut: on
+                    // every bar.
                     status: if extras {
                         self.status.clone()
                     } else {
-                        Vec::new()
+                        self.status
+                            .iter()
+                            .filter(|(i, _)| matches!(i, Indicator::KeyMode(_)))
+                            .cloned()
+                            .collect()
                     },
                     power_button: if extras {
                         config.taskbar.power_button
@@ -8350,8 +8453,9 @@ impl Wm {
                         .as_ref()
                         .and_then(|d| d.window_desktop(window)),
                     on_other_desktop: self.is_on_other_desktop(window),
-                    rule_float: tracked.rule.is_some_and(|r| r.float),
-                    rule_zone: tracked.rule.and_then(|r| r.zone),
+                    rule_float: tracked.rule.as_ref().is_some_and(|r| r.float),
+                    rule_zone: tracked.rule.as_ref().and_then(|r| r.zone),
+                    rule_workspace: tracked.rule.as_ref().and_then(|r| r.workspace),
                     scratchpad: self
                         .scratchpad_of(window)
                         .map(|i| self.scratch[i].name.clone()),

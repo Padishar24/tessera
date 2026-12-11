@@ -419,6 +419,47 @@ mod tests {
         );
     }
 
+    /// Key modes and a rule's monitor are not the editor's business: a
+    /// shortcut or a setting it saves leaves them as they are.
+    #[test]
+    fn saving_keeps_key_modes_and_rules_with_a_monitor() {
+        let extra = r#"
+[key_modes.resize]
+"h" = "resize shrink"   # smaller
+
+[[rules]]
+exe = "spotify\\.exe"
+monitor = { internal = true }
+workspace = 3
+"#;
+        let with_mode = DEFAULT_CONFIG.replace(
+            "\"win+alt+p\" = \"toggle-pause\"",
+            "\"win+alt+p\" = \"toggle-pause\"\n\"win+alt+shift+m\" = \"key-mode resize\"",
+        ) + extra;
+        let before: Config = toml::from_str(&with_mode).unwrap();
+        let text = bind(
+            &with_mode,
+            DEFAULT_LAYOUTS,
+            combo("win+alt+shift+u"),
+            Action::Focus(Direction::Up),
+            None,
+        )
+        .unwrap();
+        let mut after: Config = toml::from_str(&text).unwrap();
+        after.general.cursor_follows_focus = !before.general.cursor_follows_focus;
+        let text = set_options(&text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        let saved: Config = toml::from_str(&text).unwrap();
+        assert!(text.contains("\"h\" = \"resize shrink\"   # smaller"));
+        assert_eq!(saved.key_modes, before.key_modes);
+        assert_eq!(saved.rules, before.rules);
+        let rule = saved.rules.last().unwrap();
+        assert_eq!(rule.workspace, Some(3));
+        assert_eq!(rule.monitor.as_ref().and_then(|m| m.internal), Some(true));
+        let entered = ("win+alt+shift+m".to_owned(), "key-mode resize".to_owned());
+        assert!(keybindings_of(&text).contains(&entered));
+        assert!(saved.general.cursor_follows_focus);
+    }
+
     #[test]
     fn exec_bindings_keep_their_command_line() {
         let line = r#"exec "C:\Program Files\App\App.exe" --Open 'x y'"#;

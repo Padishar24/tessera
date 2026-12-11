@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use anyhow::Context;
-use tessera_core::action::Action;
+use tessera_core::action::{Action, DEFAULT_KEY_MODE};
 use tessera_core::config::{AutoApply, LoadedConfig, Memory};
 use tessera_core::display::{Command, DisplayWatcher, RetryStep, SceneStep, Timer};
 use tessera_core::events::{self as change, Event as Change, Summary};
@@ -23,7 +23,7 @@ use tessera_win::msgloop::{self, MessageWindow, Timers, Waker};
 use tessera_win::pipe::{EventHub, Reply};
 use tessera_win::shell::{self, MessageKind};
 use tessera_win::vdesk::{self, DesktopListener, DesktopManager, DesktopNotice};
-use tessera_win::window;
+use tessera_win::{position, window};
 use tray_icon::menu::{MenuEvent, MenuId};
 
 use crate::paths::{self, load_config};
@@ -100,6 +100,8 @@ struct Daemon {
     saved_placement: String,
     /// The keyboard hook captures all keys for the window hints.
     capturing: bool,
+    /// The key mode whose keys count (`None`: those of `[keybindings]`).
+    key_mode: Option<String>,
     tray: tray::Tray,
     /// When the monitors are read and the automatic scene is applied.
     displays: DisplayWatcher,
@@ -228,6 +230,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         _desktop_listener: desktop_listener,
         saved_placement: String::new(),
         capturing: false,
+        key_mode: None,
         tray,
         displays: DisplayWatcher::default(),
         hub,
@@ -319,9 +322,11 @@ impl Daemon {
             match event {
                 AppEvent::Menu(id) => self.on_menu(id.as_ref()),
                 AppEvent::Hotkey(action) => {
+                    let before = position::foreground();
                     if let Err(message) = self.run_action(action) {
                         tracing::info!("{action}: {message}");
                     }
+                    self.cursor_follows(before);
                     if action == Action::Hint {
                         // The hook started capturing on its own; end it right
                         // away if no hints are shown.
@@ -330,7 +335,9 @@ impl Daemon {
                     }
                 }
                 AppEvent::HintKey(vk, mods) => {
+                    let before = position::foreground();
                     self.wm.on_hint_key(vk, mods);
+                    self.cursor_follows(before);
                     // Still typing: restart the hook's own time limit too.
                     if self.wm.hints_active() {
                         self.hotkeys.set_capture(true);
@@ -388,6 +395,9 @@ impl Daemon {
                 }
                 Event::Launcher(input) => self.wm.on_launcher_input(input),
             }
+        }
+        if self.wm.take_leave_key_mode() {
+            let _ = self.set_key_mode(DEFAULT_KEY_MODE);
         }
         self.wm.poll_launcher();
         self.wm.poll_modules();
@@ -705,10 +715,15 @@ impl Daemon {
         let result = match request {
             Request::QueryState => return Response::State(self.wm.snapshot()),
             Request::SetLayout { monitor, layout } => self.wm.set_layout_on(&monitor, &layout),
-            Request::Action { action } => action
-                .parse::<Action>()
-                .map_err(|e| e.to_string())
-                .and_then(|action| self.run_action(action)),
+            Request::Action { action } => {
+                let before = position::foreground();
+                let result = action
+                    .parse::<Action>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|action| self.run_action(action));
+                self.cursor_follows(before);
+                result
+            }
             Request::SaveScene { name, auto, launch } => {
                 self.save_scene(&name, auto, launch).map(drop)
             }
@@ -726,6 +741,22 @@ impl Daemon {
         match result {
             Ok(()) => Response::Ok,
             Err(message) => Response::Error { message },
+        }
+    }
+
+    /// After a shortcut, an action on the pipe or a key in the window hints or
+    /// the launcher (not a click: the pointer is where the user wants it):
+    /// with `cursor_follows_focus`, the pointer follows the focus to a window
+    /// on another monitor.
+    fn cursor_follows(&self, before: Option<window::Window>) {
+        if !self.wm.config.config.general.cursor_follows_focus {
+            return;
+        }
+        let now = position::foreground();
+        if let Some(now) = now.filter(|now| Some(*now) != before)
+            && position::move_cursor_to(now)
+        {
+            tracing::debug!(hwnd = now.id(), "Pointer follows the focus");
         }
     }
 
@@ -751,6 +782,7 @@ impl Daemon {
             Action::OpenExplorer => {
                 explorer::open_tab_or_window().map_err(|e| format!("File Explorer: {e:#}"))
             }
+            Action::KeyMode(name) => self.set_key_mode(name),
             other => self.wm.run_action(other),
         }
     }
@@ -758,6 +790,11 @@ impl Daemon {
     fn reload_config(&mut self) -> anyhow::Result<()> {
         self.wm.config = load_config(&self.config_path)?;
         self.report_warnings();
+        // The key mode may be gone or have other keys now.
+        if self.key_mode.take().is_some() {
+            self.wm.set_key_mode(None);
+            tracing::info!("Key mode left: configuration reloaded");
+        }
         self.apply_bindings();
         self.displays.set_timing(self.wm.config.config.displays);
         // A Miracast screen arranged or left alone because of a setting is
@@ -957,10 +994,41 @@ The previous configuration remains active."
         }
     }
 
+    /// Gives the keyboard hook the shortcuts that count now: those of the
+    /// key mode, otherwise those of `[keybindings]`.
     fn apply_bindings(&mut self) {
-        for error in self.hotkeys.set_bindings(&self.wm.config.bindings) {
+        let config = &self.wm.config;
+        let mode = self
+            .key_mode
+            .as_deref()
+            .and_then(|name| config.key_modes.get(name));
+        let bindings = mode.unwrap_or(&config.bindings);
+        for error in self.hotkeys.set_bindings(bindings, mode.is_some()) {
             tracing::warn!("Shortcut {error}");
         }
+    }
+
+    /// `key-mode <name>`: from now on only the keys of that mode count,
+    /// until Escape, a click on its label or `key-mode default`.
+    fn set_key_mode(&mut self, name: &str) -> Result<(), String> {
+        let mode = if name == DEFAULT_KEY_MODE {
+            None
+        } else if self.wm.config.key_modes.contains_key(name) {
+            Some(name.to_owned())
+        } else {
+            return Err(format!("key mode `{name}` is not in [key_modes]"));
+        };
+        if mode == self.key_mode {
+            return Ok(());
+        }
+        match &mode {
+            Some(name) => tracing::info!(mode = %name, "Key mode"),
+            None => tracing::info!("Key mode left"),
+        }
+        self.key_mode = mode;
+        self.apply_bindings();
+        self.wm.set_key_mode(self.key_mode.as_deref());
+        Ok(())
     }
 }
 

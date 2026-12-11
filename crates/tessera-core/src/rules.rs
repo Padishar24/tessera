@@ -1,5 +1,5 @@
 //! Window rules: which windows are ignored, float, or end up in
-//! a specific zone?
+//! a specific zone, workspace or monitor?
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -20,14 +20,67 @@ pub struct RuleConfig {
     pub float: bool,
     /// Zone, 1-based.
     pub zone: Option<u8>,
+    /// Workspace number (with `general.workspaces` on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<u32>,
+    /// The monitor, by the criteria of `[[monitors]]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<MonitorMatch>,
+}
+
+/// A monitor as `[[monitors]]` entries name it: criteria that are not given
+/// fit any monitor, e.g. `{ internal = true }` the laptop's own panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorMatch {
+    /// Model code as in the monitor's identifier, e.g. `DELD12C`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Serial number as in the monitor's identifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// `true`: the laptop's own panel; `false`: any other monitor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+}
+
+impl MonitorMatch {
+    /// Does a monitor with this model, serial number and kind fit?
+    pub fn fits(&self, model: Option<&str>, serial: Option<&str>, internal: bool) -> bool {
+        monitor_fits(
+            self.model.as_deref(),
+            self.serial.as_deref(),
+            self.internal,
+            (model, serial, internal),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.model.is_none() && self.serial.is_none() && self.internal.is_none()
+    }
+}
+
+/// The wanted model, serial number and kind against those of a monitor;
+/// criteria that are not given fit any monitor.
+pub(crate) fn monitor_fits(
+    model: Option<&str>,
+    serial: Option<&str>,
+    internal: Option<bool>,
+    actual: (Option<&str>, Option<&str>, bool),
+) -> bool {
+    let same = |wanted: Option<&str>, actual: Option<&str>| {
+        wanted.is_none_or(|w| actual.is_some_and(|a| a.eq_ignore_ascii_case(w)))
+    };
+    same(model, actual.0) && same(serial, actual.1) && internal.is_none_or(|i| i == actual.2)
 }
 
 /// What a matching rule means for a window.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleEffect {
     pub ignore: bool,
     pub float: bool,
     pub zone: Option<u8>,
+    pub workspace: Option<u32>,
+    pub monitor: Option<MonitorMatch>,
 }
 
 /// Properties of a window that rules are checked against.
@@ -115,12 +168,27 @@ impl Rules {
                 errors.push(format!("rule {n}: specify at least exe, class or title"));
                 continue;
             }
-            if !cfg.ignore && !cfg.float && cfg.zone.is_none() {
-                errors.push(format!("rule {n}: specify ignore, float or zone"));
+            if !cfg.ignore
+                && !cfg.float
+                && cfg.zone.is_none()
+                && cfg.workspace.is_none()
+                && cfg.monitor.is_none()
+            {
+                errors.push(format!(
+                    "rule {n}: specify ignore, float, zone, workspace or monitor"
+                ));
                 continue;
             }
             if cfg.zone == Some(0) {
                 errors.push(format!("rule {n}: zones start at 1"));
+                continue;
+            }
+            if cfg.workspace.is_some_and(|w| !(1..=99).contains(&w)) {
+                errors.push(format!("rule {n}: workspaces go from 1 to 99"));
+                continue;
+            }
+            if cfg.monitor.as_ref().is_some_and(MonitorMatch::is_empty) {
+                errors.push(format!("rule {n}: monitor needs model, serial or internal"));
                 continue;
             }
 
@@ -137,6 +205,8 @@ impl Rules {
                     ignore: cfg.ignore,
                     float: cfg.float,
                     zone: cfg.zone,
+                    workspace: cfg.workspace,
+                    monitor: cfg.monitor.clone(),
                 },
             });
         }
@@ -153,7 +223,7 @@ impl Rules {
         self.0
             .iter()
             .find(|r| r.matcher.matches(props))
-            .map(|r| r.effect)
+            .map(|r| r.effect.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -181,6 +251,48 @@ mod tests {
 
     fn props<'a>(exe: &'a str, class: &'a str, title: &'a str) -> WindowProps<'a> {
         WindowProps { exe, class, title }
+    }
+
+    /// `workspace` and `monitor` are effects of their own; zero and a
+    /// monitor without criteria are mistakes.
+    #[test]
+    fn rules_send_windows_to_a_workspace_or_monitor() {
+        let to = |workspace, monitor| RuleConfig {
+            exe: Some("outlook\\.exe".into()),
+            workspace,
+            monitor,
+            ..Default::default()
+        };
+        let panel = MonitorMatch {
+            internal: Some(true),
+            ..Default::default()
+        };
+        let rules = Rules::compile(&[to(Some(3), None), to(None, Some(panel.clone()))]).unwrap();
+        let effect = rules.find(props("OUTLOOK.EXE", "x", "y")).unwrap();
+        assert_eq!(effect.workspace, Some(3));
+        assert_eq!(rules.len(), 2);
+
+        let errors = Rules::compile(&[
+            to(Some(0), None),
+            to(None, Some(MonitorMatch::default())),
+            to(None, None),
+        ])
+        .unwrap_err();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains("workspaces go from 1 to 99"));
+        assert!(Rules::compile(&[to(Some(100), None)]).is_err());
+        assert!(errors[1].contains("monitor needs"));
+        assert!(errors[2].contains("workspace or monitor"));
+
+        // Criteria that are not given fit any monitor; names ignore case.
+        assert!(panel.fits(Some("BOE0A1B"), None, true));
+        assert!(!panel.fits(Some("BOE0A1B"), None, false));
+        let dell = MonitorMatch {
+            model: Some("DELD12C".into()),
+            ..Default::default()
+        };
+        assert!(dell.fits(Some("deld12c"), Some("123"), false));
+        assert!(!dell.fits(None, None, false));
     }
 
     #[test]

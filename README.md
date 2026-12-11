@@ -82,6 +82,12 @@ Logs are written to `%LOCALAPPDATA%\Tessera\logs`.
 
 Windows you maximize yourself stay maximized and return to their tile when restored.
 
+**The pointer can follow the focus:** with `cursor_follows_focus = true` under `[general]`
+(also in the settings window), a shortcut that moves the focus to a window on another monitor
+takes the mouse pointer along to the middle of that window, so that the next click or turn of
+the wheel lands there. The same goes for actions on the [pipe](#command-line), the window hints
+and the launcher; clicks, and anything while a mouse button is held, leave the pointer alone.
+
 ## Configuration
 
 - `config.toml`:
@@ -94,7 +100,14 @@ Windows you maximize yourself stay maximized and return to their tile when resto
     (`[scenes]`), see below
   - Keyboard shortcuts (`"win+alt+h" = "focus left"`), also ones that run a command line
     (`"win+alt+t" = "exec wt.exe"`, see [Running commands](#running-commands))
-  - Window rules (`[[rules]]` with `exe`, `class` or `title` → `ignore`, `float` or `zone`)
+  - Key modes (`[key_modes.<name>]`, plain keys while a mode is active, see
+    [Key modes](#key-modes))
+  - Window rules (`[[rules]]` with `exe`, `class` or `title` → `ignore`, `float`, `zone`,
+    `workspace` or `monitor`). `workspace = 3` sends a window that opens to workspace 3 like
+    `move-to-workspace` (with [workspaces](#workspaces) on); `monitor = { internal = true }` or
+    `{ model = "DELD12C" }` puts it on the first connected monitor that fits, named as in
+    `[[monitors]]`, and `zone` picks the zone there. Both only place windows that open while
+    Tessera runs: at the start, the arrangement your windows had counts.
   - Scratchpads (`[[scratchpads]]`, see below)
 - `layouts.toml`: layouts as a template (`columns`, `rows`, `grid`, `priority-grid`), as a
   nested split (`split`), or as free rectangles in percent (`canvas`).
@@ -313,6 +326,38 @@ as it is then. The shortcuts window lists these under *Commands*, where they can
 other keys or removed; new ones go into `config.toml`. `tesserac msg` runs them too, with the
 whole action as one argument: `tesserac msg 'exec notepad.exe %APPDATA%\Tessera\config.toml'`.
 
+### Key modes
+
+A key mode gives keys another meaning for a while, as i3's resize mode does: one shortcut
+enters it, then plain keys act, without Win and Alt, as often as you like. Escape leaves it,
+always; so do a click on its label and `key-mode default`.
+
+```toml
+[keybindings]
+"win+alt+s" = "key-mode resize"
+
+[key_modes.resize]
+"h" = "resize shrink"
+"l" = "resize grow"
+"left" = "focus left"
+"right" = "focus right"
+"m" = "key-mode move"      # on to another mode
+
+[key_modes.move]
+"h" = "move left"
+"l" = "move right"
+"enter" = "key-mode default"
+```
+
+While a mode is active, only its keys count: the shortcuts of `[keybindings]` rest, and the
+plain keys it does not bind are swallowed, so they do not type into the window. Combinations
+with Win, Ctrl or Alt it does not bind reach Windows as usual (`Alt+Tab`, `Ctrl+C`). The task
+bar shows the mode's name at its left end, marked in the attention color, on every monitor.
+Reloading the configuration leaves the mode. A key without a modifier is only allowed in a key
+mode; a key or action it does not understand is left out with a warning, as in `[keybindings]`.
+The shortcuts window lists the shortcuts that enter a mode under *Commands*; the keys inside a
+mode are edited in `config.toml`. `tesserac msg "key-mode resize"` enters a mode too.
+
 ### Scratchpads
 
 A scratchpad is a window that stays minimized until its shortcut summons it, centered (or at
@@ -512,7 +557,8 @@ chosen. On computers with modern standby (S0), *Sleep* switches the display off,
 Windows enter standby; on others it suspends the computer. *Restart* and *Shut down* ask
 running applications to close first. With several monitors, `indicators_primary_only = true`
 shows the indicators and the power button only on the task bar of the primary monitor (the
-main display in the Windows display settings); the other task bars leave them out.
+main display in the Windows display settings); the other task bars leave them out. The
+name of an active [key mode](#key-modes) shows on every task bar.
 
 ```toml
 [taskbar]

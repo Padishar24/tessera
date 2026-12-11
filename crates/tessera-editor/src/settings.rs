@@ -339,6 +339,16 @@ impl SettingsApp {
             );
             row(
                 ui,
+                "Pointer follows the focus",
+                "When a shortcut moves the focus to a window on another monitor, the mouse \
+                 pointer goes to the middle of that window, so that the next click or turn \
+                 of the wheel lands there. Clicks leave the pointer alone.",
+                |ui| {
+                    ui.checkbox(&mut c.general.cursor_follows_focus, "");
+                },
+            );
+            row(
+                ui,
                 "Win+E opens a tab",
                 "Win+E opens a new tab in the File Explorer window that is open (restoring \
                  it if minimized) instead of a new window. A shortcut of your own for \
