@@ -69,11 +69,12 @@ It was developed with AI assistance (Anthropic's Claude), directed and tested by
 
 > Update for every submission, e.g. from CHANGELOG.md.
 
-Workspaces as groups in zones (optional, in the settings): every zone shows one named group of windows; show, pull and move groups between zones with the workspace keys.
-Win+Ctrl+1..9 pulls a workspace to the monitor you are working on.
-Task bar menus in Tessera's colours, with "Move to workspace" for a window.
-Optional zone mode buttons in the task bar: see and change how each zone arranges its windows.
-Readings of the task bar indicators on hover; a live picture of a window while you drag its entry.
+New zone modes master, centered and dwindle, with promote and master-count.
+Key modes: one shortcut, then plain keys act until Escape; the task bar shows the mode.
+Rules can send windows to a workspace or a monitor.
+Run commands from a shortcut; optional: the pointer follows the focus to another monitor.
+Task bar modules: volume, network, media and your own commands.
+Configuration files of newer versions are read instead of rejected.
 
 ## Product features
 

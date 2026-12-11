@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.0.24 – 2026-12-11
+
+**New**
+- **Zone modes `master`, `centered` and `dwindle`**: the main window on the left, in the middle
+  with the others by turns on its sides, or each new window halving the newest tile. `promote`
+  swaps the focused window with the main window, `master-count more|fewer` changes how many
+  windows share the main column. Windows keep the size their program requires; one that would
+  keep only a sliver joins its neighbour's stack.
+- **Key modes** (`[key_modes.<name>]`, action `key-mode <name>`): one shortcut enters a mode in
+  which plain keys act, as in i3's resize mode; Escape or a click on its label leaves it. The
+  task bar shows the mode's name while it is active.
+- **Rules place windows on a workspace or monitor**: `workspace = 3` and `monitor = { internal =
+  true }` (or a model or serial number, as in `[[monitors]]`) for windows that open while
+  Tessera runs.
+- **Run commands from a shortcut** (action `exec <command line>`), as the Run dialog would; the
+  window goes into the zone you are working in.
+- **Task bar modules**: volume, network and media indicators, and modules of your own
+  (`[[taskbar.modules]]`) that show what a command prints. `examples/claude-code` shows whether
+  Claude Code sessions are working, waiting or done.
+- **The pointer can follow the focus** (`cursor_follows_focus`, off by default, also in the
+  settings): after a shortcut moves the focus to another monitor, the pointer goes there too.
+- **Events**: `tesserac subscribe` (or a client on the pipe) receives one JSON line per event:
+  focus, windows opened, closed and moved, workspaces shown and hidden, and more.
+
+**Changed**
+- Configuration files of newer versions are read as far as this version understands them;
+  what it does not is left out with a warning instead of rejecting the file. A preview version
+  and the Store version can share one configuration.
+
 ## 1.15.24 – 2026-12-10
 
 **New**

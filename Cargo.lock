@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "tessera"
-version = "1.15.24"
+version = "2.0.24"
 dependencies = [
  "anyhow",
  "clap",
@@ -3452,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-core"
-version = "1.15.24"
+version = "2.0.24"
 dependencies = [
  "regex",
  "serde",
@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-editor"
-version = "1.15.24"
+version = "2.0.24"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "tessera-win"
-version = "1.15.24"
+version = "2.0.24"
 dependencies = [
  "anyhow",
  "serde_json",
