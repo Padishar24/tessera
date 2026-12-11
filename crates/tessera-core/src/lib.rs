@@ -4,6 +4,7 @@
 pub mod action;
 pub mod config;
 pub mod display;
+pub mod events;
 pub mod geometry;
 pub mod hint;
 pub mod ipc;
@@ -11,6 +12,7 @@ pub mod keys;
 pub mod launcher;
 pub mod layout;
 pub mod layout_edit;
+pub mod lenient;
 pub mod monitor_id;
 pub mod nav;
 pub mod parked;

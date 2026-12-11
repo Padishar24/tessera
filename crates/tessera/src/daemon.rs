@@ -7,9 +7,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use anyhow::Context;
-use tessera_core::action::Action;
+use tessera_core::action::{Action, DEFAULT_KEY_MODE};
 use tessera_core::config::{AutoApply, LoadedConfig, Memory};
 use tessera_core::display::{Command, DisplayWatcher, RetryStep, SceneStep, Timer};
+use tessera_core::events::{self as change, Event as Change, Summary};
 use tessera_core::ipc::{Request, Response, SceneSummary};
 use tessera_core::keys::Modifiers;
 use tessera_core::placement::PlacementStore;
@@ -19,9 +20,10 @@ use tessera_win::events::{self, Event, EventHooks};
 use tessera_win::explorer;
 use tessera_win::hotkeys::{HookEvent, Hotkeys};
 use tessera_win::msgloop::{self, MessageWindow, Timers, Waker};
+use tessera_win::pipe::{EventHub, Reply};
 use tessera_win::shell::{self, MessageKind};
 use tessera_win::vdesk::{self, DesktopListener, DesktopManager, DesktopNotice};
-use tessera_win::window;
+use tessera_win::{position, window};
 use tray_icon::menu::{MenuEvent, MenuId};
 
 use crate::paths::{self, load_config};
@@ -88,6 +90,9 @@ struct Daemon {
     timers: Timers,
     /// Last error reported by the automatic reload (don't report it twice).
     last_reload_error: Option<String>,
+    /// What of the configuration was left out, as last reported (don't
+    /// report the same again).
+    reported_warnings: Vec<String>,
     _watcher: Option<ConfigWatcher>,
     _hooks: EventHooks,
     _desktop_listener: Option<DesktopListener>,
@@ -95,9 +100,15 @@ struct Daemon {
     saved_placement: String,
     /// The keyboard hook captures all keys for the window hints.
     capturing: bool,
+    /// The key mode whose keys count (`None`: those of `[keybindings]`).
+    key_mode: Option<String>,
     tray: tray::Tray,
     /// When the monitors are read and the automatic scene is applied.
     displays: DisplayWatcher,
+    /// Clients subscribed to events (`tesserac subscribe`).
+    hub: EventHub,
+    /// The state as subscribers last saw it; kept only while there are any.
+    last_summary: Option<Summary>,
 }
 
 pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
@@ -193,7 +204,8 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     })
     .inspect_err(|e| tracing::warn!("Automatic reload not available: {e:#}"))
     .ok();
-    if let Err(e) = tessera_win::pipe::serve(move |line| handle_ipc_line(line, &tx, waker)) {
+    let hub = EventHub::new();
+    if let Err(e) = tessera_win::pipe::serve(move |line| handle_ipc_line(line, &tx, waker), &hub) {
         tracing::error!("IPC not available, tesserac cannot reach the daemon: {e:#}");
     }
 
@@ -212,15 +224,20 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         hotkeys,
         timers: window.timers(),
         last_reload_error: None,
+        reported_warnings: Vec::new(),
         _watcher: watcher,
         _hooks: EventHooks::install(waker)?,
         _desktop_listener: desktop_listener,
         saved_placement: String::new(),
         capturing: false,
+        key_mode: None,
         tray,
         displays: DisplayWatcher::default(),
+        hub,
+        last_summary: None,
     };
     daemon.apply_bindings();
+    daemon.report_warnings();
     daemon
         .wm
         .init_launcher(waker, paths::launcher_file_for(&daemon.config_path));
@@ -267,11 +284,18 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
 }
 
 /// Runs on the IPC thread: pass the request to the main thread and wait for
-/// the response.
-fn handle_ipc_line(line: &str, tx: &Sender<AppEvent>, waker: Waker) -> String {
+/// the response. A subscription stays on the IPC side.
+fn handle_ipc_line(line: &str, tx: &Sender<AppEvent>, waker: Waker) -> Reply {
     let response = match serde_json::from_str::<Request>(line) {
         Err(e) => Response::Error {
             message: format!("invalid request: {e}"),
+        },
+        Ok(Request::Subscribe { events }) => match change::check_names(&events) {
+            Ok(events) => {
+                let ack = serde_json::to_string(&Response::Ok).expect("response is serializable");
+                return Reply::Stream { ack, events };
+            }
+            Err(message) => Response::Error { message },
         },
         Ok(request) => {
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -289,7 +313,7 @@ fn handle_ipc_line(line: &str, tx: &Sender<AppEvent>, waker: Waker) -> String {
             }
         }
     };
-    serde_json::to_string(&response).expect("response is serializable")
+    Reply::Line(serde_json::to_string(&response).expect("response is serializable"))
 }
 
 impl Daemon {
@@ -298,9 +322,11 @@ impl Daemon {
             match event {
                 AppEvent::Menu(id) => self.on_menu(id.as_ref()),
                 AppEvent::Hotkey(action) => {
+                    let before = position::foreground();
                     if let Err(message) = self.run_action(action) {
                         tracing::info!("{action}: {message}");
                     }
+                    self.cursor_follows(before);
                     if action == Action::Hint {
                         // The hook started capturing on its own; end it right
                         // away if no hints are shown.
@@ -309,7 +335,9 @@ impl Daemon {
                     }
                 }
                 AppEvent::HintKey(vk, mods) => {
+                    let before = position::foreground();
                     self.wm.on_hint_key(vk, mods);
+                    self.cursor_follows(before);
                     // Still typing: restart the hook's own time limit too.
                     if self.wm.hints_active() {
                         self.hotkeys.set_capture(true);
@@ -368,8 +396,13 @@ impl Daemon {
                 Event::Launcher(input) => self.wm.on_launcher_input(input),
             }
         }
+        if self.wm.take_leave_key_mode() {
+            let _ = self.set_key_mode(DEFAULT_KEY_MODE);
+        }
         self.wm.poll_launcher();
+        self.wm.poll_modules();
         self.wm.flush_taskbars();
+        self.publish_changes();
         // Hints end on their own (timeout, a window was chosen): release the
         // keyboard then.
         let capture = self.wm.hints_active();
@@ -377,6 +410,29 @@ impl Daemon {
             self.capturing = capture;
             self.hotkeys.set_capture(capture);
         }
+    }
+
+    /// Tells the subscribers what changed since the last look. Nothing is
+    /// compared while there are none.
+    fn publish_changes(&mut self) {
+        if self.hub.subscribers() == 0 {
+            self.last_summary = None;
+            return;
+        }
+        let Some(summary) = self.wm.summary() else {
+            return;
+        };
+        // The first look after a client subscribed is the starting point.
+        if let Some(old) = &self.last_summary {
+            for event in change::diff(old, &summary) {
+                self.publish(&event);
+            }
+        }
+        self.last_summary = Some(summary);
+    }
+
+    fn publish(&self, event: &Change) {
+        self.hub.publish(event.name(), &event.to_line());
     }
 
     /// Windows reports a change of the displays: read the monitors once it
@@ -659,15 +715,22 @@ impl Daemon {
         let result = match request {
             Request::QueryState => return Response::State(self.wm.snapshot()),
             Request::SetLayout { monitor, layout } => self.wm.set_layout_on(&monitor, &layout),
-            Request::Action { action } => action
-                .parse::<Action>()
-                .map_err(|e| e.to_string())
-                .and_then(|action| self.run_action(action)),
+            Request::Action { action } => {
+                let before = position::foreground();
+                let result = action
+                    .parse::<Action>()
+                    .map_err(|e| e.to_string())
+                    .and_then(|action| self.run_action(action));
+                self.cursor_follows(before);
+                result
+            }
             Request::SaveScene { name, auto, launch } => {
                 self.save_scene(&name, auto, launch).map(drop)
             }
             Request::ApplyScene { name } => self.apply_scene(&name).map(drop),
             Request::DeleteScene { name } => self.delete_scene(&name).map(drop),
+            // Taken care of on the IPC thread.
+            Request::Subscribe { .. } => Err("subscribe on a connection of its own".into()),
             Request::ListScenes => {
                 return match self.scene_summaries() {
                     Ok(scenes) => Response::Scenes { scenes },
@@ -678,6 +741,22 @@ impl Daemon {
         match result {
             Ok(()) => Response::Ok,
             Err(message) => Response::Error { message },
+        }
+    }
+
+    /// After a shortcut, an action on the pipe or a key in the window hints or
+    /// the launcher (not a click: the pointer is where the user wants it):
+    /// with `cursor_follows_focus`, the pointer follows the focus to a window
+    /// on another monitor.
+    fn cursor_follows(&self, before: Option<window::Window>) {
+        if !self.wm.config.config.general.cursor_follows_focus {
+            return;
+        }
+        let now = position::foreground();
+        if let Some(now) = now.filter(|now| Some(*now) != before)
+            && position::move_cursor_to(now)
+        {
+            tracing::debug!(hwnd = now.id(), "Pointer follows the focus");
         }
     }
 
@@ -703,12 +782,19 @@ impl Daemon {
             Action::OpenExplorer => {
                 explorer::open_tab_or_window().map_err(|e| format!("File Explorer: {e:#}"))
             }
+            Action::KeyMode(name) => self.set_key_mode(name),
             other => self.wm.run_action(other),
         }
     }
 
     fn reload_config(&mut self) -> anyhow::Result<()> {
         self.wm.config = load_config(&self.config_path)?;
+        self.report_warnings();
+        // The key mode may be gone or have other keys now.
+        if self.key_mode.take().is_some() {
+            self.wm.set_key_mode(None);
+            tracing::info!("Key mode left: configuration reloaded");
+        }
         self.apply_bindings();
         self.displays.set_timing(self.wm.config.config.displays);
         // A Miracast screen arranged or left alone because of a setting is
@@ -724,7 +810,48 @@ impl Daemon {
             rules = self.wm.config.rules.len(),
             "Configuration reloaded"
         );
+        self.publish(&Change::ConfigReloaded {
+            warnings: self.wm.config.warnings.len(),
+        });
         Ok(())
+    }
+
+    /// Logs what of the configuration was left out because this version
+    /// does not understand it (e.g. options of a newer version) and tells
+    /// the user without a blocking dialog, unless it was the same last time.
+    fn report_warnings(&mut self) {
+        let warnings = &self.wm.config.warnings;
+        for warning in warnings {
+            tracing::warn!("Configuration: {warning}");
+        }
+        if warnings.is_empty() || *warnings == self.reported_warnings {
+            self.reported_warnings.clone_from(warnings);
+            return;
+        }
+        const SHOWN: usize = 12;
+        let mut list: Vec<String> = warnings
+            .iter()
+            .take(SHOWN)
+            .map(|w| format!("• {w}"))
+            .collect();
+        if warnings.len() > SHOWN {
+            list.push(format!(
+                "… and {} more (see the log)",
+                warnings.len() - SHOWN
+            ));
+        }
+        shell::message_box_async(
+            TITLE,
+            &format!(
+                "This version of Tessera does not understand everything in {} \
+                 (it may come from a newer version). Left out:\n\n{}\n\n\
+                 Everything else is in use.",
+                self.config_path.display(),
+                list.join("\n")
+            ),
+            MessageKind::Warning,
+        );
+        self.reported_warnings.clone_from(warnings);
     }
 
     /// Automatic reload after saving. Errors are reported without a blocking
@@ -766,7 +893,7 @@ The previous configuration remains active."
             }
             return PlacementStore::from_state(state);
         };
-        match serde_json::from_str(&text) {
+        match PlacementStore::from_json(&text) {
             Ok(store) => {
                 self.saved_placement = text;
                 store
@@ -800,8 +927,7 @@ The previous configuration remains active."
 
     /// Writes `placement.json` if something has changed since the last time.
     fn save_placement(&mut self) {
-        let text =
-            serde_json::to_string_pretty(self.wm.placement()).expect("placement is serializable");
+        let text = self.wm.placement().to_json();
         if text == self.saved_placement {
             return;
         }
@@ -868,10 +994,41 @@ The previous configuration remains active."
         }
     }
 
+    /// Gives the keyboard hook the shortcuts that count now: those of the
+    /// key mode, otherwise those of `[keybindings]`.
     fn apply_bindings(&mut self) {
-        for error in self.hotkeys.set_bindings(&self.wm.config.bindings) {
+        let config = &self.wm.config;
+        let mode = self
+            .key_mode
+            .as_deref()
+            .and_then(|name| config.key_modes.get(name));
+        let bindings = mode.unwrap_or(&config.bindings);
+        for error in self.hotkeys.set_bindings(bindings, mode.is_some()) {
             tracing::warn!("Shortcut {error}");
         }
+    }
+
+    /// `key-mode <name>`: from now on only the keys of that mode count,
+    /// until Escape, a click on its label or `key-mode default`.
+    fn set_key_mode(&mut self, name: &str) -> Result<(), String> {
+        let mode = if name == DEFAULT_KEY_MODE {
+            None
+        } else if self.wm.config.key_modes.contains_key(name) {
+            Some(name.to_owned())
+        } else {
+            return Err(format!("key mode `{name}` is not in [key_modes]"));
+        };
+        if mode == self.key_mode {
+            return Ok(());
+        }
+        match &mode {
+            Some(name) => tracing::info!(mode = %name, "Key mode"),
+            None => tracing::info!("Key mode left"),
+        }
+        self.key_mode = mode;
+        self.apply_bindings();
+        self.wm.set_key_mode(self.key_mode.as_deref());
+        Ok(())
     }
 }
 

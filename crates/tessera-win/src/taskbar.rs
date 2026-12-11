@@ -42,6 +42,7 @@ use crate::health::Battery;
 use crate::icon;
 use crate::layered::{LayeredWindow, Options};
 use crate::menu;
+use crate::sensors::{Link, Media, Network, Volume};
 use crate::window::Window;
 
 /// Message the shell sends its app bar notifications with.
@@ -176,57 +177,161 @@ pub struct Bar {
 }
 
 /// A reading shown in the bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Indicator {
     Battery(Battery),
     /// Processor load in percent.
     Cpu(u8),
     /// Memory in use in percent.
     Memory(u8),
+    /// Volume of the default playback device.
+    Volume(Volume),
+    Network(Network),
+    /// What a media player plays, always `max_width` logical pixels wide:
+    /// the bar does not move with the length of the title.
+    Media {
+        media: Media,
+        max_width: u32,
+    },
+    /// The output of a module of the configuration (`[[taskbar.modules]]`,
+    /// 0-based), at most `max_width` logical pixels wide.
+    Custom {
+        index: u8,
+        text: String,
+        max_width: u32,
+    },
+    /// The key mode that is active (`key-mode <name>`): its name, marked.
+    KeyMode(String),
 }
 
+/// The widest a key mode's name is shown, in logical pixels.
+const KEY_MODE_WIDTH: u32 = 200;
+
 /// What an [`Indicator`] shows, without the reading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IndicatorKind {
     Battery,
     Cpu,
     Memory,
+    Volume,
+    Network,
+    Media,
+    /// A module of the configuration, 0-based.
+    Custom(u8),
+    KeyMode,
 }
 
+/// The readings of the network indicator; the widest sets its width.
+const NETWORK_READINGS: [&str; 5] = ["LAN", "Wi-Fi", "Mobile", "Online", "Offline"];
+
 impl Indicator {
-    pub fn kind(self) -> IndicatorKind {
+    pub fn kind(&self) -> IndicatorKind {
         match self {
             Self::Battery(_) => IndicatorKind::Battery,
             Self::Cpu(_) => IndicatorKind::Cpu,
             Self::Memory(_) => IndicatorKind::Memory,
+            Self::Volume(_) => IndicatorKind::Volume,
+            Self::Network(_) => IndicatorKind::Network,
+            Self::Media { .. } => IndicatorKind::Media,
+            Self::Custom { index, .. } => IndicatorKind::Custom(*index),
+            Self::KeyMode(_) => IndicatorKind::KeyMode,
         }
     }
 
     /// The label before the reading (none for the battery, which has a
     /// symbol) and the reading, e.g. `CPU` and `7%`.
-    fn text(self) -> (&'static str, String) {
+    fn text(&self) -> (&'static str, String) {
         match self {
             Self::Battery(b) => ("", format!("{}%", b.percent)),
             Self::Cpu(p) => ("CPU ", format!("{p}%")),
             Self::Memory(p) => ("RAM ", format!("{p}%")),
+            Self::Volume(v) if v.muted => ("VOL ", "Mute".into()),
+            Self::Volume(v) => ("VOL ", format!("{}%", v.percent)),
+            Self::Network(n) => {
+                let reading = match n.link {
+                    Link::None => "Offline",
+                    Link::Wired => "LAN",
+                    Link::Wireless => "Wi-Fi",
+                    Link::Mobile => "Mobile",
+                    Link::Other => "Online",
+                };
+                ("NET ", reading.into())
+            }
+            Self::Media { media, .. } => {
+                // What a click does, as on a player's button: pause while
+                // it plays, play while it is paused.
+                let symbol = if media.playing {
+                    "\u{23F8}"
+                } else {
+                    "\u{25B6}"
+                };
+                let text = if media.artist.is_empty() {
+                    media.title.clone()
+                } else {
+                    format!("{} \u{2013} {}", media.artist, media.title)
+                };
+                ("", format!("{symbol} {text}"))
+            }
+            Self::Custom { text, .. } => ("", text.clone()),
+            Self::KeyMode(name) => ("", name.clone()),
         }
     }
 
     /// The reading in words, e.g. for a tooltip: `Processor 7%`.
-    pub fn describe(self) -> String {
+    pub fn describe(&self) -> String {
         match self {
             Self::Battery(b) if b.plugged => format!("Battery {}%, plugged in", b.percent),
             Self::Battery(b) => format!("Battery {}%", b.percent),
             Self::Cpu(p) => format!("Processor {p}%"),
             Self::Memory(p) => format!("Memory {p}% in use"),
+            Self::Volume(v) if v.muted => format!("Volume {}%, muted", v.percent),
+            Self::Volume(v) => format!("Volume {}%", v.percent),
+            Self::Network(n) => {
+                let link = match n.link {
+                    Link::None => return "Not connected".into(),
+                    Link::Wired => "Wired",
+                    Link::Wireless => "Wi-Fi",
+                    Link::Mobile => "Mobile broadband",
+                    Link::Other => "Connected",
+                };
+                if n.internet {
+                    format!("{link}, internet")
+                } else {
+                    format!("{link}, no internet")
+                }
+            }
+            Self::Media { media, .. } => {
+                let state = if media.playing { "Playing" } else { "Paused" };
+                if media.artist.is_empty() {
+                    format!("{state}: {}", media.title)
+                } else {
+                    format!("{state}: {} \u{2013} {}", media.artist, media.title)
+                }
+            }
+            Self::Custom { text, .. } => text.clone(),
+            Self::KeyMode(name) => {
+                format!("Key mode {name}: Escape or a click leaves it")
+            }
         }
     }
 
     /// High enough to be marked.
-    fn alarming(self) -> bool {
+    fn alarming(&self) -> bool {
         match self {
             Self::Battery(b) => !b.plugged && b.percent <= 15,
-            Self::Cpu(p) | Self::Memory(p) => p >= 90,
+            Self::Cpu(p) | Self::Memory(p) => *p >= 90,
+            Self::Network(n) => !n.internet,
+            Self::Volume(_) | Self::Media { .. } | Self::Custom { .. } | Self::KeyMode(_) => false,
+        }
+    }
+
+    /// Text of any length: as wide as it is, up to this many logical
+    /// pixels; `None` for readings of a fixed width.
+    fn max_width(&self) -> Option<u32> {
+        match self {
+            Self::Media { max_width, .. } | Self::Custom { max_width, .. } => Some(*max_width),
+            Self::KeyMode(_) => Some(KEY_MODE_WIDTH),
+            _ => None,
         }
     }
 }
@@ -973,19 +1078,39 @@ impl TaskBar {
         let mut label_widths: HashMap<&str, i32> = HashMap::new();
         let mut status_widths = Vec::with_capacity(bar.status.len());
         for (indicator, _) in &bar.status {
+            let (label, reading) = indicator.text();
+            if let Some(max) = indicator.max_width() {
+                let max = scale_px(max, bar.dpi);
+                status_widths.push(match indicator {
+                    // Always as wide: a new track does not move the others.
+                    Indicator::Media { .. } => max,
+                    // As wide as the text, up to its limit.
+                    _ => width(&reading)?.min(max),
+                });
+                // The rest is cut off.
+                continue;
+            }
             let symbol = match indicator {
                 Indicator::Battery(_) if !bar.percentages => {
                     status_widths.push(battery_width(bar.dpi, false));
                     continue;
                 }
                 Indicator::Battery(_) => battery_width(bar.dpi, true),
-                Indicator::Cpu(_) | Indicator::Memory(_) => 0,
+                _ => 0,
             };
-            let label = indicator.text().0;
             let label_width = width(label)?;
             if !label.is_empty() {
                 label_widths.insert(label, label_width);
             }
+            // The widest of its readings, so that the bar does not shift.
+            let reading_width = match indicator {
+                Indicator::Network(_) => NETWORK_READINGS
+                    .iter()
+                    .map(|r| width(r))
+                    .try_fold(0, |widest, w| w.map(|w| w.max(widest)))?,
+                Indicator::Volume(_) if bar.percentages => reading_width.max(width("Mute")?),
+                _ => reading_width,
+            };
             status_widths.push(symbol + label_width + reading_width);
         }
         let space_widths = bar
@@ -1223,6 +1348,12 @@ impl TaskBar {
                 let Some(rect) = *rect else {
                     continue;
                 };
+                // A key mode stands out: the keys do something else now.
+                if let Indicator::KeyMode(name) = indicator {
+                    p.fill(rect, bar.attention, 0.9, radius)?;
+                    p.text(name, rect, &centered_bold, white, 1.0)?;
+                    continue;
+                }
                 let color = if indicator.alarming() {
                     bar.attention
                 } else {
@@ -1249,13 +1380,24 @@ impl TaskBar {
                     )?;
                     x += label_width;
                 }
-                if bar.percentages {
-                    let text = Rect::new(x, rect.y, (end - x).max(0), rect.height);
-                    p.text(&reading, text, &normal, color, 0.95)?;
-                } else if let Indicator::Cpu(level) | Indicator::Memory(level) = *indicator {
-                    let (w, h) = (scale_px(GAUGE.0, bar.dpi), scale_px(GAUGE.1, bar.dpi));
-                    let gauge = Rect::new(x, rect.y + (rect.height - h) / 2, w, h);
-                    draw_gauge(p, gauge, level, color)?;
+                // Gauges without percentages; text that is a reading of
+                // its own (network, media, modules) always as text.
+                let level = match indicator {
+                    Indicator::Cpu(level) | Indicator::Memory(level) => Some(*level),
+                    Indicator::Volume(v) if v.muted => Some(0),
+                    Indicator::Volume(v) => Some(v.percent),
+                    _ => None,
+                };
+                match level {
+                    Some(level) if !bar.percentages => {
+                        let (w, h) = (scale_px(GAUGE.0, bar.dpi), scale_px(GAUGE.1, bar.dpi));
+                        let gauge = Rect::new(x, rect.y + (rect.height - h) / 2, w, h);
+                        draw_gauge(p, gauge, level, color)?;
+                    }
+                    _ => {
+                        let text = Rect::new(x, rect.y, (end - x).max(0), rect.height);
+                        p.text(&reading, text, &normal, color, 0.95)?;
+                    }
                 }
             }
 
@@ -1326,6 +1468,44 @@ fn draw_zone_mode(
         ZoneMode::Rows => (0..3)
             .map(|i| Rect::new(x, y + i * (third + gap), size, third))
             .collect(),
+        // A wide window on the left, the others above each other.
+        ZoneMode::Master => {
+            let main = (size - gap) * 3 / 5;
+            let right = x + main + gap;
+            let width = size - main - gap;
+            (0..3)
+                .map(|i| Rect::new(right, y + i * (third + gap), width, third))
+                .chain([Rect::new(x, y, main, size)])
+                .collect()
+        }
+        // A wide window in the middle, narrow ones on both sides.
+        ZoneMode::Centered => {
+            let side = (size - 2 * gap) / 4;
+            let main = size - 2 * gap - 2 * side;
+            vec![
+                Rect::new(x, y, side, size),
+                Rect::new(x + side + gap, y, main, size),
+                Rect::new(x + side + gap + main + gap, y, side, size),
+            ]
+        }
+        // Each window half of the one before.
+        ZoneMode::Dwindle => {
+            let right = x + half + gap;
+            let width = size - half - gap;
+            let below = y + half + gap;
+            let quarter = (width - gap) / 2;
+            vec![
+                Rect::new(x, y, half, size),
+                Rect::new(right, y, width, half),
+                Rect::new(right, below, quarter, size - half - gap),
+                Rect::new(
+                    right + quarter + gap,
+                    below,
+                    width - quarter - gap,
+                    size - half - gap,
+                ),
+            ]
+        }
     };
     for b in boxes {
         p.stroke(b, color, alpha, line, radius)?;
@@ -2161,6 +2341,53 @@ mod tests {
         assert!(battery(15, false).alarming());
         assert!(!battery(15, true).alarming());
         assert!(!battery(16, false).alarming());
+    }
+
+    #[test]
+    fn module_readings_and_their_words() {
+        let volume = |percent, muted| Indicator::Volume(Volume { percent, muted });
+        assert_eq!(volume(40, false).text(), ("VOL ", "40%".into()));
+        assert_eq!(volume(40, true).text(), ("VOL ", "Mute".into()));
+        assert_eq!(volume(40, true).describe(), "Volume 40%, muted");
+
+        let network = |link, internet| Indicator::Network(Network { link, internet });
+        assert_eq!(network(Link::Wireless, true).text().1, "Wi-Fi");
+        assert_eq!(network(Link::Wired, false).describe(), "Wired, no internet");
+        assert_eq!(network(Link::None, false).describe(), "Not connected");
+        assert!(network(Link::Wired, false).alarming());
+        assert!(!network(Link::Wired, true).alarming());
+        for link in [
+            Link::None,
+            Link::Wired,
+            Link::Wireless,
+            Link::Mobile,
+            Link::Other,
+        ] {
+            assert!(NETWORK_READINGS.contains(&network(link, true).text().1.as_str()));
+        }
+
+        let media = |artist: &str, playing| Indicator::Media {
+            media: Media {
+                title: "Song".into(),
+                artist: artist.into(),
+                playing,
+                app: String::new(),
+            },
+            max_width: 240,
+        };
+        assert_eq!(media("Band", true).text().1, "\u{23F8} Band \u{2013} Song");
+        assert_eq!(media("", false).text().1, "\u{25B6} Song");
+        assert_eq!(media("", false).describe(), "Paused: Song");
+        assert_eq!(media("", false).max_width(), Some(240));
+        assert_eq!(volume(1, false).max_width(), None);
+
+        let custom = Indicator::Custom {
+            index: 2,
+            text: "12 °C".into(),
+            max_width: 100,
+        };
+        assert_eq!(custom.kind(), IndicatorKind::Custom(2));
+        assert_eq!(custom.text(), ("", "12 °C".into()));
     }
 
     #[test]

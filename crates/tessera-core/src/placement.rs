@@ -56,6 +56,36 @@ pub struct Setup {
     pub workspaces: Vec<SavedWorkspace>,
 }
 
+impl PlacementStore {
+    /// The text of `placement.json`. Zone modes that older versions do
+    /// not know are written so that they can still read the file (see
+    /// [`crate::tree::modes_for_file`]).
+    pub fn to_json(&self) -> String {
+        let mut file = self.clone();
+        file.workspaces_mut()
+            .for_each(SavedWorkspace::modes_for_file);
+        serde_json::to_string_pretty(&file).expect("placement is serializable")
+    }
+
+    /// Reads `placement.json` (see [`to_json`](Self::to_json)).
+    pub fn from_json(text: &str) -> serde_json::Result<Self> {
+        let mut store: PlacementStore = serde_json::from_str(text)?;
+        store
+            .workspaces_mut()
+            .for_each(SavedWorkspace::modes_from_file);
+        Ok(store)
+    }
+
+    fn workspaces_mut(&mut self) -> impl Iterator<Item = &mut SavedWorkspace> {
+        let spaces = self.spaces.iter_mut().map(|s| &mut s.workspace);
+        self.setups
+            .iter_mut()
+            .flat_map(|s| &mut s.workspaces)
+            .chain(&mut self.fallback)
+            .chain(spaces)
+    }
+}
+
 /// A window that is open, with the workspace it is in (or was minimized
 /// from), if any.
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +179,7 @@ impl PlacementStore {
                 name: String::new(),
                 layout: w.layout.clone(),
                 zones: w.zones.clone(),
+                modes: Vec::new(),
                 windows: w
                     .windows
                     .iter()
@@ -656,6 +687,36 @@ mod tests {
         assert_eq!(store.setups.len(), 1);
         assert_eq!(store.setups[0].workspaces.len(), 1);
         assert_eq!(store.fallback.len(), 1);
+    }
+
+    #[test]
+    fn newer_zone_modes_are_written_so_that_older_versions_read_them() {
+        let mut store = PlacementStore::from_state(SavedState::default());
+        let mut wide = workspace("wide", "d", vec![window("a.exe", "t", 0)]);
+        wide.zones = vec![ZoneMode::Master, ZoneMode::Stack];
+        wide.other_layouts = vec![crate::state::SavedLayout {
+            layout: "single".into(),
+            zones: vec![ZoneMode::Rows],
+            ..Default::default()
+        }];
+        store.remember(&setup_key(["wide"]), vec![wide]);
+        let json = store.to_json();
+        // What an older version sees: known modes only.
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let saved = &value["setups"][0]["workspaces"][0];
+        assert_eq!(saved["zones"], serde_json::json!(["auto", "stack"]));
+        assert_eq!(saved["modes"], serde_json::json!(["master", "stack"]));
+        assert!(saved["other_layouts"][0].get("modes").is_none());
+        assert!(!json.contains("centered"));
+        // This version reads them back as they were.
+        assert_eq!(PlacementStore::from_json(&json).unwrap(), store);
+        // An older version changed the zones and dropped `modes`.
+        let older = json.replace("\"auto\",\n", "\"columns\",\n");
+        let read = PlacementStore::from_json(&older).unwrap();
+        assert_eq!(
+            read.setups[0].workspaces[0].zones,
+            [ZoneMode::Columns, ZoneMode::Stack]
+        );
     }
 
     #[test]

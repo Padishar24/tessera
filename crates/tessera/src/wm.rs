@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use tessera_core::action::{Action, Cycle, Direction, Resize};
+use tessera_core::action::{Action, Count, Cycle, Direction, Resize};
 use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig, WorkspaceMode};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
@@ -18,7 +18,7 @@ use tessera_core::nav;
 use tessera_core::parked::Parked;
 use tessera_core::placement::{self, LiveWindow, PlacementStore, setup_key};
 use tessera_core::privacy::{self, HideMode};
-use tessera_core::rules::{RuleEffect, WindowProps};
+use tessera_core::rules::{MonitorMatch, RuleEffect, WindowProps};
 use tessera_core::scene::{Scene as SavedScene, SceneMonitor, SceneWindow};
 use tessera_core::scratchpad::expand_env;
 use tessera_core::spaces::{self, Spaces};
@@ -41,6 +41,7 @@ use tessera_win::overlay::{Scene, Style, ZoneOverlay};
 use tessera_win::position;
 use tessera_win::power::{self, PowerAction};
 use tessera_win::preview::Preview;
+use tessera_win::sensors::MediaCommand;
 use tessera_win::tabbar::{TabBar, TabHit, Tabs};
 use tessera_win::taskbar::{
     self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, SpaceButton,
@@ -51,6 +52,8 @@ use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
 use tessera_win::window::{self, Cloak, Window};
 
 mod launcher;
+mod modules;
+mod summary;
 
 /// Step size for `resize grow/shrink`.
 const RESIZE_STEP: f32 = 0.05;
@@ -140,12 +143,22 @@ const MENU_WINDOW_SPACE: u32 = 1000;
 /// Entries of the menu of a zone mode button, in the order of
 /// [`ZONE_MODES`] from this base.
 const MENU_ZONE_MODE: u32 = 10;
+/// Entries of the menu of the media module.
+const MENU_MEDIA_PLAY: u32 = 20;
+const MENU_MEDIA_NEXT: u32 = 21;
+const MENU_MEDIA_PREVIOUS: u32 = 22;
+const MENU_MEDIA_PLAYER: u32 = 23;
+/// Volume change per step of the mouse wheel over the volume, in percent.
+const VOLUME_STEP: i32 = 2;
 /// The zone modes as the menu of a zone mode button offers them.
-const ZONE_MODES: [(ZoneMode, &str); 4] = [
+const ZONE_MODES: [(ZoneMode, &str); 7] = [
     (ZoneMode::Auto, "Auto"),
     (ZoneMode::Stack, "Stack"),
     (ZoneMode::Columns, "Columns"),
     (ZoneMode::Rows, "Rows"),
+    (ZoneMode::Master, "Master"),
+    (ZoneMode::Centered, "Centered"),
+    (ZoneMode::Dwindle, "Dwindle"),
 ];
 /// A window that appears this long after its scratchpad's program was
 /// started is shown right away.
@@ -536,8 +549,17 @@ pub struct Wm {
     /// Something the task bars show may have changed; they are redrawn by
     /// [`Wm::flush_taskbars`].
     taskbars_dirty: bool,
-    /// The indicators the task bars show, read by [`Wm::read_status`].
+    /// The key mode that is active, shown on the task bars.
+    key_mode: Option<String>,
+    /// Its label was clicked: the daemon leaves the key mode.
+    leave_key_mode: bool,
+    /// The indicators the task bars show, see [`Wm::update_status`].
     status: Vec<(Indicator, BarPosition)>,
+    /// Battery, processor and memory as last read by [`Wm::read_status`].
+    health: Vec<(Indicator, BarPosition)>,
+    /// The modules read on threads of their own: volume, network, media,
+    /// commands.
+    modules: modules::Modules,
     cpu_meter: health::CpuMeter,
     /// GUIDs of the virtual desktops in order, for the desktop selector;
     /// kept up to date like `desktop_cache`.
@@ -636,7 +658,11 @@ impl Wm {
             taskbars: Vec::new(),
             next_taskbar: 0,
             taskbars_dirty: false,
+            key_mode: None,
+            leave_key_mode: false,
             status: Vec::new(),
+            health: Vec::new(),
+            modules: modules::Modules::default(),
             cpu_meter: health::CpuMeter::default(),
             desktop_ids: Vec::new(),
             attention: HashSet::new(),
@@ -1441,15 +1467,7 @@ impl Wm {
             (Some(BarHit::ZoneMode(zone)), MouseButton::Left | MouseButton::Right) => {
                 self.zone_mode_menu(bar, zone);
             }
-            (Some(BarHit::Indicator(kind)), MouseButton::Left) => {
-                let target = match kind {
-                    IndicatorKind::Battery => "ms-settings:powersleep",
-                    IndicatorKind::Cpu | IndicatorKind::Memory => "taskmgr.exe",
-                };
-                if let Err(e) = tessera_win::shell::open(target) {
-                    tracing::warn!("{target}: {e:#}");
-                }
-            }
+            (Some(BarHit::Indicator(kind)), button) => self.indicator_clicked(bar, kind, button),
             (Some(BarHit::Space(number)), MouseButton::Left) => {
                 let monitor = slot.monitor.clone();
                 if let Err(e) = self.show_workspace(number, Some(&monitor)) {
@@ -1469,6 +1487,92 @@ impl Wm {
             _ => {}
         }
         self.taskbars_dirty = true;
+    }
+
+    /// Click on an indicator: battery, processor and memory open their
+    /// settings or the Task Manager; the volume mutes (right button: the
+    /// sound settings); the media plays or pauses (right button: a menu,
+    /// middle button: the next one); a module runs its `click`.
+    fn indicator_clicked(&mut self, bar: usize, kind: IndicatorKind, button: MouseButton) {
+        let open = |target: &str| {
+            if let Err(e) = tessera_win::shell::open(target) {
+                tracing::warn!("{target}: {e:#}");
+            }
+        };
+        match (kind, button) {
+            (IndicatorKind::Battery, MouseButton::Left) => open("ms-settings:powersleep"),
+            (IndicatorKind::Cpu | IndicatorKind::Memory, MouseButton::Left) => open("taskmgr.exe"),
+            (IndicatorKind::Volume, MouseButton::Left) => self.modules.toggle_mute(),
+            (IndicatorKind::Volume, MouseButton::Right) => open("ms-settings:sound"),
+            (IndicatorKind::Network, MouseButton::Left) => open("ms-settings:network-status"),
+            (IndicatorKind::Media, MouseButton::Left) => {
+                self.modules.media(MediaCommand::PlayPause)
+            }
+            (IndicatorKind::Media, MouseButton::Middle) => self.modules.media(MediaCommand::Next),
+            (IndicatorKind::Media, MouseButton::Right) => self.media_menu(bar),
+            (IndicatorKind::KeyMode, MouseButton::Left) => self.leave_key_mode = true,
+            (IndicatorKind::Custom(index), MouseButton::Left) => {
+                let Some(module) = self.config.config.taskbar.modules.get(usize::from(index))
+                else {
+                    return;
+                };
+                let click = module.click.trim().to_owned();
+                if !click.is_empty()
+                    && let Err(e) = self.exec(&click)
+                {
+                    tracing::warn!("taskbar.modules click {click}: {e}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The menu of the media module: play or pause, next, previous, and
+    /// the player itself.
+    fn media_menu(&mut self, bar: usize) {
+        let Some(slot) = self.taskbars.iter().find(|s| s.id == bar) else {
+            return;
+        };
+        let Some(media) = self.modules.media.clone() else {
+            return;
+        };
+        let mut items = vec![
+            MenuItem::entry(
+                MENU_MEDIA_PLAY,
+                if media.playing { "Pause" } else { "Play" },
+            ),
+            MenuItem::entry(MENU_MEDIA_NEXT, "Next"),
+            MenuItem::entry(MENU_MEDIA_PREVIOUS, "Previous"),
+        ];
+        if !media.app.is_empty() {
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::entry(MENU_MEDIA_PLAYER, "Open the player"));
+        }
+        let previous = position::foreground();
+        let (x, y) = match (
+            slot.bar.indicator_rect(IndicatorKind::Media),
+            slot.bar.strip(),
+        ) {
+            (Some(module), Some(strip)) => (module.x, strip.bottom()),
+            _ => position::cursor_pos(),
+        };
+        let chosen = slot.bar.menu(x, y, &items);
+        // The task bar took the focus for its menu.
+        if let Some(window) = previous.filter(|w| w.exists() && !w.is_minimized()) {
+            position::focus(window);
+        }
+        match chosen {
+            Some(MENU_MEDIA_PLAY) => self.modules.media(MediaCommand::PlayPause),
+            Some(MENU_MEDIA_NEXT) => self.modules.media(MediaCommand::Next),
+            Some(MENU_MEDIA_PREVIOUS) => self.modules.media(MediaCommand::Previous),
+            Some(MENU_MEDIA_PLAYER) => {
+                let target = format!("shell:AppsFolder\\{}", media.app);
+                if let Err(e) = tessera_win::shell::open(&target) {
+                    tracing::warn!("{target}: {e:#}");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The menu of a task bar entry: float or tile the window, move it to
@@ -1769,8 +1873,15 @@ impl Wm {
             .iter()
             .find(|s| s.id == bar)
             .and_then(|s| s.bar.hit_at(x));
-        let Some(BarHit::Task(window)) = hit else {
-            return;
+        let window = match hit {
+            Some(BarHit::Task(window)) => window,
+            // Up: louder.
+            Some(BarHit::Indicator(IndicatorKind::Volume)) => {
+                return self
+                    .modules
+                    .change_volume(steps.clamp(-10, 10) * VOLUME_STEP);
+            }
+            _ => return,
         };
         let Some(key) = self.workspace_of(window) else {
             return;
@@ -2484,8 +2595,10 @@ impl Wm {
         if mode != self.space_mode {
             self.change_space_mode(mode);
         }
-        // The task bars show the desktop buttons or a label anew.
+        // The task bars show the desktop buttons or a label anew, and other
+        // indicators or modules.
         self.taskbars_dirty = true;
+        self.arm_status();
         // The pictures and the attention marks may have been switched off.
         self.hide_preview();
         if !self.config.config.taskbar.attention && !self.attention.is_empty() {
@@ -2518,8 +2631,9 @@ impl Wm {
             .iter_mut()
             .filter_map(|(window, tracked)| {
                 tracked.rule = self.config.rules.find(props(tracked));
-                (tracked.mode != Mode::Scratchpad && tracked.rule.is_some_and(|r| r.ignore))
-                    .then_some(*window)
+                (tracked.mode != Mode::Scratchpad
+                    && tracked.rule.as_ref().is_some_and(|r| r.ignore))
+                .then_some(*window)
             })
             .collect();
         self.with_batched_apply(|wm| {
@@ -2637,14 +2751,14 @@ impl Wm {
             self.claim_scratchpad(index, window, show);
             return;
         }
-        if tracked.rule.is_some_and(|r| r.ignore) {
+        if tracked.rule.as_ref().is_some_and(|r| r.ignore) {
             tracing::debug!(hwnd = window.id(), exe = tracked.exe, "ignored by rule");
             return;
         }
         let general = &self.config.config.general;
         // Tessera's own windows (the shortcuts window) float unless a rule
         // says otherwise.
-        let floats = tracked.rule.is_some_and(|r| r.float)
+        let floats = tracked.rule.as_ref().is_some_and(|r| r.float)
             || (general.float_fixed_size && !window.is_resizable())
             || !general.auto_tile
             || (tracked.rule.is_none() && is_own_window(window));
@@ -2680,6 +2794,39 @@ impl Wm {
         if private {
             let place = self.place_of(window);
             self.hide_private(window, place);
+        }
+    }
+
+    /// The connected monitor that a rule's `monitor` names (the first that
+    /// fits), as `[[monitors]]` entries find theirs.
+    fn monitor_matching(&self, wanted: &MonitorMatch) -> Option<String> {
+        self.monitors
+            .iter()
+            .find(|m| {
+                let model = m.model.as_deref().or_else(|| model_of(&m.id));
+                wanted.fits(model, serial_of(&m.id), m.internal)
+            })
+            .map(|m| m.id.clone())
+    }
+
+    /// A window that just opened goes to the workspace its rule names, as
+    /// `move-to-workspace` would send it: shown there if that workspace is
+    /// shown, minimized with it if it is hidden.
+    fn follow_rule_workspace(&mut self, window: Window) {
+        let number = self
+            .windows
+            .get(&window)
+            .and_then(|t| t.rule.as_ref())
+            .and_then(|r| r.workspace);
+        let Some(number) = number else {
+            return;
+        };
+        if self.spaces_on().is_err() {
+            return;
+        }
+        match self.send_to_space(window, number) {
+            Ok(()) => tracing::info!(hwnd = window.id(), number, "Sent to workspace by rule"),
+            Err(e) => tracing::info!(hwnd = window.id(), number, "Rule's workspace: {e}"),
         }
     }
 
@@ -2746,7 +2893,29 @@ impl Wm {
     }
 
     /// Inserts a window into its workspace (or into `target`).
+    /// Puts a window into a tiling tree; `target`: into that workspace
+    /// (next to that window), otherwise where it belongs. Tiled for the
+    /// first time while Tessera runs (also one that opened minimized and is
+    /// restored now), it then goes to the workspace its rule names.
     fn tile(&mut self, window: Window, target: Option<(WsKey, Option<WindowId>)>) {
+        let first_time = target.is_none()
+            && !self.adopting
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|t| t.original.is_none());
+        self.tile_here(window, target);
+        if first_time
+            && self
+                .windows
+                .get(&window)
+                .is_some_and(|t| t.mode == Mode::Tiled)
+        {
+            self.follow_rule_workspace(window);
+        }
+    }
+
+    fn tile_here(&mut self, window: Window, target: Option<(WsKey, Option<WindowId>)>) {
         if target.is_none() && self.on_cast_screen(window) {
             self.cast_windows.insert(window);
             return;
@@ -2770,18 +2939,34 @@ impl Wm {
         }
         let rule_zone = tracked
             .rule
+            .as_ref()
             .and_then(|r| r.zone)
             .map(|z| usize::from(z) - 1);
-        // Started by a scene: into the scene's monitor and zone. Only for
-        // windows tiled for the first time, not e.g. restored ones.
-        let pending = match (&target, rule_zone) {
-            (None, None) if first_time => self.take_pending(window),
+        // A rule's monitor: only for a window that opens while Tessera
+        // runs; at the start the arrangement it had counts.
+        let rule_monitor = tracked
+            .rule
+            .as_ref()
+            .and_then(|r| r.monitor.clone())
+            .filter(|_| first_time && !targeted && !self.adopting)
+            .and_then(|wanted| self.monitor_matching(&wanted));
+        // Started by a scene or `exec`: into its monitor and zone. Only for
+        // windows tiled for the first time, not e.g. restored ones; a rule
+        // that names a monitor or zone wins.
+        let pending = match (&target, rule_zone, &rule_monitor) {
+            (None, None, None) if first_time => self.take_pending(window),
             _ => None,
         };
         let (key, next_to) = match (target, &pending) {
             (Some(target), _) => target,
             (None, Some((monitor, _))) => ((monitor.clone(), self.key_for_window(window).1), None),
-            (None, None) => (self.key_for_window(window), None),
+            (None, None) => {
+                let key = self.key_for_window(window);
+                match rule_monitor {
+                    Some(monitor) => ((monitor, key.1), None),
+                    None => (key, None),
+                }
+            }
         };
         // Back from hiding on its own desktop: to its old place.
         let back = self
@@ -3528,9 +3713,13 @@ impl Wm {
             Action::ToggleOrientation => self.change_zone_mode(|mode, zone| match mode {
                 ZoneMode::Columns => ZoneMode::Rows,
                 ZoneMode::Rows => ZoneMode::Columns,
-                // From auto or stack: rotate the visible split, otherwise take
+                // From the others: rotate the visible split, otherwise take
                 // the direction that matches the zone's shape.
-                ZoneMode::Auto | ZoneMode::Stack => match zone.tree.root() {
+                ZoneMode::Auto
+                | ZoneMode::Stack
+                | ZoneMode::Master
+                | ZoneMode::Centered
+                | ZoneMode::Dwindle => match zone.tree.root() {
                     Some(Node::Split {
                         orientation: Orientation::Horizontal,
                         ..
@@ -3545,6 +3734,22 @@ impl Wm {
                     _ => ZoneMode::Rows,
                 },
             }),
+            Action::SetZoneMode(mode) => self.change_zone_mode(|_, _| mode),
+            Action::Promote => {
+                let (window, key) = self.focused_tiled()?;
+                if self.workspace_mut(&key).promote(window.id()) {
+                    self.apply(&key);
+                }
+                Ok(())
+            }
+            Action::MasterCount(count) => {
+                let (window, key) = self.focused_tiled()?;
+                let more = count == Count::More;
+                if self.workspace_mut(&key).change_masters(window.id(), more) {
+                    self.apply(&key);
+                }
+                Ok(())
+            }
             Action::Resize(resize) => {
                 let delta = match resize {
                     Resize::Grow => RESIZE_STEP,
@@ -3574,10 +3779,12 @@ impl Wm {
             Action::Launch => self.toggle_launcher(),
             Action::ToggleScratchpad(n) => self.toggle_scratchpad(usize::from(n) - 1),
             Action::TogglePrivacy => self.toggle_privacy(),
+            Action::Exec(line) => self.exec(line),
             Action::OpenEditor
             | Action::OpenShortcuts
             | Action::OpenSettings
             | Action::OpenExplorer
+            | Action::KeyMode(_)
             | Action::ReloadConfig
             | Action::Quit => {
                 unreachable!("handled by the daemon")
@@ -4271,6 +4478,7 @@ impl Wm {
                     ),
                     zones: ws
                         .map_or_else(Vec::new, |ws| ws.zones().iter().map(|z| z.mode).collect()),
+                    modes: Vec::new(),
                     windows: ws.map_or_else(Vec::new, |ws| {
                         ws.windows()
                             .into_iter()
@@ -6596,18 +6804,100 @@ impl Wm {
     /// Reads the indicators right away and then every [`STATUS_MS`] while
     /// a task bar shows any; otherwise stops.
     fn arm_status(&mut self) {
+        let on = !self.taskbars.is_empty();
+        if self.modules.configure(&self.config.config.taskbar, on) {
+            self.update_status();
+        }
         let config = &self.config.config.taskbar;
         let shown = [config.battery, config.cpu, config.memory]
             .iter()
             .any(|at| *at != BarPosition::Off);
         if self.taskbars.is_empty() || !shown {
             self.timers.kill(STATUS_TIMER);
-            self.status.clear();
+            self.health.clear();
             self.cpu_meter.reset();
+            self.update_status();
             return;
         }
         self.read_status();
         self.timers.set(STATUS_TIMER, STATUS_MS);
+    }
+
+    /// The key mode that is active (`None`: the usual shortcuts), for the
+    /// task bars.
+    pub fn set_key_mode(&mut self, name: Option<&str>) {
+        self.key_mode = name.map(str::to_owned);
+        self.leave_key_mode = false;
+        self.update_status();
+    }
+
+    /// The key mode's label was clicked since the last look.
+    pub fn take_leave_key_mode(&mut self) -> bool {
+        std::mem::take(&mut self.leave_key_mode)
+    }
+
+    /// Takes the readings of the modules that came from their threads.
+    pub fn poll_modules(&mut self) {
+        if self.modules.poll() {
+            self.update_status();
+        }
+    }
+
+    /// The indicators in the order they are shown at each end: media,
+    /// the modules of the configuration, network, volume, battery,
+    /// processor, memory.
+    fn update_status(&mut self) {
+        let config = &self.config.config.taskbar;
+        let modules = &self.modules;
+        let mut status = Vec::new();
+        if let Some(media) = &modules.media
+            && config.media != BarPosition::Off
+        {
+            let media = Indicator::Media {
+                media: media.clone(),
+                max_width: config.media_width,
+            };
+            status.push((media, config.media));
+        }
+        for (i, text) in modules.custom.iter().enumerate() {
+            let (Some(text), Some(module), Ok(index)) =
+                (text, config.modules.get(i), u8::try_from(i))
+            else {
+                continue;
+            };
+            let custom = Indicator::Custom {
+                index,
+                text: text.clone(),
+                max_width: module.width,
+            };
+            status.push((custom, module.position));
+        }
+        if let Some(network) = modules.network
+            && config.network != BarPosition::Off
+        {
+            status.push((Indicator::Network(network), config.network));
+        }
+        if let Some(volume) = modules.volume
+            && config.volume != BarPosition::Off
+        {
+            status.push((Indicator::Volume(volume), config.volume));
+        }
+        status.extend(self.health.iter().cloned());
+        status.retain(|(_, at)| *at != BarPosition::Off);
+        // The key mode first, at the left end: where the eye starts.
+        if let Some(name) = &self.key_mode {
+            status.insert(0, (Indicator::KeyMode(name.clone()), BarPosition::Left));
+        }
+        if status != self.status {
+            self.status = status;
+            self.taskbars_dirty = true;
+            // A reading shown in words follows.
+            if let Some((bar, Hover::Indicator(kind))) = self.hover
+                && self.tooltip.is_visible()
+            {
+                self.show_reading(bar, kind);
+            }
+        }
     }
 
     /// Reads battery, processor load and memory, as far as they are shown,
@@ -6634,16 +6924,8 @@ impl Wm {
         {
             status.push((Indicator::Memory(used), config.memory));
         }
-        if status != self.status {
-            self.status = status;
-            self.taskbars_dirty = true;
-            // A reading shown in words follows.
-            if let Some((bar, Hover::Indicator(kind))) = self.hover
-                && self.tooltip.is_visible()
-            {
-                self.show_reading(bar, kind);
-            }
-        }
+        self.health = status;
+        self.update_status();
     }
 
     /// The menu of the mode button of zone `zone` on task bar `bar`: the
@@ -6908,10 +7190,16 @@ impl Wm {
                     segments,
                     zone_buttons,
                     clock: clock.clone(),
+                    // The key mode concerns every keyboard shortcut: on
+                    // every bar.
                     status: if extras {
                         self.status.clone()
                     } else {
-                        Vec::new()
+                        self.status
+                            .iter()
+                            .filter(|(i, _)| matches!(i, Indicator::KeyMode(_)))
+                            .cloned()
+                            .collect()
                     },
                     power_button: if extras {
                         config.taskbar.power_button
@@ -8165,8 +8453,9 @@ impl Wm {
                         .as_ref()
                         .and_then(|d| d.window_desktop(window)),
                     on_other_desktop: self.is_on_other_desktop(window),
-                    rule_float: tracked.rule.is_some_and(|r| r.float),
-                    rule_zone: tracked.rule.and_then(|r| r.zone),
+                    rule_float: tracked.rule.as_ref().is_some_and(|r| r.float),
+                    rule_zone: tracked.rule.as_ref().and_then(|r| r.zone),
+                    rule_workspace: tracked.rule.as_ref().and_then(|r| r.workspace),
                     scratchpad: self
                         .scratchpad_of(window)
                         .map(|i| self.scratch[i].name.clone()),

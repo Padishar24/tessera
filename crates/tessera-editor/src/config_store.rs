@@ -20,7 +20,7 @@ pub fn bind(
     replace: Option<&Source>,
 ) -> anyhow::Result<String> {
     let mut doc = parse(text)?;
-    let config: Config = toml::from_str(text).context("config.toml is invalid")?;
+    let (config, _) = Config::from_toml(text).context("config.toml is invalid")?;
     if let Some((_, other)) = Overview::new(&config).find(combo)
         && Some(&other.source) != replace
     {
@@ -115,6 +115,15 @@ pub fn set_options(
         }
     }
     if before.monitors != after.monitors {
+        // They are written anew: entries or options this version left out
+        // (of a newer version) would be lost.
+        let (_, warnings) = Config::from_toml(text)?;
+        if warnings.iter().any(|w| w.starts_with("`monitors")) {
+            bail!(
+                "config.toml has [[monitors]] entries with options that this version of \
+                 Tessera does not know; change them in the file."
+            );
+        }
         set_monitors(&mut doc, &after.monitors)?;
     }
     validated(text, doc, layouts)
@@ -171,6 +180,11 @@ fn option_changes(
             continue;
         };
         for (key, value) in new {
+            // Lists of tables (`[[taskbar.modules]]`) are left to the file:
+            // the settings window does not change them.
+            if matches!(value, toml::Value::Array(_) | toml::Value::Table(_)) {
+                continue;
+            }
             if old.get(key) != Some(value) {
                 changes.push((section, key.clone(), edit_value(value)?));
             }
@@ -405,6 +419,78 @@ mod tests {
         );
     }
 
+    /// Key modes and a rule's monitor are not the editor's business: a
+    /// shortcut or a setting it saves leaves them as they are.
+    #[test]
+    fn saving_keeps_key_modes_and_rules_with_a_monitor() {
+        let extra = r#"
+[key_modes.resize]
+"h" = "resize shrink"   # smaller
+
+[[rules]]
+exe = "spotify\\.exe"
+monitor = { internal = true }
+workspace = 3
+"#;
+        let with_mode = DEFAULT_CONFIG.replace(
+            "\"win+alt+p\" = \"toggle-pause\"",
+            "\"win+alt+p\" = \"toggle-pause\"\n\"win+alt+shift+m\" = \"key-mode resize\"",
+        ) + extra;
+        let before: Config = toml::from_str(&with_mode).unwrap();
+        let text = bind(
+            &with_mode,
+            DEFAULT_LAYOUTS,
+            combo("win+alt+shift+u"),
+            Action::Focus(Direction::Up),
+            None,
+        )
+        .unwrap();
+        let mut after: Config = toml::from_str(&text).unwrap();
+        after.general.cursor_follows_focus = !before.general.cursor_follows_focus;
+        let text = set_options(&text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        let saved: Config = toml::from_str(&text).unwrap();
+        assert!(text.contains("\"h\" = \"resize shrink\"   # smaller"));
+        assert_eq!(saved.key_modes, before.key_modes);
+        assert_eq!(saved.rules, before.rules);
+        let rule = saved.rules.last().unwrap();
+        assert_eq!(rule.workspace, Some(3));
+        assert_eq!(rule.monitor.as_ref().and_then(|m| m.internal), Some(true));
+        let entered = ("win+alt+shift+m".to_owned(), "key-mode resize".to_owned());
+        assert!(keybindings_of(&text).contains(&entered));
+        assert!(saved.general.cursor_follows_focus);
+    }
+
+    #[test]
+    fn exec_bindings_keep_their_command_line() {
+        let line = r#"exec "C:\Program Files\App\App.exe" --Open 'x y'"#;
+        let with_exec = DEFAULT_CONFIG.replace(
+            "\"win+alt+p\" = \"toggle-pause\"",
+            &format!("\"win+alt+p\" = {}", toml_edit::Value::from(line)),
+        );
+        assert!(keybindings_of(&with_exec).contains(&("win+alt+p".into(), line.into())));
+        let action: Action = line.parse().unwrap();
+        // Another key for it.
+        let text = bind(
+            &with_exec,
+            DEFAULT_LAYOUTS,
+            combo("win+alt+shift+p"),
+            action,
+            Some(&Source::Keybindings("win+alt+p".into())),
+        )
+        .unwrap();
+        let bindings = keybindings_of(&text);
+        assert!(bindings.contains(&("win+alt+shift+p".into(), line.into())));
+        assert!(!bindings.iter().any(|(k, _)| k == "win+alt+p"));
+        // And removed.
+        let text = unbind(
+            &text,
+            DEFAULT_LAYOUTS,
+            &Source::Keybindings("win+alt+shift+p".into()),
+        )
+        .unwrap();
+        assert!(!keybindings_of(&text).iter().any(|(_, a)| a == line));
+    }
+
     #[test]
     fn a_combination_moves_from_its_old_action() {
         let text = bind(
@@ -520,7 +606,7 @@ mod tests {
     }
 
     fn config_of(text: &str) -> Config {
-        toml::from_str(text).unwrap()
+        Config::from_toml(text).unwrap().0
     }
 
     #[test]
@@ -706,6 +792,91 @@ mod tests {
         );
         assert!(text.contains("preview = false\r\n"));
         assert!(text.contains("zone_mode_buttons = false\r\nattention = false\r\n"));
+    }
+
+    #[test]
+    fn options_are_saved_beside_task_bar_modules() {
+        let text = DEFAULT_CONFIG.replace("\r\n", "\n").replace(
+            "zone_mode_buttons = false\n",
+            "zone_mode_buttons = false\n\n[[taskbar.modules]]\ncommand = 'a.exe'\n",
+        );
+        let before = config_of(&text);
+        assert_eq!(before.taskbar.modules.len(), 1);
+        let mut after = before.clone();
+        after.taskbar.volume = tessera_core::config::BarPosition::Left;
+        // Even a change to them does not stop the others from being saved.
+        after.taskbar.modules.clear();
+        let saved = set_options(&text, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        let read = config_of(&saved);
+        assert_eq!(read.taskbar.volume, tessera_core::config::BarPosition::Left);
+        assert_eq!(read.taskbar.modules, before.taskbar.modules);
+    }
+
+    #[test]
+    fn scratchpad_keys_go_into_the_right_entry_beside_newer_options() {
+        let text = "[[scratchpads]]\nname = \"a\"\nexe = \"a\\\\.exe\"\ndock = \"left\"\n\n\
+                    [[scratchpads]]\nname = \"b\"\nexe = \"b\\\\.exe\"\n";
+        let text = bind(
+            text,
+            DEFAULT_LAYOUTS,
+            combo("win+alt+t"),
+            Action::ToggleScratchpad(2),
+            None,
+        )
+        .unwrap();
+        let second = &text[text.find("name = \"b\"").unwrap()..];
+        assert!(second.contains("key = \"win+alt+t\""), "{text}");
+        assert!(text.contains("dock = \"left\""));
+    }
+
+    #[test]
+    fn what_a_newer_version_wrote_stays_when_saving() {
+        let newer = DEFAULT_CONFIG
+            .replace("\r\n", "\n")
+            .replace("[taskbar]\n", "[taskbar]\nfuture_option = true\n")
+            .replace(
+                "workspace_mode = \"monitor\"",
+                "workspace_mode = \"galaxy\"",
+            )
+            .replace(
+                "[keybindings]\n",
+                "[keybindings]\n\"win+ctrl+alt+y\" = \"teleport\"\n",
+            )
+            + "\n[[monitors]]\nmodel = \"DELD12C\"\nlayout = \"columns-2\"\nrotation = 90\n";
+        let kept = |text: &str| {
+            for line in [
+                "future_option = true",
+                "workspace_mode = \"galaxy\"",
+                "\"win+ctrl+alt+y\" = \"teleport\"",
+                "rotation = 90",
+            ] {
+                assert!(text.contains(line), "`{line}` is gone");
+            }
+        };
+        let before = config_of(&newer);
+        let mut after = before.clone();
+        after.taskbar.preview = false;
+        let text = set_options(&newer, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        kept(&text);
+        assert!(text.contains("preview = false"));
+        let text = bind(
+            &newer,
+            DEFAULT_LAYOUTS,
+            combo("win+ctrl+alt+u"),
+            Action::Quit,
+            None,
+        )
+        .unwrap();
+        kept(&text);
+        // The monitors would be written anew without what this version
+        // does not know: not allowed.
+        assert!(before.monitors.is_empty(), "the entry is left out");
+        let mut monitors = before.clone();
+        monitors.monitors.push(MonitorConfig {
+            internal: Some(true),
+            ..MonitorConfig::default()
+        });
+        assert!(set_options(&newer, DEFAULT_LAYOUTS, &before, &monitors).is_err());
     }
 
     #[test]

@@ -26,7 +26,6 @@ pub enum HideMode {
 /// `[[privacy.indicators]]`: like a rule, `exe` and `class` must match
 /// completely, `title` only needs to be contained.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WindowPattern {
     pub exe: Option<String>,
     pub class: Option<String>,
@@ -35,7 +34,7 @@ pub struct WindowPattern {
 
 /// `[privacy]` in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PrivacyConfig {
     /// Hide the windows automatically while an indicator window is shown
     /// (or the screen is cast, see `miracast`).
@@ -47,6 +46,39 @@ pub struct PrivacyConfig {
     pub indicators: Vec<WindowPattern>,
     /// The private windows.
     pub windows: Vec<WindowPattern>,
+}
+
+impl PrivacyConfig {
+    /// Leaves out the private windows and indicators that, after what this
+    /// version did not understand was left out of them (`warnings` of
+    /// [`crate::lenient::from_str`]), have nothing left to recognize their
+    /// windows by; returns a warning for each.
+    pub fn leave_out_unusable(&mut self, warnings: &[String]) -> Vec<String> {
+        let mut left_out = Vec::new();
+        for (list, entries, needs_more_than_exe) in [
+            ("windows", &mut self.windows, false),
+            ("indicators", &mut self.indicators, true),
+        ] {
+            let touched = crate::lenient::touched(warnings, &format!("privacy.{list}"));
+            for index in touched.into_iter().rev() {
+                let Some(pattern) = entries.get(index) else {
+                    continue;
+                };
+                let usable = pattern.class.is_some()
+                    || pattern.title.is_some()
+                    || (!needs_more_than_exe && pattern.exe.is_some());
+                if !usable {
+                    entries.remove(index);
+                    left_out.push(format!(
+                        "`privacy.{list}[{}]` left out: nothing this version understands is left \
+                         to recognize the window by",
+                        index + 1
+                    ));
+                }
+            }
+        }
+        left_out
+    }
 }
 
 impl Default for PrivacyConfig {
@@ -213,6 +245,18 @@ mod tests {
         assert!(errors[1].starts_with("privacy.windows 1"));
         assert!(errors[2].starts_with("privacy.windows 2"));
         assert!(toml::from_str::<PrivacyConfig>("hide = 'hidden'").is_err());
-        assert!(toml::from_str::<PrivacyConfig>("programs = []").is_err());
+    }
+
+    #[test]
+    fn options_of_a_newer_version_hide_rather_more_windows() {
+        let text = "[privacy]\nhide = 'hidden'\nprograms = []\n\
+                    [[privacy.windows]]\nexe = 'excel\\.exe'\nmonitor = 2\n";
+        let (config, warnings) = crate::config::Config::from_toml(text).unwrap();
+        // Unknown: left out; the default for a value it cannot read.
+        assert_eq!(config.privacy.hide, HideMode::Desktop);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        // The window stays private, on every monitor.
+        let privacy = Privacy::compile(&config.privacy).unwrap();
+        assert!(privacy.is_private(props("excel.exe", "Cls", "Budget.xlsx")));
     }
 }

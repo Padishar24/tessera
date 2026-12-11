@@ -82,6 +82,12 @@ Logs are written to `%LOCALAPPDATA%\Tessera\logs`.
 
 Windows you maximize yourself stay maximized and return to their tile when restored.
 
+**The pointer can follow the focus:** with `cursor_follows_focus = true` under `[general]`
+(also in the settings window), a shortcut that moves the focus to a window on another monitor
+takes the mouse pointer along to the middle of that window, so that the next click or turn of
+the wheel lands there. The same goes for actions on the [pipe](#command-line), the window hints
+and the launcher; clicks, and anything while a mouse button is held, leave the pointer alone.
+
 ## Configuration
 
 - `config.toml`:
@@ -92,13 +98,32 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   - When the monitors are read after docking, closing the lid or waking up (`[displays]`)
   - What Tessera remembers of your arrangement (`[restore]`) and when automatic scenes apply
     (`[scenes]`), see below
-  - Keyboard shortcuts (`"win+alt+h" = "focus left"`)
-  - Window rules (`[[rules]]` with `exe`, `class` or `title` → `ignore`, `float` or `zone`)
+  - Keyboard shortcuts (`"win+alt+h" = "focus left"`), also ones that run a command line
+    (`"win+alt+t" = "exec wt.exe"`, see [Running commands](#running-commands))
+  - Key modes (`[key_modes.<name>]`, plain keys while a mode is active, see
+    [Key modes](#key-modes))
+  - Window rules (`[[rules]]` with `exe`, `class` or `title` → `ignore`, `float`, `zone`,
+    `workspace` or `monitor`). `workspace = 3` sends a window that opens to workspace 3 like
+    `move-to-workspace` (with [workspaces](#workspaces) on); `monitor = { internal = true }` or
+    `{ model = "DELD12C" }` puts it on the first connected monitor that fits, named as in
+    `[[monitors]]`, and `zone` picks the zone there. Both only place windows that open while
+    Tessera runs: at the start, the arrangement your windows had counts.
   - Scratchpads (`[[scratchpads]]`, see below)
 - `layouts.toml`: layouts as a template (`columns`, `rows`, `grid`, `priority-grid`), as a
   nested split (`split`), or as free rectangles in percent (`canvas`).
 - Both files are **reloaded automatically** when you save them. If there is an error, the
   previous configuration stays active and a message appears.
+- **Files of a newer version** still work: what this version does not understand is left out
+  with a message, and everything else is used. That is an option or a section it does not
+  know, a value it cannot read (the option keeps its default), and a shortcut with an action
+  or key it does not know. A `[[rules]]` or `[[monitors]]` entry with such an option is left
+  out as a whole, since without it the entry could mean something else (e.g. a rule that
+  matches more windows). Scratchpads keep their place (`toggle-scratchpad N` counts them), and
+  private windows and indicators under `[privacy]` only lose the option, so that rather more
+  windows are hidden; one with nothing left to recognize its windows by is left out. In
+  `layouts.toml`, a layout this version cannot draw is left out, and what uses it gets the
+  default layout. The settings window keeps what it does not understand when it saves.
+  `tesserac check-config` lists what is left out. Syntax errors still make the file invalid.
 - **Tray menu → Settings** (or `tessera settings`, action `open-settings`) changes the general
   options in a window: tiling, default layout, gaps, colors, the task bar, the drag key,
   what happens when monitors come and go, and the layout each monitor starts with.
@@ -281,6 +306,58 @@ which the launcher uses to rank its results. The app list is read when Tessera s
 when the launcher opens and it is older than two minutes, so new apps show up without a
 restart.
 
+### Running commands
+
+A shortcut with the action `exec <command line>` runs the command line as the Run dialog
+(`Win+R`) or the launcher's `>` would: a program, file, folder or link, also
+`shell:AppsFolder\<AppID>` for Store apps, with `%VARIABLES%` expanded. The window it opens
+goes into the zone you are working in, unless a rule puts it elsewhere. Holding the keys down
+starts it only once.
+
+```toml
+[keybindings]
+"win+alt+t" = "exec wt.exe"
+"win+alt+b" = 'exec "C:\Program Files\Mozilla Firefox\firefox.exe" -new-window'
+"win+alt+shift+s" = "exec ms-screenclip:"
+```
+
+Write the value in single quotes if the command line has quotes or backslashes: TOML takes it
+as it is then. The shortcuts window lists these under *Commands*, where they can be given
+other keys or removed; new ones go into `config.toml`. `tesserac msg` runs them too, with the
+whole action as one argument: `tesserac msg 'exec notepad.exe %APPDATA%\Tessera\config.toml'`.
+
+### Key modes
+
+A key mode gives keys another meaning for a while, as i3's resize mode does: one shortcut
+enters it, then plain keys act, without Win and Alt, as often as you like. Escape leaves it,
+always; so do a click on its label and `key-mode default`.
+
+```toml
+[keybindings]
+"win+alt+s" = "key-mode resize"
+
+[key_modes.resize]
+"h" = "resize shrink"
+"l" = "resize grow"
+"left" = "focus left"
+"right" = "focus right"
+"m" = "key-mode move"      # on to another mode
+
+[key_modes.move]
+"h" = "move left"
+"l" = "move right"
+"enter" = "key-mode default"
+```
+
+While a mode is active, only its keys count: the shortcuts of `[keybindings]` rest, and the
+plain keys it does not bind are swallowed, so they do not type into the window. Combinations
+with Win, Ctrl or Alt it does not bind reach Windows as usual (`Alt+Tab`, `Ctrl+C`). The task
+bar shows the mode's name at its left end, marked in the attention color, on every monitor.
+Reloading the configuration leaves the mode. A key without a modifier is only allowed in a key
+mode; a key or action it does not understand is left out with a warning, as in `[keybindings]`.
+The shortcuts window lists the shortcuts that enter a mode under *Commands*; the keys inside a
+mode are edited in `config.toml`. `tesserac msg "key-mode resize"` enters a mode too.
+
 ### Scratchpads
 
 A scratchpad is a window that stays minimized until its shortcut summons it, centered (or at
@@ -428,8 +505,10 @@ edge:
 | Workspaces | With [workspaces](#workspaces) on: number and name of each workspace of the monitor, the one shown framed | Shows that workspace; right-click: *Show*, *Rename…*, *Move to monitor* |
 | Windows | Icon and title of every window on this monitor and desktop, above the zone it is in | Focuses the window (restores it if minimized); the × at its right end or a middle-click closes it; right-click opens its menu |
 | Clock | Date and time | Opens `clock_command`, e.g. a calendar app |
-| Zone mode buttons | With `zone_mode_buttons = true`: at the end of each zone's part, a picture of how the zone arranges its windows (auto, stack, columns, rows) | Opens a menu with the four modes; the chosen one rearranges the zone, like `toggle-stack` does for a stack |
+| Zone mode buttons | With `zone_mode_buttons = true`: at the end of each zone's part, a picture of how the zone arranges its windows (auto, stack, columns, rows, master, centered, dwindle) | Opens a menu with the modes; the chosen one rearranges the zone, like `toggle-stack` does for a stack |
 | Indicators | Charge of the battery (only if there is one), processor load and memory in use; resting the pointer on one shows its reading in percent | Battery: opens the power settings; CPU, RAM: open the Task Manager |
+| Volume, network, media | Off by default, see [Modules](#modules): the volume, how the computer is connected, what a media player plays | Volume: mute (wheel: louder, quieter); network: network settings; media: play or pause |
+| Modules | The output of your own commands (`[[taskbar.modules]]`), see [Modules](#modules) | Runs the module's `click` |
 | Power button | A power symbol | Opens a menu: *Lock*, *Sign out*, *Sleep*, *Hibernate* (if available), *Restart*, *Shut down* |
 
 The windows are **aligned to the zones**: the part of the bar above a zone lists the windows
@@ -465,7 +544,8 @@ on another desktop, the button of that desktop gets a dot. Applications that onl
 notification or a badge on their taskbar icon cannot be seen this way. `attention = false`
 switches the marks off.
 
-**Indicators and power button.** `battery`, `cpu`, `memory` and `power_button` each take
+**Indicators and power button.** `battery`, `cpu`, `memory` and `power_button` (and the
+[modules](#modules)) each take
 `"right"` (the default: indicators next to the clock, the power button in the corner),
 `"left"` (at the left edge, before the desktop buttons) or `"off"`. On either side the order
 stays battery, CPU, RAM, with the power button at the outer end. The readings are taken every
@@ -477,7 +557,8 @@ chosen. On computers with modern standby (S0), *Sleep* switches the display off,
 Windows enter standby; on others it suspends the computer. *Restart* and *Shut down* ask
 running applications to close first. With several monitors, `indicators_primary_only = true`
 shows the indicators and the power button only on the task bar of the primary monitor (the
-main display in the Windows display settings); the other task bars leave them out.
+main display in the Windows display settings); the other task bars leave them out. The
+name of an active [key mode](#key-modes) shows on every task bar.
 
 ```toml
 [taskbar]
@@ -486,6 +567,49 @@ cpu = "off"
 power_button = "left"
 percentages = false
 ```
+
+#### Modules
+
+Three more indicators can be switched on under `[taskbar]` (or in the settings window), each
+`"right"`, `"left"` or `"off"` (the default) like the others:
+
+| Option | Shows | Mouse |
+|---|---|---|
+| `volume` | `VOL 40%` (`Mute`), as a gauge with `percentages = false`; it follows the default playback device | Click: mute or unmute; wheel: louder or quieter (2 % a step); right-click: sound settings |
+| `network` | `NET LAN`, `Wi-Fi`, `Mobile`, `Online` or `Offline`, marked in `attention_color` without internet. The name of the network is not shown: reading it needs the location permission | Click: network settings |
+| `media` | `⏸ Artist – Title` of the player Windows shows in its media controls (Spotify, a browser, …); the symbol is what a click does: ⏸ while it plays, ▶ while paused; always `media_width` logical pixels wide (240), so that the bar does not move with each title; a longer one is cut off | Click: play or pause; middle-click: next; right-click: *Play/Pause*, *Next*, *Previous*, *Open the player* |
+
+**Your own modules** show the first line a command prints, e.g. the weather, a VPN state or
+the next meeting:
+
+```toml
+[[taskbar.modules]]
+command = 'powershell -NoProfile -File "%USERPROFILE%\bar\weather.ps1"'
+interval = 600          # seconds between runs (at least 2)
+click = "https://wttr.in"
+width = 160             # the widest it gets, in logical pixels
+position = "right"
+
+[[taskbar.modules]]
+command = 'powershell -NoProfile -File "%USERPROFILE%\bar\vpn.ps1"'
+watch = true            # keeps running: each line it prints replaces the last
+```
+
+The command line is run as the Run dialog would, without a console window, with
+`%VARIABLES%` expanded. A run that takes longer than `interval` (at most 30 seconds) is stopped.
+With `watch = true` the program is started once and kept running; if it ends, it is started
+again after `interval` seconds. A command that prints nothing leaves the module out, and so
+does a module with `position = "off"`; a `watch` program hides its module by printing an
+empty line. `click` is a command line too, run like an `exec`
+shortcut. Resting the pointer on a module shows its whole text. On either side the order is
+media, your modules (in the order of the file), network, volume, battery, CPU, RAM.
+
+Starting a program costs time on every run, and some security software checks every start;
+for readings that change often, prefer a `watch` script that keeps running over a short
+`interval`. A script can also follow Tessera itself through the [events](#events) on the
+pipe. [`examples/claude-code`](examples/claude-code) has a complete one: with Claude Code's
+hooks it shows whether your Claude Code sessions, on Windows or in WSL, are working,
+waiting for you or done.
 
 **Drag and drop.** Windows can be moved by dragging their entry along the task bar, also onto
 the task bar of another monitor. The zones appear and show where the window would land:
@@ -561,6 +685,33 @@ is remembered across restarts:
 | `stack` | All windows of the zone in one stack with tabs | `Win+Alt+S` |
 | `columns` | All windows side by side | `Win+Alt+O` |
 | `rows` | All windows on top of each other | `Win+Alt+O` |
+| `master` | The main window on the left (55 %), the others on top of each other on the right | `zone-mode master` |
+| `centered` | The main window in the middle (half the width), the others on its right and left by turns | `zone-mode centered` |
+| `dwindle` | Each new window halves the newest tile, whichever window has the focus: the tiles wind inwards | `zone-mode dwindle` |
+
+Every mode can be set with the action `zone-mode <mode>`, from the menu of a
+[zone mode button](#task-bar) or for a monitor's start (below). In `master` and `centered`
+the first window of the zone is the main window. When it closes, the next one takes its place
+and its size; a minimized main window gets its place back when it returns. Windows that do
+not fit any more (see the smallest tile above) join a stack beside the main window, never the
+main window's tile. A main window that leaves no room for a column beside it (a program with a
+large minimum size in a narrow zone) gets the others as in `auto`, below it, and the zone
+takes further windows like `auto` until its mode is set again. A window that changes places
+(`promote`, `master-count`, `swap`, a main window that closes) gets the room its program
+needs where it lands; a window that would keep only a sliver joins a stack beside it. In
+`centered` the windows beside the main window take turns anew whenever one comes or goes, so
+heights set by hand on the sides do not last. Two actions work on the main window (in other
+modes they do nothing):
+
+| Action | Effect |
+|---|---|
+| `promote` | Swaps the focused window with the main window; on the main window, swaps it with the next one |
+| `master-count more` / `fewer` | `master`: moves the top window on the right into the main column, or the bottom one back |
+
+They have no shortcut by default; `config.toml` has examples. A zone you rearranged by hand
+(dragging, moving windows) takes new windows like `auto` until its mode is set again. Files
+that keep zone modes (`placement.json`, `scenes.toml`) still open in versions up to 1.15:
+those see `auto` for the three newer modes.
 
 The mode belongs to the zone of a layout on a given monitor and desktop. When a monitor
 switches to another layout, its windows are spread over the new zones; switching back brings
@@ -637,7 +788,65 @@ tesserac query state
 tesserac scene list
 tesserac check-config
 tesserac desktop list
+tesserac subscribe focus workspace-shown   # see Events below
 ```
+
+### Events
+
+`tesserac subscribe` prints one JSON line for each change until it is stopped (Ctrl+C), for
+your own status bar, widgets or automation. Names after it pick the events, otherwise all
+come:
+
+```bash
+tesserac subscribe focus title-changed workspace-shown
+```
+
+```json
+{"event":"focus","hwnd":1180412,"exe":"OUTLOOK.EXE","class":"Olk Host","title":"Inbox","monitor":"DELD12C-…","zone":2,"floating":false,"minimized":false,"workspace":null}
+{"event":"workspace-shown","number":3,"name":"Coding","monitor":"DELD12C-…","zone":null,"shown":true}
+```
+
+| Event | When | Fields |
+|---|---|---|
+| `focus` | Another window has the focus | `hwnd` (`null`: no managed window, e.g. the desktop) and the window's fields |
+| `window-opened`, `window-moved` | A window is managed now; it went to another monitor, zone or workspace, was floated, tiled, minimized or restored | `hwnd`, `exe`, `class`, `title`, `monitor`, `zone`, `floating`, `minimized`, `workspace` |
+| `window-closed` | A managed window is gone | `hwnd`, `exe` |
+| `title-changed` | A window's title changed | `hwnd`, `title` |
+| `workspace-shown`, `workspace-hidden`, `workspace-moved` | With [workspaces](#workspaces) on | `number`, `name`, `monitor`, `zone` (zone mode), `shown` |
+| `workspace-renamed`, `workspace-removed` | | `number`, `name` |
+| `layout-changed`, `zone-mode-changed`, `pause-changed` | On the current desktop | `monitor`, `layout` / `zone`, `mode` / `paused` |
+| `desktop-switched` | | `number` (1-based), `id` |
+| `monitors-changed` | Monitors came or went | `monitors` (identifiers) |
+| `screen-sharing`, `private-windows` | See [private windows](#private-windows-during-screen-sharing) | `active` / `hidden` |
+| `config-reloaded` | | `warnings` (parts left out) |
+
+The stream starts with what changes after you subscribe; `tesserac query state` gives the
+state at that moment. While windows are taken over at the start or the monitors are changing,
+nothing is reported; what changed meanwhile comes as one batch afterwards. Private windows
+hidden for screen sharing are left out. Every change Tessera notices is reported, including
+the windows of other desktops and of hidden workspaces.
+
+Programs can also read the pipe directly instead of running `tesserac`, which saves starting
+a process for every subscriber: connect to `\\.\pipe\tessera-<session>` (the session number
+of Windows, as in `query session`), send one line `{"type":"subscribe","events":[...]}` and
+read lines. The first one is `{"type":"ok"}` or `{"type":"error","message":"..."}`. In
+PowerShell:
+
+```powershell
+$session = (Get-Process -Id $PID).SessionId
+$pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', "tessera-$session", 'InOut')
+$pipe.Connect(5000)
+$writer = [System.IO.StreamWriter]::new($pipe); $writer.AutoFlush = $true
+$writer.WriteLine('{"type":"subscribe","events":["focus"]}')
+$reader = [System.IO.StreamReader]::new($pipe)
+while ($null -ne ($line = $reader.ReadLine())) {
+    $event = $line | ConvertFrom-Json
+    if ($event.event -eq 'focus') { "Focus: $($event.exe) $($event.title)" }
+}
+```
+
+A subscriber that falls more than 1 MB behind, or reads nothing for 10 seconds while events
+wait for it, is disconnected; up to 16 can be subscribed at the same time.
 
 ## Architecture
 

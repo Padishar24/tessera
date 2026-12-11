@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::monitor_id::{MonitorKey, match_monitors};
 use crate::rules::WindowProps;
-use crate::tree::ZoneMode;
+use crate::tree::{ZoneMode, modes_for_file, modes_from_file};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -39,6 +39,10 @@ pub struct SceneMonitor {
     pub layout: String,
     /// Mode of each zone, in zone order.
     pub zones: Vec<ZoneMode>,
+    /// Only in the file: the modes of `zones` if one is newer than older
+    /// versions know (see [`crate::tree::modes_for_file`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<ZoneMode>,
     pub windows: Vec<SceneWindow>,
 }
 
@@ -68,11 +72,19 @@ pub struct Assignment {
 
 impl Scenes {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+        let mut scenes: Scenes = toml::from_str(text)?;
+        for monitor in scenes.scenes.iter_mut().flat_map(|s| &mut s.monitors) {
+            modes_from_file(&mut monitor.zones, &mut monitor.modes);
+        }
+        Ok(scenes)
     }
 
     pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).expect("scenes are serializable")
+        let mut file = self.clone();
+        for monitor in file.scenes.iter_mut().flat_map(|s| &mut s.monitors) {
+            modes_for_file(&mut monitor.zones, &mut monitor.modes);
+        }
+        toml::to_string_pretty(&file).expect("scenes are serializable")
     }
 
     /// Does `text` still contain window titles? Version 1.2.24 and earlier
@@ -369,6 +381,19 @@ mod tests {
         assert_eq!(Scenes::parse("").unwrap(), Scenes::default());
         assert!(!text.contains("title"), "{text}");
         assert!(!Scenes::has_window_titles(&text));
+        assert!(!text.contains("modes"), "{text}");
+    }
+
+    #[test]
+    fn newer_zone_modes_are_written_so_that_older_versions_read_them() {
+        let mut s = scene("desk", true, &["A"]);
+        s.monitors[0].zones = vec![ZoneMode::Dwindle, ZoneMode::Stack];
+        let scenes = Scenes { scenes: vec![s] };
+        let text = scenes.to_toml();
+        let compact: String = text.split_whitespace().collect();
+        assert!(compact.contains(r#"zones=["auto","stack",]"#), "{text}");
+        assert!(compact.contains(r#"modes=["dwindle","stack",]"#), "{text}");
+        assert_eq!(Scenes::parse(&text).unwrap(), scenes);
     }
 
     #[test]

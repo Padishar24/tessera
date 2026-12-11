@@ -23,6 +23,11 @@ impl Modifiers {
         self.0 & other.0 == other.0
     }
 
+    /// Has any of the modifiers of `other`.
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -180,52 +185,64 @@ impl FromStr for KeyCombo {
     type Err = KeyParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut mods = Modifiers::NONE;
-        let mut key: Option<(String, Key)> = None;
+        parse_combo(s, true)
+    }
+}
 
-        // `+` separates parts; a `+` at the end (`win+alt++`) is the plus key.
-        let lower = s.trim().to_lowercase();
-        let (body, trailing_plus) = match lower.strip_suffix("++") {
-            Some(rest) => (rest, true),
-            None => (lower.as_str(), false),
+impl KeyCombo {
+    /// A key of a key mode (`[key_modes.<name>]`): there a key without a
+    /// modifier is fine, e.g. `h` or `shift+h`.
+    pub fn parse_in_mode(s: &str) -> Result<Self, KeyParseError> {
+        parse_combo(s, false)
+    }
+}
+
+fn parse_combo(s: &str, needs_modifier: bool) -> Result<KeyCombo, KeyParseError> {
+    let mut mods = Modifiers::NONE;
+    let mut key: Option<(String, Key)> = None;
+
+    // `+` separates parts; a `+` at the end (`win+alt++`) is the plus key.
+    let lower = s.trim().to_lowercase();
+    let (body, trailing_plus) = match lower.strip_suffix("++") {
+        Some(rest) => (rest, true),
+        None => (lower.as_str(), false),
+    };
+    let mut parts: Vec<&str> = body.split('+').map(str::trim).collect();
+    if trailing_plus {
+        parts.push("+");
+    }
+
+    for part in parts.into_iter().filter(|p| !p.is_empty()) {
+        let modifier = match part {
+            "win" | "super" | "meta" => Some(Modifiers::WIN),
+            "ctrl" | "control" => Some(Modifiers::CTRL),
+            "alt" => Some(Modifiers::ALT),
+            "shift" => Some(Modifiers::SHIFT),
+            _ => None,
         };
-        let mut parts: Vec<&str> = body.split('+').map(str::trim).collect();
-        if trailing_plus {
-            parts.push("+");
-        }
-
-        for part in parts.into_iter().filter(|p| !p.is_empty()) {
-            let modifier = match part {
-                "win" | "super" | "meta" => Some(Modifiers::WIN),
-                "ctrl" | "control" => Some(Modifiers::CTRL),
-                "alt" => Some(Modifiers::ALT),
-                "shift" => Some(Modifiers::SHIFT),
-                _ => None,
-            };
-            match modifier {
-                Some(m) if mods.contains(m) => {
-                    return Err(KeyParseError::DuplicateModifier(part.to_owned()));
+        match modifier {
+            Some(m) if mods.contains(m) => {
+                return Err(KeyParseError::DuplicateModifier(part.to_owned()));
+            }
+            Some(m) => mods = mods | m,
+            None => {
+                if let Some((first, _)) = key {
+                    return Err(KeyParseError::MultipleKeys(first, part.to_owned()));
                 }
-                Some(m) => mods = mods | m,
-                None => {
-                    if let Some((first, _)) = key {
-                        return Err(KeyParseError::MultipleKeys(first, part.to_owned()));
-                    }
-                    key = Some((part.to_owned(), parse_key(part)?));
-                }
+                key = Some((part.to_owned(), parse_key(part)?));
             }
         }
-
-        let (_, key) = key.ok_or(KeyParseError::MissingKey)?;
-        if mods.is_empty() {
-            return Err(KeyParseError::NoModifier);
-        }
-        let combo = KeyCombo { mods, key };
-        if combo == RESERVED_WIN_L || combo == RESERVED_CTRL_ALT_DEL {
-            return Err(KeyParseError::Reserved(combo.to_string()));
-        }
-        Ok(combo)
     }
+
+    let (_, key) = key.ok_or(KeyParseError::MissingKey)?;
+    if needs_modifier && mods.is_empty() {
+        return Err(KeyParseError::NoModifier);
+    }
+    let combo = KeyCombo { mods, key };
+    if combo == RESERVED_WIN_L || combo == RESERVED_CTRL_ALT_DEL {
+        return Err(KeyParseError::Reserved(combo.to_string()));
+    }
+    Ok(combo)
 }
 
 const RESERVED_WIN_L: KeyCombo = KeyCombo {
@@ -380,6 +397,25 @@ mod tests {
 
     fn combo(s: &str) -> KeyCombo {
         s.parse().unwrap()
+    }
+
+    /// Keys of a key mode need no modifier; shortcuts of `[keybindings]` do.
+    #[test]
+    fn keys_of_a_key_mode_need_no_modifier() {
+        let h = KeyCombo::parse_in_mode("h").unwrap();
+        assert_eq!(h.mods, Modifiers::NONE);
+        assert_eq!(
+            KeyCombo::parse_in_mode("shift+h").unwrap().mods,
+            Modifiers::SHIFT
+        );
+        assert_eq!("h".parse::<KeyCombo>(), Err(KeyParseError::NoModifier));
+        assert!(KeyCombo::parse_in_mode("win+l").is_err());
+        assert!(
+            Modifiers::SHIFT
+                .union(Modifiers::ALT)
+                .intersects(Modifiers::ALT)
+        );
+        assert!(!Modifiers::SHIFT.intersects(Modifiers::WIN | Modifiers::ALT));
     }
 
     #[test]

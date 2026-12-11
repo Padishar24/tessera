@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::action::{Action, Direction};
+use crate::action::{Action, DEFAULT_KEY_MODE, Direction};
 use crate::geometry::{Rect, scale_px};
 use crate::keys::KeyCombo;
 use crate::layout::{DEFAULT_LAYOUTS, Layouts};
@@ -22,7 +22,7 @@ pub const DEFAULT_CONFIG: &str = include_str!("../../../config/config.toml");
 
 /// Raw form of `config.toml`, as deserialized.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub general: General,
     pub gaps: Gaps,
@@ -38,12 +38,16 @@ pub struct Config {
     pub privacy: PrivacyConfig,
     /// Key combination → action, e.g. `"win+alt+h" = "focus left"`.
     pub keybindings: BTreeMap<String, String>,
+    /// Key modes, by name: key → action, keys without a modifier allowed,
+    /// e.g. `[key_modes.resize]` with `"h" = "resize shrink"`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub key_modes: BTreeMap<String, BTreeMap<String, String>>,
     pub rules: Vec<RuleConfig>,
     pub scratchpads: Vec<ScratchpadConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct General {
     /// Tile new windows automatically.
     pub auto_tile: bool,
@@ -69,6 +73,9 @@ pub struct General {
     /// narrower or lower than that joins a stack instead. 0: no limit.
     pub min_tile_width: u32,
     pub min_tile_height: u32,
+    /// After a shortcut moved the focus to a window on another monitor, the
+    /// mouse pointer goes to the middle of that window.
+    pub cursor_follows_focus: bool,
 }
 
 impl Default for General {
@@ -84,6 +91,7 @@ impl Default for General {
             miracast_screens: false,
             min_tile_width: 400,
             min_tile_height: 300,
+            cursor_follows_focus: false,
         }
     }
 }
@@ -102,7 +110,7 @@ pub enum WorkspaceMode {
 
 /// Gaps in logical pixels (scaled per monitor by the DPI factor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Gaps {
     /// Between windows within a zone.
     pub inner: u32,
@@ -134,7 +142,7 @@ impl Gaps {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Appearance {
     /// Color the border of the active window (Windows 11).
     pub active_border: bool,
@@ -167,7 +175,7 @@ impl Default for Appearance {
 /// above their zones, date and time. Takes the place of the tab bars above
 /// stacks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TaskBar {
     pub enabled: bool,
     /// Height in logical pixels.
@@ -193,6 +201,19 @@ pub struct TaskBar {
     pub cpu: BarPosition,
     /// Memory in use.
     pub memory: BarPosition,
+    /// Volume of the default playback device: a click mutes it, the mouse
+    /// wheel changes it.
+    pub volume: BarPosition,
+    /// How the computer is connected (wired, Wi-Fi, ...) and whether it
+    /// reaches the internet.
+    pub network: BarPosition,
+    /// What a media player plays: a click plays or pauses.
+    pub media: BarPosition,
+    /// The width of the media module, in logical pixels; a longer title is
+    /// cut off.
+    pub media_width: u32,
+    /// Modules that show the output of a command (`[[taskbar.modules]]`).
+    pub modules: Vec<TaskBarModule>,
     /// A button that opens a menu to lock, sign out, sleep, restart or shut
     /// down.
     pub power_button: BarPosition,
@@ -203,9 +224,50 @@ pub struct TaskBar {
     /// primary monitor; the other task bars leave them out.
     pub indicators_primary_only: bool,
     /// A button at the end of each zone's part of the bar that shows how
-    /// the zone arranges its windows (auto, stack, columns, rows); a click
+    /// the zone arranges its windows (auto, stack, columns, rows, master, centered, dwindle); a click
     /// offers the others.
     pub zone_mode_buttons: bool,
+}
+
+/// A module of the task bar that shows the output of a command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskBarModule {
+    /// The command line, run as the Run dialog would; its first line of
+    /// output is shown. No output: the module is left out.
+    pub command: String,
+    /// Seconds between runs (at least [`TaskBarModule::MIN_INTERVAL`]);
+    /// with `watch`, the wait before the command is started again after it
+    /// ended.
+    pub interval: u32,
+    /// The command keeps running and prints a line for every update; an
+    /// empty line leaves the module out until the next one.
+    pub watch: bool,
+    pub position: BarPosition,
+    /// Command line run by a click on the module; empty: nothing.
+    pub click: String,
+    /// The widest it gets, in logical pixels.
+    pub width: u32,
+}
+
+impl TaskBarModule {
+    /// Shortest interval between runs, in seconds.
+    pub const MIN_INTERVAL: u32 = 2;
+    /// Longest a run may take, in seconds; it is stopped then.
+    pub const MAX_RUN: u32 = 30;
+}
+
+impl Default for TaskBarModule {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            interval: 60,
+            watch: false,
+            position: BarPosition::Right,
+            click: String::new(),
+            width: 200,
+        }
+    }
 }
 
 /// Where an indicator or the power button of the task bar sits.
@@ -242,6 +304,11 @@ impl Default for TaskBar {
             battery: BarPosition::Right,
             cpu: BarPosition::Right,
             memory: BarPosition::Right,
+            volume: BarPosition::Off,
+            network: BarPosition::Off,
+            media: BarPosition::Off,
+            media_width: 240,
+            modules: Vec::new(),
             power_button: BarPosition::Right,
             percentages: true,
             indicators_primary_only: false,
@@ -261,7 +328,7 @@ pub enum DragModifier {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Drag {
     /// Key held while dragging to show zones.
     pub modifier: DragModifier,
@@ -278,7 +345,7 @@ impl Default for Drag {
 /// When the monitors are read after the displays changed (docking, closing
 /// the lid, waking up); see [`crate::display`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Displays {
     /// Quiet time in milliseconds after Windows last reported a change
     /// before the monitors are read.
@@ -304,7 +371,7 @@ impl Default for Displays {
 
 /// What Tessera remembers of the arrangement (see [`crate::placement`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Restore {
     pub memory: Memory,
 }
@@ -323,7 +390,7 @@ pub enum Memory {
 
 /// When scenes marked `auto` are applied by themselves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SceneSettings {
     pub auto_apply: AutoApply,
 }
@@ -343,7 +410,7 @@ pub enum AutoApply {
 /// with where nothing is remembered for it. The first entry whose criteria
 /// all fit applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MonitorConfig {
     /// Model code as in the monitor's identifier, e.g. `DELD12C`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,14 +433,12 @@ impl MonitorConfig {
     /// Does the entry fit a monitor with this model, serial number and
     /// kind? Criteria that are not given fit any monitor.
     pub fn fits(&self, model: Option<&str>, serial: Option<&str>, internal: bool) -> bool {
-        let same = |wanted: &Option<String>, actual: Option<&str>| {
-            wanted
-                .as_deref()
-                .is_none_or(|w| actual.is_some_and(|a| a.eq_ignore_ascii_case(w)))
-        };
-        same(&self.model, model)
-            && same(&self.serial, serial)
-            && self.internal.is_none_or(|i| i == internal)
+        crate::rules::monitor_fits(
+            self.model.as_deref(),
+            self.serial.as_deref(),
+            self.internal,
+            (model, serial, internal),
+        )
     }
 }
 
@@ -441,10 +506,39 @@ pub struct LoadedConfig {
     pub config: Config,
     /// Sorted by key combination.
     pub bindings: Vec<(KeyCombo, Action)>,
+    /// The key modes by lowercase name, each sorted by key combination;
+    /// Escape leaves every one.
+    pub key_modes: BTreeMap<String, Vec<(KeyCombo, Action)>>,
     pub rules: Rules,
     pub scratchpads: Scratchpads,
     pub privacy: Privacy,
     pub layouts: Layouts,
+    /// What was left out because this version does not understand it (e.g.
+    /// options of a newer version), for people to see; the rest is used.
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// The lists whose entries keep what this version understands of them:
+    /// a private window or an indicator with an unknown option is still
+    /// one, and leaving out the option rather makes it fit more windows,
+    /// so that more are hidden rather than fewer.
+    /// Scratchpads keep theirs too: they are known by their place in the
+    /// list (`toggle-scratchpad N`).
+    const KEEP_ENTRIES: &[&str] = &["privacy.windows", "privacy.indicators", "scratchpads"];
+
+    /// Reads `config.toml` as far as this version understands it, e.g. one
+    /// that a newer version wrote: what it does not know is left out (see
+    /// [`crate::lenient`]), one warning each.
+    pub fn from_toml(text: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        crate::lenient::from_str(
+            text,
+            crate::lenient::Policy {
+                keep_on_unknown: Self::KEEP_ENTRIES,
+                keep_on_bad_value: Self::KEEP_ENTRIES,
+            },
+        )
+    }
 }
 
 impl LoadedConfig {
@@ -455,9 +549,20 @@ impl LoadedConfig {
 
     /// `config.toml` and `layouts.toml`.
     pub fn parse_with_layouts(text: &str, layouts: &str) -> Result<Self, ConfigError> {
-        let config: Config = toml::from_str(text)?;
-        let layouts = Layouts::parse(layouts).map_err(|e| ConfigError::Layouts(Box::new(e)))?;
-        Self::validate(config, layouts)
+        let (mut config, mut warnings) = Config::from_toml(text)?;
+        let (layouts, layout_warnings, left_out) =
+            Layouts::parse_with_warnings(layouts).map_err(|e| ConfigError::Layouts(Box::new(e)))?;
+        warnings.extend(
+            layout_warnings
+                .into_iter()
+                .map(|w| format!("layouts.toml: {w}")),
+        );
+        let unusable = config.privacy.leave_out_unusable(&warnings);
+        warnings.extend(unusable);
+        let mut loaded = Self::validate_with(config, layouts, &left_out)?;
+        warnings.append(&mut loaded.warnings);
+        loaded.warnings = warnings;
+        Ok(loaded)
     }
 
     /// The built-in default configuration (guaranteed valid by a test).
@@ -466,7 +571,44 @@ impl LoadedConfig {
     }
 
     pub fn validate(config: Config, layouts: Layouts) -> Result<Self, ConfigError> {
+        Self::validate_with(config, layouts, &[])
+    }
+
+    /// `left_out`: layouts of `layouts.toml` that this version left out
+    /// (see [`Layouts::parse_with_warnings`]); what uses them gets the
+    /// default layout instead.
+    fn validate_with(
+        mut config: Config,
+        layouts: Layouts,
+        left_out: &[String],
+    ) -> Result<Self, ConfigError> {
         let mut errors = Vec::new();
+        // Shortcuts with a key or an action of a newer version are left
+        // out; the rest of the file still counts.
+        let mut warnings = Vec::new();
+
+        let gone = |name: &str| layouts.get(name).is_none() && left_out.iter().any(|l| l == name);
+        if gone(&config.general.default_layout)
+            && let Some(first) = layouts.iter().next()
+        {
+            warnings.push(format!(
+                "general.default_layout: layout `{}` was left out of layouts.toml; `{}` is used",
+                config.general.default_layout, first.name
+            ));
+            config.general.default_layout.clone_from(&first.name);
+        }
+        for (index, monitor) in config.monitors.iter_mut().enumerate() {
+            if !monitor.layout.is_empty() && gone(&monitor.layout) {
+                warnings.push(format!(
+                    "monitors[{}].layout: layout `{}` was left out of layouts.toml; the default \
+                     layout is used",
+                    index + 1,
+                    monitor.layout
+                ));
+                monitor.layout.clear();
+                monitor.zones.clear();
+            }
+        }
 
         if !(0.0..=1.0).contains(&config.appearance.zone_opacity) {
             errors.push("appearance.zone_opacity must be between 0.0 and 1.0".to_owned());
@@ -532,14 +674,14 @@ impl LoadedConfig {
             let combo = match combo_text.parse::<KeyCombo>() {
                 Ok(c) => c,
                 Err(e) => {
-                    errors.push(format!("keybindings `{combo_text}`: {e}"));
+                    warnings.push(format!("keybindings `{combo_text}` left out: {e}"));
                     continue;
                 }
             };
             let action = match action_text.parse::<Action>() {
                 Ok(a) => a,
                 Err(e) => {
-                    errors.push(format!("keybindings `{combo_text}`: {e}"));
+                    warnings.push(format!("keybindings `{combo_text}` left out: {e}"));
                     continue;
                 }
             };
@@ -561,6 +703,16 @@ impl LoadedConfig {
             errors.extend(e);
             Rules::default()
         });
+        if !config.general.workspaces {
+            for (i, rule) in config.rules.iter().enumerate() {
+                if rule.workspace.is_some() {
+                    warnings.push(format!(
+                        "rule {}: `workspace` has no effect while general.workspaces is off",
+                        i + 1
+                    ));
+                }
+            }
+        }
         let scratchpads = Scratchpads::compile(&config.scratchpads).unwrap_or_else(|e| {
             errors.extend(e);
             Scratchpads::default()
@@ -585,7 +737,7 @@ impl LoadedConfig {
                         ));
                     }
                 }
-                Err(e) => errors.push(format!("scratchpad {number}: key `{key}`: {e}")),
+                Err(e) => warnings.push(format!("scratchpad {number}: key `{key}` left out: {e}")),
             }
         }
 
@@ -596,18 +748,114 @@ impl LoadedConfig {
             }
         }
 
+        let key_modes = key_modes(&config.key_modes, &mut errors, &mut warnings);
+        // A shortcut to a key mode that does not exist would do nothing.
+        bindings.retain(|_, (text, action)| match action {
+            Action::KeyMode(name)
+                if *name != DEFAULT_KEY_MODE && !key_modes.contains_key(*name) =>
+            {
+                warnings.push(format!(
+                    "keybindings `{text}` left out: key mode `{name}` is not in [key_modes]"
+                ));
+                false
+            }
+            _ => true,
+        });
+
         if !errors.is_empty() {
             return Err(ConfigError::Invalid(errors));
         }
         Ok(Self {
             bindings: bindings.into_iter().map(|(c, (_, a))| (c, a)).collect(),
+            key_modes,
             rules,
             scratchpads,
             privacy,
             layouts,
             config,
+            warnings,
         })
     }
+}
+
+/// The key modes of `[key_modes]`: names in lowercase, keys parsed (no
+/// modifier needed), Escape bound to leave each. A key or action that does
+/// not parse is left out with a warning, as in `[keybindings]`.
+fn key_modes(
+    modes: &BTreeMap<String, BTreeMap<String, String>>,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, Vec<(KeyCombo, Action)>> {
+    let escape = KeyCombo::parse_in_mode("escape").expect("valid key");
+    let leave = Action::KeyMode(DEFAULT_KEY_MODE);
+    let mut result = BTreeMap::new();
+    for (name, keys) in modes {
+        let entry = format!("key_modes.{name}");
+        let lower = name.to_ascii_lowercase();
+        if lower == DEFAULT_KEY_MODE {
+            errors.push(format!(
+                "{entry}: `{DEFAULT_KEY_MODE}` is the name for leaving a key mode"
+            ));
+            continue;
+        }
+        if lower.is_empty()
+            || !lower
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            errors.push(format!(
+                "{entry}: a name of letters a-z, digits, - and _ is needed"
+            ));
+            continue;
+        }
+        let mut bindings: BTreeMap<KeyCombo, (String, Action)> = BTreeMap::new();
+        for (combo_text, action_text) in keys {
+            let parsed = KeyCombo::parse_in_mode(combo_text)
+                .map_err(|e| e.to_string())
+                .and_then(|combo| {
+                    let action = action_text.parse::<Action>().map_err(|e| e.to_string())?;
+                    Ok((combo, action))
+                });
+            let (combo, action) = match parsed {
+                Ok(pair) => pair,
+                Err(e) => {
+                    warnings.push(format!("{entry} `{combo_text}` left out: {e}"));
+                    continue;
+                }
+            };
+            if combo == escape {
+                warnings.push(format!(
+                    "{entry} `{combo_text}` left out: Escape always leaves the key mode"
+                ));
+                continue;
+            }
+            if let Some((other, _)) = bindings.insert(combo, (combo_text.clone(), action)) {
+                errors.push(format!(
+                    "{entry}: `{other}` and `{combo_text}` are the same key combination"
+                ));
+            }
+        }
+        bindings.insert(escape, ("escape".into(), leave));
+        let bindings: Vec<(KeyCombo, Action)> =
+            bindings.into_iter().map(|(c, (_, a))| (c, a)).collect();
+        if result.insert(lower, bindings).is_some() {
+            errors.push(format!("{entry}: another key mode has the same name"));
+        }
+    }
+    // A key mode may switch to another: that one has to exist.
+    let names: Vec<String> = result.keys().cloned().collect();
+    for (name, bindings) in &mut result {
+        bindings.retain(|(combo, action)| match action {
+            Action::KeyMode(to) if *to != DEFAULT_KEY_MODE && !names.iter().any(|n| n == *to) => {
+                warnings.push(format!(
+                    "key_modes.{name} `{combo}` left out: key mode `{to}` is not in [key_modes]"
+                ));
+                false
+            }
+            _ => true,
+        });
+    }
+    result
 }
 
 /// The keys that workspaces take when they are on (`general.workspaces`),
@@ -781,6 +1029,82 @@ mod tests {
         assert_eq!(errors.len(), 1, "{errors:#?}");
     }
 
+    /// A key mode: plain keys, Escape added to leave it, a shortcut that
+    /// enters it; mistakes left out with a warning or refused.
+    #[test]
+    fn key_modes_are_read() {
+        let text = r#"
+[keybindings]
+"win+alt+r" = "launch"
+"win+alt+s" = "key-mode resize"
+"win+alt+x" = "key-mode nowhere"
+
+[key_modes.Resize]
+"h" = "resize shrink"
+"shift+l" = "resize grow"
+"j" = "key-mode nowhere"
+"escape" = "quit"
+"q" = "fly"
+"#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        let resize = &loaded.key_modes["resize"];
+        let keys: Vec<String> = resize
+            .iter()
+            .map(|(combo, action)| format!("{combo} = {action}"))
+            .collect();
+        assert_eq!(resize.len(), 3, "{keys:?}");
+        assert!(resize.contains(&(
+            KeyCombo::parse_in_mode("escape").unwrap(),
+            Action::KeyMode(DEFAULT_KEY_MODE)
+        )));
+        assert!(resize.contains(&(
+            KeyCombo::parse_in_mode("h").unwrap(),
+            Action::Resize(crate::action::Resize::Shrink)
+        )));
+        let enter = "win+alt+s".parse::<KeyCombo>().unwrap();
+        assert!(
+            loaded
+                .bindings
+                .contains(&(enter, Action::KeyMode("resize")))
+        );
+        let nowhere = "win+alt+x".parse::<KeyCombo>().unwrap();
+        assert!(!loaded.bindings.iter().any(|(c, _)| *c == nowhere));
+        // win+alt+x, "j", "escape" and "q".
+        assert_eq!(loaded.warnings.len(), 4, "{:?}", loaded.warnings);
+
+        let ConfigError::Invalid(errors) =
+            LoadedConfig::parse("[key_modes.default]\n\"h\" = \"quit\"\n").unwrap_err()
+        else {
+            panic!("refused");
+        };
+        assert!(errors[0].contains("leaving a key mode"), "{errors:?}");
+    }
+
+    /// Rules with `workspace` and `monitor`; a workspace without workspaces
+    /// switched on is worth a warning.
+    #[test]
+    fn rules_with_workspace_and_monitor_are_read() {
+        let loaded = LoadedConfig::parse(
+            "[[rules]]\nexe = \"outlook\\\\.exe\"\nworkspace = 3\nmonitor = { internal = true }\n",
+        )
+        .unwrap();
+        assert_eq!(loaded.config.rules[0].workspace, Some(3));
+        assert_eq!(
+            loaded.config.rules[0]
+                .monitor
+                .as_ref()
+                .and_then(|m| m.internal),
+            Some(true)
+        );
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert!(loaded.warnings[0].contains("rule 1"));
+        let on = LoadedConfig::parse(
+            "[general]\nworkspaces = true\n[[rules]]\nexe = \"a\"\nworkspace = 2\n",
+        )
+        .unwrap();
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
+    }
+
     #[test]
     fn empty_file_uses_defaults() {
         let loaded = LoadedConfig::parse("").unwrap();
@@ -804,7 +1128,13 @@ mod tests {
             Color::rgb(255, 128, 0)
         );
         assert_eq!(Color::rgb(255, 128, 0).to_string(), "#ff8000");
-        assert!(LoadedConfig::parse("[appearance]\nactive_border_color = \"red\"\n").is_err());
+        // Not a color: the default, with a warning.
+        let odd = LoadedConfig::parse("[appearance]\nactive_border_color = \"red\"\n").unwrap();
+        assert_eq!(
+            odd.config.appearance.active_border_color,
+            Appearance::default().active_border_color
+        );
+        assert_eq!(odd.warnings.len(), 1, "{:?}", odd.warnings);
     }
 
     #[test]
@@ -907,15 +1237,158 @@ height = 4
         .config;
         assert_eq!(loaded.restore.memory, Memory::Session);
         assert_eq!(loaded.scenes.auto_apply, AutoApply::OnConnect);
-        assert!(LoadedConfig::parse("[scenes]\nauto_apply = \"always\"\n").is_err());
+        let odd = LoadedConfig::parse("[scenes]\nauto_apply = \"always\"\n").unwrap();
+        assert_eq!(odd.config.scenes.auto_apply, AutoApply::NewSetup);
+        assert!(odd.warnings[0].starts_with("`scenes.auto_apply`:"));
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
+    fn scratchpads_keep_their_numbers_with_options_of_a_newer_version() {
+        let text = r#"
+            [[scratchpads]]
+            name = "first"
+            exe = 'a\.exe'
+            dock = "left"
+
+            [[scratchpads]]
+            name = "second"
+            exe = 'b\.exe'
+            key = "win+alt+t"
+        "#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        assert_eq!(loaded.config.scratchpads.len(), 2);
+        let key = "win+alt+t".parse::<KeyCombo>().unwrap();
+        assert_eq!(loaded.bindings, vec![(key, Action::ToggleScratchpad(2))]);
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn layouts_a_version_cannot_draw_are_left_out_and_not_used() {
+        let layouts = format!(
+            "{}\n[[layout]]\nname = \"spiral\"\nspiral = 5\n",
+            DEFAULT_LAYOUTS.replace("\r\n", "\n")
+        );
+        let text = r#"
+            [general]
+            default_layout = "spiral"
+
+            [[monitors]]
+            model = "DELD12C"
+            layout = "spiral"
+            zones = ["stack"]
+        "#;
+        let loaded = LoadedConfig::parse_with_layouts(text, &layouts).unwrap();
+        assert!(loaded.layouts.get("spiral").is_none());
+        let first = loaded.layouts.iter().next().unwrap().name.clone();
+        assert_eq!(loaded.config.general.default_layout, first);
+        assert!(loaded.config.monitors[0].layout.is_empty());
+        assert!(loaded.config.monitors[0].zones.is_empty());
+        // The unknown option, the layout, and the two that used it.
+        assert_eq!(loaded.warnings.len(), 4, "{:#?}", loaded.warnings);
+        // A layout that is wrong in this version too is still an error.
+        let broken = format!("{layouts}\n[[layout]]\nname = \"empty\"\n");
+        assert!(LoadedConfig::parse_with_layouts("", &broken).is_err());
+    }
+
+    #[test]
+    fn private_windows_with_nothing_left_to_recognize_them_by_are_left_out() {
+        let text = r#"
+            [[privacy.windows]]
+            window_id = "x"
+
+            [[privacy.windows]]
+            exe = 'outlook\.exe'
+
+            [[privacy.indicators]]
+            exe = 'zoom\.exe'
+            region = "border"
+        "#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        assert_eq!(loaded.config.privacy.windows.len(), 1);
+        assert!(loaded.config.privacy.indicators.is_empty());
+        assert_eq!(loaded.warnings.len(), 4, "{:#?}", loaded.warnings);
+        // Without anything this version does not know, such an entry is
+        // still an error.
+        assert!(LoadedConfig::parse("[[privacy.windows]]\n").is_err());
+    }
+
+    #[test]
+    fn unknown_options_are_reported_but_the_rest_counts() {
+        let loaded = LoadedConfig::parse("[gaps]\ninnner = 4\nouter = 2\n").unwrap();
+        assert_eq!(loaded.config.gaps.outer, 2);
+        assert_eq!(
+            loaded.warnings,
+            ["`gaps.innner` is not known to this version: ignored"]
+        );
+        // Syntax errors still make the file invalid.
         assert!(matches!(
-            LoadedConfig::parse("[gaps]\ninnner = 4\n"),
+            LoadedConfig::parse("[gaps]\ninner = \n"),
             Err(ConfigError::Syntax(_))
         ));
+    }
+
+    #[test]
+    fn a_file_of_a_newer_version_still_counts() {
+        // (CI checks the files out with CRLF.)
+        let builtin_text = DEFAULT_CONFIG.replace("\r\n", "\n");
+        let text = format!(
+            "{builtin_text}
+[[rules]]
+exe = 'later\\.exe'
+float = true
+monitor = 2
+
+[[rules]]
+exe = 'now\\.exe'
+float = true
+"
+        )
+        .replace("[general]\n", "[general]\nfuture_option = true\n")
+        .replace(
+            "workspace_mode = \"monitor\"",
+            "workspace_mode = \"galaxy\"",
+        )
+        .replace(
+            "[keybindings]\n",
+            "[keybindings]\n\"win+alt+hyper\" = \"quit\"\n\"win+ctrl+alt+y\" = \"teleport\"\n",
+        );
+        let loaded = LoadedConfig::parse(&text).unwrap();
+        let builtin = LoadedConfig::builtin();
+        assert_eq!(loaded.config.general, builtin.config.general);
+        assert_eq!(loaded.rules.len(), builtin.rules.len() + 1);
+        assert_eq!(loaded.bindings, builtin.bindings);
+        assert_eq!(loaded.warnings.len(), 5, "{:#?}", loaded.warnings);
+    }
+
+    #[test]
+    fn task_bar_modules_with_options_of_a_newer_version_are_left_out() {
+        let text = r#"
+            [taskbar]
+            volume = "left"
+
+            [[taskbar.modules]]
+            command = "weather.exe"
+            interval = 600
+
+            [[taskbar.modules]]
+            command = "later.exe"
+            colour = "red"
+
+            [[taskbar.modules]]
+            command = "clock.exe"
+            watch = true
+            position = "left"
+        "#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        let taskbar = &loaded.config.taskbar;
+        assert_eq!(taskbar.volume, BarPosition::Left);
+        assert_eq!(taskbar.network, BarPosition::Off);
+        let commands: Vec<_> = taskbar.modules.iter().map(|m| m.command.as_str()).collect();
+        assert_eq!(commands, ["weather.exe", "clock.exe"]);
+        assert_eq!(taskbar.modules[0].interval, 600);
+        assert_eq!(taskbar.modules[0].width, 200);
+        assert!(taskbar.modules[1].watch);
+        assert_eq!(loaded.warnings.len(), 1, "{:#?}", loaded.warnings);
     }
 
     #[test]
@@ -937,6 +1410,13 @@ height = 4
         let ConfigError::Invalid(errors) = LoadedConfig::parse(text).unwrap_err() else {
             panic!("expected validation errors");
         };
-        assert_eq!(errors.len(), 5, "{errors:#?}");
+        // The unknown key and action are left out with a warning instead.
+        assert_eq!(errors.len(), 3, "{errors:#?}");
+        let without_errors = text
+            .replace("zone_opacity = 1.5", "")
+            .replace("\"alt+win+h\" = \"focus right\"", "")
+            .replace("exe = \"(\"", "exe = \"a\"");
+        let loaded = LoadedConfig::parse(&without_errors).unwrap();
+        assert_eq!(loaded.warnings.len(), 2, "{:#?}", loaded.warnings);
     }
 }

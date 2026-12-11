@@ -170,7 +170,8 @@ impl SettingsApp {
         self.saved = std::fs::read_to_string(&self.config_path)
             .map_err(|e| format!("{}: {e}", self.config_path.display()))
             .and_then(|text| {
-                toml::from_str::<Config>(&text)
+                Config::from_toml(&text)
+                    .map(|(config, _)| config)
                     .map_err(|e| format!("config.toml cannot be read: {e}"))
             });
         if let Ok(config) = &self.saved {
@@ -334,6 +335,16 @@ impl SettingsApp {
                 "On exit, tiled windows get their original size and position back.",
                 |ui| {
                     ui.checkbox(&mut c.general.restore_on_exit, "");
+                },
+            );
+            row(
+                ui,
+                "Pointer follows the focus",
+                "When a shortcut moves the focus to a window on another monitor, the mouse \
+                 pointer goes to the middle of that window, so that the next click or turn \
+                 of the wheel lands there. Clicks leave the pointer alone.",
+                |ui| {
+                    ui.checkbox(&mut c.general.cursor_follows_focus, "");
                 },
             );
             row(
@@ -551,8 +562,8 @@ impl SettingsApp {
                 on,
                 "Zone mode buttons",
                 "A button at the end of each zone's part of the bar that shows how the \
-                 zone arranges its windows (auto, stack, columns, rows); a click offers \
-                 the others.",
+                 zone arranges its windows (auto, stack, columns, rows, master, centered, \
+                 dwindle); a click offers the others.",
                 |ui| {
                     ui.checkbox(&mut c.taskbar.zone_mode_buttons, "");
                 },
@@ -638,21 +649,63 @@ impl SettingsApp {
             row_if(
                 ui,
                 on,
+                "Volume",
+                &format!(
+                    "The volume of the playback device. A click mutes it, the mouse wheel \
+                     changes it, a right-click opens the sound settings.{placed}"
+                ),
+                |ui| position(ui, &mut c.taskbar.volume),
+            );
+            row_if(
+                ui,
+                on,
+                "Network",
+                &format!(
+                    "How the computer is connected (LAN, Wi-Fi, ...), marked without \
+                     internet. A click opens the network settings.{placed}"
+                ),
+                |ui| position(ui, &mut c.taskbar.network),
+            );
+            row_if(
+                ui,
+                on,
+                "Media",
+                &format!(
+                    "What a media player plays. A click plays or pauses, a middle-click \
+                     skips to the next one, a right-click offers more. Modules that show \
+                     a command's output are set in config.toml ([[taskbar.modules]]).\
+                     {placed}"
+                ),
+                |ui| position(ui, &mut c.taskbar.media),
+            );
+            row_if(
+                ui,
+                on,
                 "Power button",
                 "A button that opens a menu to lock, sign out, sleep, restart or shut \
                  down the computer. Right: in the corner after the clock. Left: at the \
                  left edge.",
                 |ui| position(ui, &mut c.taskbar.power_button),
             );
-            let readings = [c.taskbar.battery, c.taskbar.cpu, c.taskbar.memory]
-                .iter()
-                .any(|at| *at != BarPosition::Off);
+            let percentages = [
+                c.taskbar.battery,
+                c.taskbar.cpu,
+                c.taskbar.memory,
+                c.taskbar.volume,
+            ]
+            .iter()
+            .any(|at| *at != BarPosition::Off);
+            let readings = percentages
+                || [c.taskbar.network, c.taskbar.media]
+                    .iter()
+                    .any(|at| *at != BarPosition::Off)
+                || !c.taskbar.modules.is_empty();
             row_if(
                 ui,
-                on && readings,
+                on && percentages,
                 "Percentages",
                 "The readings as numbers. Off: as a picture only, the battery's fill \
-                 and a gauge for processor and memory.",
+                 and a gauge for processor, memory and volume.",
                 |ui| {
                     ui.checkbox(&mut c.taskbar.percentages, "");
                 },
@@ -1022,12 +1075,7 @@ fn monitor_defaults(
                 .selected_text(mode_label(*mode))
                 .width(80.0)
                 .show_ui(ui, |ui| {
-                    for choice in [
-                        ZoneMode::Auto,
-                        ZoneMode::Stack,
-                        ZoneMode::Columns,
-                        ZoneMode::Rows,
-                    ] {
+                    for choice in ZoneMode::ALL {
                         ui.selectable_value(mode, choice, mode_label(choice));
                     }
                 });
@@ -1108,12 +1156,7 @@ fn describe(entry: &MonitorConfig) -> String {
 }
 
 fn mode_label(mode: ZoneMode) -> &'static str {
-    match mode {
-        ZoneMode::Auto => "auto",
-        ZoneMode::Stack => "stack",
-        ZoneMode::Columns => "columns",
-        ZoneMode::Rows => "rows",
-    }
+    mode.name()
 }
 
 fn row(ui: &mut egui::Ui, label: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
