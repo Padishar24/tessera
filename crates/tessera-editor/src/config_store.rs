@@ -20,7 +20,7 @@ pub fn bind(
     replace: Option<&Source>,
 ) -> anyhow::Result<String> {
     let mut doc = parse(text)?;
-    let config: Config = toml::from_str(text).context("config.toml is invalid")?;
+    let (config, _) = Config::from_toml(text).context("config.toml is invalid")?;
     if let Some((_, other)) = Overview::new(&config).find(combo)
         && Some(&other.source) != replace
     {
@@ -115,6 +115,15 @@ pub fn set_options(
         }
     }
     if before.monitors != after.monitors {
+        // They are written anew: entries or options this version left out
+        // (of a newer version) would be lost.
+        let (_, warnings) = Config::from_toml(text)?;
+        if warnings.iter().any(|w| w.starts_with("`monitors")) {
+            bail!(
+                "config.toml has [[monitors]] entries with options that this version of \
+                 Tessera does not know; change them in the file."
+            );
+        }
         set_monitors(&mut doc, &after.monitors)?;
     }
     validated(text, doc, layouts)
@@ -520,7 +529,7 @@ mod tests {
     }
 
     fn config_of(text: &str) -> Config {
-        toml::from_str(text).unwrap()
+        Config::from_toml(text).unwrap().0
     }
 
     #[test]
@@ -706,6 +715,73 @@ mod tests {
         );
         assert!(text.contains("preview = false\r\n"));
         assert!(text.contains("zone_mode_buttons = false\r\nattention = false\r\n"));
+    }
+
+    #[test]
+    fn scratchpad_keys_go_into_the_right_entry_beside_newer_options() {
+        let text = "[[scratchpads]]\nname = \"a\"\nexe = \"a\\\\.exe\"\ndock = \"left\"\n\n\
+                    [[scratchpads]]\nname = \"b\"\nexe = \"b\\\\.exe\"\n";
+        let text = bind(
+            text,
+            DEFAULT_LAYOUTS,
+            combo("win+alt+t"),
+            Action::ToggleScratchpad(2),
+            None,
+        )
+        .unwrap();
+        let second = &text[text.find("name = \"b\"").unwrap()..];
+        assert!(second.contains("key = \"win+alt+t\""), "{text}");
+        assert!(text.contains("dock = \"left\""));
+    }
+
+    #[test]
+    fn what_a_newer_version_wrote_stays_when_saving() {
+        let newer = DEFAULT_CONFIG
+            .replace("\r\n", "\n")
+            .replace("[taskbar]\n", "[taskbar]\nfuture_option = true\n")
+            .replace(
+                "workspace_mode = \"monitor\"",
+                "workspace_mode = \"galaxy\"",
+            )
+            .replace(
+                "[keybindings]\n",
+                "[keybindings]\n\"win+ctrl+alt+y\" = \"teleport\"\n",
+            )
+            + "\n[[monitors]]\nmodel = \"DELD12C\"\nlayout = \"columns-2\"\nrotation = 90\n";
+        let kept = |text: &str| {
+            for line in [
+                "future_option = true",
+                "workspace_mode = \"galaxy\"",
+                "\"win+ctrl+alt+y\" = \"teleport\"",
+                "rotation = 90",
+            ] {
+                assert!(text.contains(line), "`{line}` is gone");
+            }
+        };
+        let before = config_of(&newer);
+        let mut after = before.clone();
+        after.taskbar.preview = false;
+        let text = set_options(&newer, DEFAULT_LAYOUTS, &before, &after).unwrap();
+        kept(&text);
+        assert!(text.contains("preview = false"));
+        let text = bind(
+            &newer,
+            DEFAULT_LAYOUTS,
+            combo("win+ctrl+alt+u"),
+            Action::Quit,
+            None,
+        )
+        .unwrap();
+        kept(&text);
+        // The monitors would be written anew without what this version
+        // does not know: not allowed.
+        assert!(before.monitors.is_empty(), "the entry is left out");
+        let mut monitors = before.clone();
+        monitors.monitors.push(MonitorConfig {
+            internal: Some(true),
+            ..MonitorConfig::default()
+        });
+        assert!(set_options(&newer, DEFAULT_LAYOUTS, &before, &monitors).is_err());
     }
 
     #[test]

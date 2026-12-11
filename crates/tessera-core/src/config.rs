@@ -22,7 +22,7 @@ pub const DEFAULT_CONFIG: &str = include_str!("../../../config/config.toml");
 
 /// Raw form of `config.toml`, as deserialized.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub general: General,
     pub gaps: Gaps,
@@ -43,7 +43,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct General {
     /// Tile new windows automatically.
     pub auto_tile: bool,
@@ -102,7 +102,7 @@ pub enum WorkspaceMode {
 
 /// Gaps in logical pixels (scaled per monitor by the DPI factor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Gaps {
     /// Between windows within a zone.
     pub inner: u32,
@@ -134,7 +134,7 @@ impl Gaps {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Appearance {
     /// Color the border of the active window (Windows 11).
     pub active_border: bool,
@@ -167,7 +167,7 @@ impl Default for Appearance {
 /// above their zones, date and time. Takes the place of the tab bars above
 /// stacks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct TaskBar {
     pub enabled: bool,
     /// Height in logical pixels.
@@ -261,7 +261,7 @@ pub enum DragModifier {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Drag {
     /// Key held while dragging to show zones.
     pub modifier: DragModifier,
@@ -278,7 +278,7 @@ impl Default for Drag {
 /// When the monitors are read after the displays changed (docking, closing
 /// the lid, waking up); see [`crate::display`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Displays {
     /// Quiet time in milliseconds after Windows last reported a change
     /// before the monitors are read.
@@ -304,7 +304,7 @@ impl Default for Displays {
 
 /// What Tessera remembers of the arrangement (see [`crate::placement`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Restore {
     pub memory: Memory,
 }
@@ -323,7 +323,7 @@ pub enum Memory {
 
 /// When scenes marked `auto` are applied by themselves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SceneSettings {
     pub auto_apply: AutoApply,
 }
@@ -343,7 +343,7 @@ pub enum AutoApply {
 /// with where nothing is remembered for it. The first entry whose criteria
 /// all fit applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MonitorConfig {
     /// Model code as in the monitor's identifier, e.g. `DELD12C`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -445,6 +445,32 @@ pub struct LoadedConfig {
     pub scratchpads: Scratchpads,
     pub privacy: Privacy,
     pub layouts: Layouts,
+    /// What was left out because this version does not understand it (e.g.
+    /// options of a newer version), for people to see; the rest is used.
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// The lists whose entries keep what this version understands of them:
+    /// a private window or an indicator with an unknown option is still
+    /// one, and leaving out the option rather makes it fit more windows,
+    /// so that more are hidden rather than fewer.
+    /// Scratchpads keep theirs too: they are known by their place in the
+    /// list (`toggle-scratchpad N`).
+    const KEEP_ENTRIES: &[&str] = &["privacy.windows", "privacy.indicators", "scratchpads"];
+
+    /// Reads `config.toml` as far as this version understands it, e.g. one
+    /// that a newer version wrote: what it does not know is left out (see
+    /// [`crate::lenient`]), one warning each.
+    pub fn from_toml(text: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        crate::lenient::from_str(
+            text,
+            crate::lenient::Policy {
+                keep_on_unknown: Self::KEEP_ENTRIES,
+                keep_on_bad_value: Self::KEEP_ENTRIES,
+            },
+        )
+    }
 }
 
 impl LoadedConfig {
@@ -455,9 +481,20 @@ impl LoadedConfig {
 
     /// `config.toml` and `layouts.toml`.
     pub fn parse_with_layouts(text: &str, layouts: &str) -> Result<Self, ConfigError> {
-        let config: Config = toml::from_str(text)?;
-        let layouts = Layouts::parse(layouts).map_err(|e| ConfigError::Layouts(Box::new(e)))?;
-        Self::validate(config, layouts)
+        let (mut config, mut warnings) = Config::from_toml(text)?;
+        let (layouts, layout_warnings, left_out) =
+            Layouts::parse_with_warnings(layouts).map_err(|e| ConfigError::Layouts(Box::new(e)))?;
+        warnings.extend(
+            layout_warnings
+                .into_iter()
+                .map(|w| format!("layouts.toml: {w}")),
+        );
+        let unusable = config.privacy.leave_out_unusable(&warnings);
+        warnings.extend(unusable);
+        let mut loaded = Self::validate_with(config, layouts, &left_out)?;
+        warnings.append(&mut loaded.warnings);
+        loaded.warnings = warnings;
+        Ok(loaded)
     }
 
     /// The built-in default configuration (guaranteed valid by a test).
@@ -466,7 +503,44 @@ impl LoadedConfig {
     }
 
     pub fn validate(config: Config, layouts: Layouts) -> Result<Self, ConfigError> {
+        Self::validate_with(config, layouts, &[])
+    }
+
+    /// `left_out`: layouts of `layouts.toml` that this version left out
+    /// (see [`Layouts::parse_with_warnings`]); what uses them gets the
+    /// default layout instead.
+    fn validate_with(
+        mut config: Config,
+        layouts: Layouts,
+        left_out: &[String],
+    ) -> Result<Self, ConfigError> {
         let mut errors = Vec::new();
+        // Shortcuts with a key or an action of a newer version are left
+        // out; the rest of the file still counts.
+        let mut warnings = Vec::new();
+
+        let gone = |name: &str| layouts.get(name).is_none() && left_out.iter().any(|l| l == name);
+        if gone(&config.general.default_layout)
+            && let Some(first) = layouts.iter().next()
+        {
+            warnings.push(format!(
+                "general.default_layout: layout `{}` was left out of layouts.toml; `{}` is used",
+                config.general.default_layout, first.name
+            ));
+            config.general.default_layout.clone_from(&first.name);
+        }
+        for (index, monitor) in config.monitors.iter_mut().enumerate() {
+            if !monitor.layout.is_empty() && gone(&monitor.layout) {
+                warnings.push(format!(
+                    "monitors[{}].layout: layout `{}` was left out of layouts.toml; the default \
+                     layout is used",
+                    index + 1,
+                    monitor.layout
+                ));
+                monitor.layout.clear();
+                monitor.zones.clear();
+            }
+        }
 
         if !(0.0..=1.0).contains(&config.appearance.zone_opacity) {
             errors.push("appearance.zone_opacity must be between 0.0 and 1.0".to_owned());
@@ -532,14 +606,14 @@ impl LoadedConfig {
             let combo = match combo_text.parse::<KeyCombo>() {
                 Ok(c) => c,
                 Err(e) => {
-                    errors.push(format!("keybindings `{combo_text}`: {e}"));
+                    warnings.push(format!("keybindings `{combo_text}` left out: {e}"));
                     continue;
                 }
             };
             let action = match action_text.parse::<Action>() {
                 Ok(a) => a,
                 Err(e) => {
-                    errors.push(format!("keybindings `{combo_text}`: {e}"));
+                    warnings.push(format!("keybindings `{combo_text}` left out: {e}"));
                     continue;
                 }
             };
@@ -585,7 +659,7 @@ impl LoadedConfig {
                         ));
                     }
                 }
-                Err(e) => errors.push(format!("scratchpad {number}: key `{key}`: {e}")),
+                Err(e) => warnings.push(format!("scratchpad {number}: key `{key}` left out: {e}")),
             }
         }
 
@@ -606,6 +680,7 @@ impl LoadedConfig {
             privacy,
             layouts,
             config,
+            warnings,
         })
     }
 }
@@ -804,7 +879,13 @@ mod tests {
             Color::rgb(255, 128, 0)
         );
         assert_eq!(Color::rgb(255, 128, 0).to_string(), "#ff8000");
-        assert!(LoadedConfig::parse("[appearance]\nactive_border_color = \"red\"\n").is_err());
+        // Not a color: the default, with a warning.
+        let odd = LoadedConfig::parse("[appearance]\nactive_border_color = \"red\"\n").unwrap();
+        assert_eq!(
+            odd.config.appearance.active_border_color,
+            Appearance::default().active_border_color
+        );
+        assert_eq!(odd.warnings.len(), 1, "{:?}", odd.warnings);
     }
 
     #[test]
@@ -907,15 +988,127 @@ height = 4
         .config;
         assert_eq!(loaded.restore.memory, Memory::Session);
         assert_eq!(loaded.scenes.auto_apply, AutoApply::OnConnect);
-        assert!(LoadedConfig::parse("[scenes]\nauto_apply = \"always\"\n").is_err());
+        let odd = LoadedConfig::parse("[scenes]\nauto_apply = \"always\"\n").unwrap();
+        assert_eq!(odd.config.scenes.auto_apply, AutoApply::NewSetup);
+        assert!(odd.warnings[0].starts_with("`scenes.auto_apply`:"));
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
+    fn scratchpads_keep_their_numbers_with_options_of_a_newer_version() {
+        let text = r#"
+            [[scratchpads]]
+            name = "first"
+            exe = 'a\.exe'
+            dock = "left"
+
+            [[scratchpads]]
+            name = "second"
+            exe = 'b\.exe'
+            key = "win+alt+t"
+        "#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        assert_eq!(loaded.config.scratchpads.len(), 2);
+        let key = "win+alt+t".parse::<KeyCombo>().unwrap();
+        assert_eq!(loaded.bindings, vec![(key, Action::ToggleScratchpad(2))]);
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn layouts_a_version_cannot_draw_are_left_out_and_not_used() {
+        let layouts = format!(
+            "{}\n[[layout]]\nname = \"spiral\"\nspiral = 5\n",
+            DEFAULT_LAYOUTS.replace("\r\n", "\n")
+        );
+        let text = r#"
+            [general]
+            default_layout = "spiral"
+
+            [[monitors]]
+            model = "DELD12C"
+            layout = "spiral"
+            zones = ["stack"]
+        "#;
+        let loaded = LoadedConfig::parse_with_layouts(text, &layouts).unwrap();
+        assert!(loaded.layouts.get("spiral").is_none());
+        let first = loaded.layouts.iter().next().unwrap().name.clone();
+        assert_eq!(loaded.config.general.default_layout, first);
+        assert!(loaded.config.monitors[0].layout.is_empty());
+        assert!(loaded.config.monitors[0].zones.is_empty());
+        // The unknown option, the layout, and the two that used it.
+        assert_eq!(loaded.warnings.len(), 4, "{:#?}", loaded.warnings);
+        // A layout that is wrong in this version too is still an error.
+        let broken = format!("{layouts}\n[[layout]]\nname = \"empty\"\n");
+        assert!(LoadedConfig::parse_with_layouts("", &broken).is_err());
+    }
+
+    #[test]
+    fn private_windows_with_nothing_left_to_recognize_them_by_are_left_out() {
+        let text = r#"
+            [[privacy.windows]]
+            window_id = "x"
+
+            [[privacy.windows]]
+            exe = 'outlook\.exe'
+
+            [[privacy.indicators]]
+            exe = 'zoom\.exe'
+            region = "border"
+        "#;
+        let loaded = LoadedConfig::parse(text).unwrap();
+        assert_eq!(loaded.config.privacy.windows.len(), 1);
+        assert!(loaded.config.privacy.indicators.is_empty());
+        assert_eq!(loaded.warnings.len(), 4, "{:#?}", loaded.warnings);
+        // Without anything this version does not know, such an entry is
+        // still an error.
+        assert!(LoadedConfig::parse("[[privacy.windows]]\n").is_err());
+    }
+
+    #[test]
+    fn unknown_options_are_reported_but_the_rest_counts() {
+        let loaded = LoadedConfig::parse("[gaps]\ninnner = 4\nouter = 2\n").unwrap();
+        assert_eq!(loaded.config.gaps.outer, 2);
+        assert_eq!(
+            loaded.warnings,
+            ["`gaps.innner` is not known to this version: ignored"]
+        );
+        // Syntax errors still make the file invalid.
         assert!(matches!(
-            LoadedConfig::parse("[gaps]\ninnner = 4\n"),
+            LoadedConfig::parse("[gaps]\ninner = \n"),
             Err(ConfigError::Syntax(_))
         ));
+    }
+
+    #[test]
+    fn a_file_of_a_newer_version_still_counts() {
+        // (CI checks the files out with CRLF.)
+        let builtin_text = DEFAULT_CONFIG.replace("\r\n", "\n");
+        let text = format!(
+            "{builtin_text}
+[[rules]]
+exe = 'later\\.exe'
+float = true
+monitor = 2
+
+[[rules]]
+exe = 'now\\.exe'
+float = true
+"
+        )
+        .replace("[general]\n", "[general]\nfuture_option = true\n")
+        .replace(
+            "workspace_mode = \"monitor\"",
+            "workspace_mode = \"galaxy\"",
+        )
+        .replace(
+            "[keybindings]\n",
+            "[keybindings]\n\"win+alt+hyper\" = \"quit\"\n\"win+ctrl+alt+y\" = \"teleport\"\n",
+        );
+        let loaded = LoadedConfig::parse(&text).unwrap();
+        let builtin = LoadedConfig::builtin();
+        assert_eq!(loaded.config.general, builtin.config.general);
+        assert_eq!(loaded.rules.len(), builtin.rules.len() + 1);
+        assert_eq!(loaded.bindings, builtin.bindings);
+        assert_eq!(loaded.warnings.len(), 5, "{:#?}", loaded.warnings);
     }
 
     #[test]
@@ -937,6 +1130,13 @@ height = 4
         let ConfigError::Invalid(errors) = LoadedConfig::parse(text).unwrap_err() else {
             panic!("expected validation errors");
         };
-        assert_eq!(errors.len(), 5, "{errors:#?}");
+        // The unknown key and action are left out with a warning instead.
+        assert_eq!(errors.len(), 3, "{errors:#?}");
+        let without_errors = text
+            .replace("zone_opacity = 1.5", "")
+            .replace("\"alt+win+h\" = \"focus right\"", "")
+            .replace("exe = \"(\"", "exe = \"a\"");
+        let loaded = LoadedConfig::parse(&without_errors).unwrap();
+        assert_eq!(loaded.warnings.len(), 2, "{:#?}", loaded.warnings);
     }
 }

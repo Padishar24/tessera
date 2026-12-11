@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 /// contained. All patterns are case-insensitive regular
 /// expressions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuleConfig {
     pub exe: Option<String>,
     pub class: Option<String>,

@@ -170,7 +170,8 @@ impl SettingsApp {
         self.saved = std::fs::read_to_string(&self.config_path)
             .map_err(|e| format!("{}: {e}", self.config_path.display()))
             .and_then(|text| {
-                toml::from_str::<Config>(&text)
+                Config::from_toml(&text)
+                    .map(|(config, _)| config)
                     .map_err(|e| format!("config.toml cannot be read: {e}"))
             });
         if let Ok(config) = &self.saved {

@@ -105,8 +105,8 @@ impl ShortcutsApp {
         self.modified = file_modified(&self.config_path);
         match std::fs::read_to_string(&self.config_path) {
             Ok(text) => {
-                self.overview = toml::from_str::<Config>(&text)
-                    .map(|config| Overview::new(&config))
+                self.overview = Config::from_toml(&text)
+                    .map(|(config, _)| Overview::new(&config))
                     .map_err(|e| format!("config.toml cannot be read: {e}"));
                 self.text = text;
             }

@@ -12,7 +12,7 @@ pub const MAX_SCRATCHPADS: usize = 99;
 
 /// Scratchpad as written in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ScratchpadConfig {
     /// Name for messages and logs.
     pub name: String,

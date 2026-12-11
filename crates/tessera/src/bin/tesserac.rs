@@ -368,7 +368,17 @@ fn check_config(path: Option<PathBuf>) -> ExitCode {
 
     match result {
         Ok(loaded) => {
-            println!("{}: OK", path.display());
+            if loaded.warnings.is_empty() {
+                println!("{}: OK", path.display());
+            } else {
+                println!(
+                    "{}: OK, but this version does not understand everything (left out):",
+                    path.display()
+                );
+                for warning in &loaded.warnings {
+                    println!("  {warning}");
+                }
+            }
             println!("{} layouts:", loaded.layouts.len());
             for layout in loaded.layouts.iter() {
                 println!("  {:<28} {} zones", layout.name, layout.zone_count());

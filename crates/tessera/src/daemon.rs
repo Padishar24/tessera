@@ -88,6 +88,9 @@ struct Daemon {
     timers: Timers,
     /// Last error reported by the automatic reload (don't report it twice).
     last_reload_error: Option<String>,
+    /// What of the configuration was left out, as last reported (don't
+    /// report the same again).
+    reported_warnings: Vec<String>,
     _watcher: Option<ConfigWatcher>,
     _hooks: EventHooks,
     _desktop_listener: Option<DesktopListener>,
@@ -212,6 +215,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         hotkeys,
         timers: window.timers(),
         last_reload_error: None,
+        reported_warnings: Vec::new(),
         _watcher: watcher,
         _hooks: EventHooks::install(waker)?,
         _desktop_listener: desktop_listener,
@@ -221,6 +225,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         displays: DisplayWatcher::default(),
     };
     daemon.apply_bindings();
+    daemon.report_warnings();
     daemon
         .wm
         .init_launcher(waker, paths::launcher_file_for(&daemon.config_path));
@@ -709,6 +714,7 @@ impl Daemon {
 
     fn reload_config(&mut self) -> anyhow::Result<()> {
         self.wm.config = load_config(&self.config_path)?;
+        self.report_warnings();
         self.apply_bindings();
         self.displays.set_timing(self.wm.config.config.displays);
         // A Miracast screen arranged or left alone because of a setting is
@@ -725,6 +731,44 @@ impl Daemon {
             "Configuration reloaded"
         );
         Ok(())
+    }
+
+    /// Logs what of the configuration was left out because this version
+    /// does not understand it (e.g. options of a newer version) and tells
+    /// the user without a blocking dialog, unless it was the same last time.
+    fn report_warnings(&mut self) {
+        let warnings = &self.wm.config.warnings;
+        for warning in warnings {
+            tracing::warn!("Configuration: {warning}");
+        }
+        if warnings.is_empty() || *warnings == self.reported_warnings {
+            self.reported_warnings.clone_from(warnings);
+            return;
+        }
+        const SHOWN: usize = 12;
+        let mut list: Vec<String> = warnings
+            .iter()
+            .take(SHOWN)
+            .map(|w| format!("• {w}"))
+            .collect();
+        if warnings.len() > SHOWN {
+            list.push(format!(
+                "… and {} more (see the log)",
+                warnings.len() - SHOWN
+            ));
+        }
+        shell::message_box_async(
+            TITLE,
+            &format!(
+                "This version of Tessera does not understand everything in {} \
+                 (it may come from a newer version). Left out:\n\n{}\n\n\
+                 Everything else is in use.",
+                self.config_path.display(),
+                list.join("\n")
+            ),
+            MessageKind::Warning,
+        );
+        self.reported_warnings.clone_from(warnings);
     }
 
     /// Automatic reload after saving. Errors are reported without a blocking

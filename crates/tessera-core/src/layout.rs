@@ -33,7 +33,7 @@ pub enum Template {
 
 /// Recursive split. Without `sizes` the node is a zone.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SplitSpec {
     pub orientation: Option<Orientation>,
     /// Relative sizes of the parts, e.g. `[2, 1]`.
@@ -44,7 +44,6 @@ pub struct SplitSpec {
 
 /// A `[[layout]]` entry. Exactly one of `template`, `split`, `canvas`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LayoutConfig {
     pub name: String,
     pub template: Option<Template>,
@@ -56,7 +55,7 @@ pub struct LayoutConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct LayoutsFile {
     pub layout: Vec<LayoutConfig>,
 }
@@ -269,8 +268,47 @@ pub struct Layouts(Vec<Layout>);
 
 impl Layouts {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let file: LayoutsFile = toml::from_str(text)?;
-        Self::validate(file)
+        Self::parse_with_warnings(text).map(|(layouts, _, _)| layouts)
+    }
+
+    /// Like [`Self::parse`], with what was left out because this version
+    /// does not understand it (see [`crate::lenient`]): unknown options of
+    /// a layout, or a layout with a value this version cannot read.
+    ///
+    /// Also returns the names of the layouts left out: those this version
+    /// cannot draw without what it does not understand (e.g. one defined by
+    /// a shape of a newer version).
+    pub fn parse_with_warnings(
+        text: &str,
+    ) -> Result<(Self, Vec<String>, Vec<String>), ConfigError> {
+        let (mut file, mut warnings): (LayoutsFile, _) = crate::lenient::from_str(
+            text,
+            crate::lenient::Policy {
+                keep_on_unknown: &["layout"],
+                keep_on_bad_value: &["layout"],
+            },
+        )?;
+        let mut left_out = Vec::new();
+        for index in crate::lenient::touched(&warnings, "layout")
+            .into_iter()
+            .rev()
+        {
+            let Some(entry) = file.layout.get(index) else {
+                continue;
+            };
+            let alone = LayoutsFile {
+                layout: vec![entry.clone()],
+            };
+            if Self::validate(alone).is_err() {
+                let entry = file.layout.remove(index);
+                let name = entry.name.trim().to_owned();
+                warnings.push(format!(
+                    "layout `{name}` left out: this version cannot draw it without that"
+                ));
+                left_out.push(name);
+            }
+        }
+        Ok((Self::validate(file)?, warnings, left_out))
     }
 
     pub fn builtin() -> Self {

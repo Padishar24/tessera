@@ -99,6 +99,17 @@ Windows you maximize yourself stay maximized and return to their tile when resto
   nested split (`split`), or as free rectangles in percent (`canvas`).
 - Both files are **reloaded automatically** when you save them. If there is an error, the
   previous configuration stays active and a message appears.
+- **Files of a newer version** still work: what this version does not understand is left out
+  with a message, and everything else is used. That is an option or a section it does not
+  know, a value it cannot read (the option keeps its default), and a shortcut with an action
+  or key it does not know. A `[[rules]]` or `[[monitors]]` entry with such an option is left
+  out as a whole, since without it the entry could mean something else (e.g. a rule that
+  matches more windows). Scratchpads keep their place (`toggle-scratchpad N` counts them), and
+  private windows and indicators under `[privacy]` only lose the option, so that rather more
+  windows are hidden; one with nothing left to recognize its windows by is left out. In
+  `layouts.toml`, a layout this version cannot draw is left out, and what uses it gets the
+  default layout. The settings window keeps what it does not understand when it saves.
+  `tesserac check-config` lists what is left out. Syntax errors still make the file invalid.
 - **Tray menu → Settings** (or `tessera settings`, action `open-settings`) changes the general
   options in a window: tiling, default layout, gaps, colors, the task bar, the drag key,
   what happens when monitors come and go, and the layout each monitor starts with.
