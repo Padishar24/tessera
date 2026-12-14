@@ -682,7 +682,7 @@ mod tests {
             ],
         );
         store.remember(&setup_key([r"\\.\DISPLAY3", "wide"]), vec![]);
-        store.drop_entries(|m| m.starts_with(r"\\.\"));
+        store.drop_entries(crate::monitor_id::is_stand_in);
         store.forget_desktop("x");
         assert_eq!(store.setups.len(), 1);
         assert_eq!(store.setups[0].workspaces.len(), 1);

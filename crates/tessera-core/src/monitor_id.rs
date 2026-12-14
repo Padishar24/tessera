@@ -361,6 +361,31 @@ impl<'a> MonitorKey<'a> {
     }
 }
 
+/// Does the identifier only stand in for a monitor that is not identified
+/// yet? On Windows that is a GDI name (`\\.\DISPLAY2`), which goes to
+/// whichever monitor Windows enumerates first; on Linux a bare connector
+/// name (`DP-1`, `eDP-1`, `HDMI-A-2`), which belongs to the port, not to
+/// the monitor (see [`linux_id`]). What is remembered under such an
+/// identifier tells nothing about a particular monitor.
+pub fn is_stand_in(id: &str) -> bool {
+    id.starts_with(r"\\.\") || is_connector_name(id)
+}
+
+/// A DRM connector name: letters, optionally further `-`-separated parts,
+/// and a number at the end (`DP-1`, `eDP-1`, `HDMI-A-2`, `HEADLESS-1`).
+fn is_connector_name(id: &str) -> bool {
+    let Some((name, number)) = id.rsplit_once('-') else {
+        return false;
+    };
+    let mut parts = name.split('-');
+    !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && parts.next().is_some_and(|first| {
+            !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphabetic())
+        })
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Model code contained in a monitor device path
 /// (`\\?\DISPLAY#<model>#...`) or a [`serial_id`], or the model key of a
 /// Linux identifier (see [`linux_id`]); `None` for GDI names, connector
@@ -418,6 +443,25 @@ pub fn match_monitors(stored: &[MonitorKey<'_>], live: &[MonitorKey<'_>]) -> Vec
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gdi_names_and_connector_names_stand_in() {
+        assert!(is_stand_in(r"\\.\DISPLAY2"));
+        for connector in ["DP-1", "eDP-1", "HDMI-A-2", "HEADLESS-1", "DSI-1"] {
+            assert!(is_stand_in(connector), "{connector}");
+        }
+        for id in [
+            r"\\?\DISPLAY#DELD12C#4&3157e5c&2&UID8263#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            "DISPLAY#DELD12C#GSR6KK3",
+            "OUTPUT#Dell Inc. DELL U2720Q#ABC123",
+            "OUTPUT#Dell Inc. DELL U2720Q##DP-1",
+            "wide",
+            "DP-",
+            "-1",
+        ] {
+            assert!(!is_stand_in(id), "{id}");
+        }
+    }
+
     use super::*;
 
     const S3422_DOCK_A: &str =

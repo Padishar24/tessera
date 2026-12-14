@@ -12,7 +12,7 @@
 //! for sharp drawing get it from `river::output_scale`.
 
 use tessera_core::geometry::Rect;
-use tessera_core::monitor_id::{MonitorKey, RegisteredMonitor};
+use tessera_core::monitor_id::{LinuxOutput, MonitorKey, RegisteredMonitor, linux_ids};
 
 use crate::river::{self, model::OutputSnapshot};
 use crate::window::Window;
@@ -26,7 +26,8 @@ pub struct MonitorHandle(pub u32);
 pub struct Monitor {
     pub handle: MonitorHandle,
     /// Identifies the physical monitor: by the serial number of its EDID, or
-    /// else by make, model and connector.
+    /// else by make, model and connector (see
+    /// `tessera_core::monitor_id::linux_id`).
     pub id: String,
     /// Not known on Linux.
     pub path: Option<String>,
@@ -70,50 +71,61 @@ pub fn enumerate() -> Vec<Monitor> {
 /// Linux; it is ignored.
 pub fn enumerate_with(_registry: &[RegisteredMonitor]) -> Vec<Monitor> {
     let (outputs, primary) = river::read(|m| (m.outputs(), m.primary_output()));
-    outputs
-        .iter()
-        .map(|o| describe(o, primary == Some(o.id)))
-        .collect()
+    describe_all(&outputs, primary)
 }
 
-/// The monitor for one of river's outputs.
-fn describe(output: &OutputSnapshot, primary: bool) -> Monitor {
-    let device = output
-        .connector
-        .clone()
-        .unwrap_or_else(|| format!("output-{}", output.id));
-    let model = match (&output.make, &output.model) {
-        (Some(make), Some(model)) => Some(format!("{make} {model}")),
-        (Some(one), None) | (None, Some(one)) => Some(one.clone()),
-        (None, None) => None,
-    };
-    let id = match (&output.serial, &model) {
-        (Some(serial), _) => serial.clone(),
-        (None, Some(model)) => format!("{model} {device}"),
-        (None, None) => device.clone(),
-    };
-    let name = model
-        .clone()
-        .or_else(|| output.description.clone())
-        .unwrap_or_else(|| device.clone());
-    let internal = ["eDP", "LVDS", "DSI"]
+/// The monitors for river's outputs; identifiers as
+/// [`tessera_core::monitor_id::linux_ids`] makes them (by EDID serial number,
+/// else make, model and connector, else the bare connector).
+fn describe_all(outputs: &[OutputSnapshot], primary: Option<u32>) -> Vec<Monitor> {
+    let devices: Vec<String> = outputs
         .iter()
-        .any(|prefix| device.starts_with(prefix));
-    Monitor {
-        handle: MonitorHandle(output.id),
-        id,
-        path: None,
-        name,
-        model,
-        device,
-        rect: output.rect,
-        work_area: output.work_area,
-        dpi: 96,
-        primary,
-        internal,
-        cast: false,
-        cast_only: false,
-    }
+        .map(|o| {
+            o.connector
+                .clone()
+                .unwrap_or_else(|| format!("output-{}", o.id))
+        })
+        .collect();
+    let keys: Vec<LinuxOutput<'_>> = outputs
+        .iter()
+        .zip(&devices)
+        .map(|(o, device)| LinuxOutput {
+            make: o.make.as_deref().unwrap_or(""),
+            model: o.model.as_deref().unwrap_or(""),
+            serial: o.serial.as_deref().unwrap_or(""),
+            connector: device,
+        })
+        .collect();
+    let ids = linux_ids(&keys);
+    outputs
+        .iter()
+        .zip(devices)
+        .zip(ids)
+        .map(|((output, device), (id, model))| {
+            let name = model
+                .clone()
+                .or_else(|| output.description.clone())
+                .unwrap_or_else(|| device.clone());
+            let internal = ["eDP", "LVDS", "DSI"]
+                .iter()
+                .any(|prefix| device.starts_with(prefix));
+            Monitor {
+                handle: MonitorHandle(output.id),
+                id,
+                path: None,
+                name,
+                model,
+                device,
+                rect: output.rect,
+                work_area: output.work_area,
+                dpi: 96,
+                primary: primary == Some(output.id),
+                internal,
+                cast: false,
+                cast_only: false,
+            }
+        })
+        .collect()
 }
 
 /// The monitors Windows remembers in its registry; there is no such record
@@ -147,9 +159,9 @@ mod tests {
 
     #[test]
     fn identified_by_serial_named_by_make_and_model() {
-        let m = describe(&output(), true);
+        let m = &describe_all(&[output()], Some(3))[0];
         assert_eq!(m.handle, MonitorHandle(3));
-        assert_eq!(m.id, "ABC123");
+        assert_eq!(m.id, "OUTPUT#Dell Inc. DELL U2720Q#ABC123");
         assert_eq!(m.model.as_deref(), Some("Dell Inc. DELL U2720Q"));
         assert_eq!(m.name, "Dell Inc. DELL U2720Q");
         assert_eq!(m.device, "DP-1");
@@ -160,29 +172,26 @@ mod tests {
 
     #[test]
     fn without_serial_the_connector_completes_the_id() {
-        let m = describe(
-            &OutputSnapshot {
-                serial: None,
-                ..output()
-            },
-            false,
-        );
-        assert_eq!(m.id, "Dell Inc. DELL U2720Q DP-1");
+        let o = OutputSnapshot {
+            serial: None,
+            ..output()
+        };
+        let m = &describe_all(&[o], None)[0];
+        assert_eq!(m.id, "OUTPUT#Dell Inc. DELL U2720Q##DP-1");
+        assert!(!m.primary);
     }
 
     #[test]
     fn unknown_monitor_is_its_connector_and_laptop_panels_are_internal() {
-        let m = describe(
-            &OutputSnapshot {
-                connector: Some("eDP-1".into()),
-                description: None,
-                make: None,
-                model: None,
-                serial: None,
-                ..output()
-            },
-            false,
-        );
+        let o = OutputSnapshot {
+            connector: Some("eDP-1".into()),
+            description: None,
+            make: None,
+            model: None,
+            serial: None,
+            ..output()
+        };
+        let m = &describe_all(&[o], None)[0];
         assert_eq!((m.id.as_str(), m.name.as_str()), ("eDP-1", "eDP-1"));
         assert!(m.internal && !m.is_identified());
     }

@@ -32,7 +32,7 @@ use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
 use tessera_core::keys::Modifiers;
 use tessera_core::monitor_id::{
-    MonitorKey, RegisteredMonitor, current_id, match_monitors, model_of, refers_to, serial_of,
+    self, MonitorKey, RegisteredMonitor, current_id, match_monitors, model_of, refers_to, serial_of,
 };
 use tessera_core::nav;
 use tessera_core::parked::Parked;
@@ -849,10 +849,10 @@ impl Wm {
     /// Takes over what the last runs remembered (before the windows are
     /// inserted).
     pub fn restore_placement(&mut self, mut store: PlacementStore) {
-        // Saved under a GDI name that stood in for a monitor: those names
-        // go to whichever monitor Windows enumerates first, so they tell
-        // nothing about which one it was.
-        store.drop_entries(|monitor| monitor.starts_with(r"\\.\"));
+        // Saved under a name that stood in for a monitor (a GDI name on
+        // Windows, a connector name on Linux): it tells nothing about which
+        // monitor it was.
+        store.drop_entries(monitor_id::is_stand_in);
         self.space_reserve = std::mem::take(&mut store.spaces);
         self.store = store;
         self.adopt_saved();
@@ -2555,8 +2555,8 @@ impl Wm {
                 }
             }
             // What is remembered under the identifier follows it, unless
-            // one of the two is a GDI name that only stands in for it.
-            let stand_in = |id: &str| id.starts_with(r"\\.\");
+            // one of the two only stands in for it (GDI or connector name).
+            let stand_in = monitor_id::is_stand_in;
             if !stand_in(&from) && !stand_in(&to) {
                 self.store.rename_monitor(&from, &to);
                 for w in self
