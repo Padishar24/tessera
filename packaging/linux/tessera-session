@@ -29,4 +29,14 @@ if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && [ -r "$cosmic_xkb" ]; then
     [ -n "$options" ] && export XKB_DEFAULT_OPTIONS="$options"
 fi
 
+# The SSH agent of the keyring (gcr-ssh-agent, which has the keys), as
+# COSMIC's start-cosmic picks it, unless one is set already; for systemd's
+# user services too.
+if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/gcr/ssh" ]; then
+    export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/gcr/ssh"
+fi
+if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+    systemctl --user import-environment SSH_AUTH_SOCK 2>/dev/null
+fi
+
 exec "$PREFIX/bin/river" "$@"
