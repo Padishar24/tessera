@@ -26,21 +26,35 @@
 //! has announced a seat. [`on_key`] installs the handler that hears presses
 //! and releases, on the main thread, right before the manage sequence river
 //! starts for them, so the daemon's reaction lands in that same sequence.
+//!
+//! # Tessera's surfaces
+//!
+//! [`surface::Surface`] is the overlay, launcher, hint badge or tab bar
+//! under river (see there). Input to a surface is translated by the
+//! connection and handed to the surface's handler here, on the main thread
+//! after the dispatch; key repeat is done here too, with a deadline the
+//! message loop waits for ([`repeat_timeout`], [`fire_repeats`]).
+//! [`clipboard_text`] reads the clipboard for the launcher.
 
 mod conn;
 pub mod model;
 mod protocols;
+pub mod surface;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::io::Read;
 use std::os::fd::BorrowedFd;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use rustix::event::{PollFd, PollFlags};
 
 use crate::events;
-use conn::Conn;
+use conn::{Conn, SurfaceInput};
 use model::{Input, Model};
+use surface::{Handler, SurfaceEvent};
 
 pub use model::BindingId;
 pub use model::modifiers;
@@ -48,6 +62,18 @@ pub use model::modifiers;
 /// How often the daemon may react to its own reactions within one manage
 /// sequence (it focuses a window, hears `Foreground`, …).
 const MAX_ROUNDS: usize = 4;
+
+/// How long [`clipboard_text`] waits for the clipboard's owner.
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A key held on a surface that repeats.
+struct Repeating {
+    surface: u32,
+    event: SurfaceEvent,
+    code: u32,
+    next: Instant,
+    interval: Duration,
+}
 
 /// A key binding was pressed or released.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +91,9 @@ thread_local! {
     /// daemon.
     static OPEN_MANAGE: Cell<bool> = const { Cell::new(false) };
     static KEY_HANDLER: RefCell<Option<KeyHandler>> = const { RefCell::new(None) };
+    /// The input handlers of Tessera's surfaces.
+    static HANDLERS: RefCell<HashMap<u32, Rc<RefCell<Handler>>>> = RefCell::new(HashMap::new());
+    static REPEAT: RefCell<Option<Repeating>> = const { RefCell::new(None) };
 }
 
 /// Changes the model; the events this causes go to the daemon's queue.
@@ -145,6 +174,7 @@ pub(crate) fn process(after_message: &mut dyn FnMut()) -> anyhow::Result<()> {
     }
     loop {
         let inputs = with_conn(Conn::take_inputs).unwrap_or_default();
+        deliver_surface_inputs();
         if inputs.is_empty() {
             break;
         }
@@ -231,6 +261,137 @@ fn deliver_keys() {
             *h = Some(handler);
         }
     });
+}
+
+/// Installs the input handler of surface `id`.
+fn set_handler(id: u32, handler: Handler) {
+    HANDLERS.with_borrow_mut(|h| h.insert(id, Rc::new(RefCell::new(handler))));
+}
+
+/// A surface was dropped: its handler, its state in the model and its
+/// Wayland objects go. Quietly does nothing while the thread ends.
+fn forget_surface(id: u32) {
+    let _ = HANDLERS.try_with(|h| h.borrow_mut().remove(&id));
+    let _ = REPEAT.try_with(|r| {
+        let mut r = r.borrow_mut();
+        if r.as_ref().is_some_and(|r| r.surface == id) {
+            *r = None;
+        }
+    });
+    let _ = MODEL.try_with(|m| m.borrow_mut().remove_surface(id));
+    let _ = CONN.try_with(|c| {
+        if let Some(conn) = c.borrow_mut().as_mut() {
+            conn.destroy_surface(id);
+        }
+    });
+}
+
+/// Hands the input to Tessera's surfaces to their handlers and keeps track
+/// of the key to repeat.
+fn deliver_surface_inputs() {
+    let inputs = with_conn(Conn::take_surface_inputs).unwrap_or_default();
+    for SurfaceInput {
+        surface,
+        event,
+        repeat,
+    } in inputs
+    {
+        REPEAT.with_borrow_mut(|r| match event {
+            SurfaceEvent::Key(key) => {
+                *r = repeat.map(|(delay, interval)| Repeating {
+                    surface,
+                    event,
+                    code: key.code,
+                    next: Instant::now() + delay,
+                    interval,
+                });
+            }
+            SurfaceEvent::KeyReleased { code } => {
+                if r.as_ref().is_some_and(|r| r.code == code) {
+                    *r = None;
+                }
+            }
+            SurfaceEvent::Unfocused => *r = None,
+            _ => {}
+        });
+        call_handler(surface, event);
+    }
+}
+
+/// Runs the handler of `surface`, if it has one. It may create and drop
+/// surfaces meanwhile.
+fn call_handler(surface: u32, event: SurfaceEvent) {
+    let Some(handler) = HANDLERS.with_borrow(|h| h.get(&surface).cloned()) else {
+        return;
+    };
+    if let Ok(mut handler) = handler.try_borrow_mut() {
+        handler(event);
+    }
+}
+
+/// Time until a held key repeats, for the message loop's timeout.
+pub(crate) fn repeat_timeout() -> Option<Duration> {
+    REPEAT.with_borrow(|r| {
+        r.as_ref()
+            .map(|r| r.next.saturating_duration_since(Instant::now()))
+    })
+}
+
+/// Repeats the held key if it is time.
+pub(crate) fn fire_repeats() {
+    let due = REPEAT.with_borrow_mut(|r| {
+        let r = r.as_mut()?;
+        let now = Instant::now();
+        if r.next > now {
+            return None;
+        }
+        // Like the timers: periods missed are not made up for.
+        r.next = now + r.interval;
+        Some((r.surface, r.event))
+    });
+    if let Some((surface, event)) = due {
+        call_handler(surface, event);
+    }
+}
+
+/// The text on the clipboard, read with data control from its owner;
+/// `None` if there is none (or no text), or if the owner does not answer
+/// within half a second. `Err` if river offers no data control.
+pub fn clipboard_text() -> anyhow::Result<Option<String>> {
+    if !with_conn(|c| c.has_clipboard()).unwrap_or(false) {
+        bail!("no data control");
+    }
+    let Some(pipe) = with_conn(Conn::receive_clipboard).flatten() else {
+        return Ok(None);
+    };
+    let mut file = std::fs::File::from(pipe);
+    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            tracing::warn!("The clipboard's owner did not answer in time");
+            return Ok(None);
+        }
+        let ready = {
+            let mut fds = [PollFd::new(&file, PollFlags::IN)];
+            conn::poll(&mut fds, Some(left))?[0]
+        };
+        if !ready {
+            continue;
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                tracing::warn!("Reading the clipboard: {e}");
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// After the daemon ran outside a manage sequence (timer, IPC, a size change

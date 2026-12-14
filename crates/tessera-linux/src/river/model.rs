@@ -25,6 +25,15 @@
 //!   size changes reported in render sequences are ready at once
 //!   ([`Model::take_events`]).
 //!
+//! - Tessera's own surfaces (zone overlay, launcher, hints, tab bars; see
+//!   `river::surface`) are tracked here too, as far as river's sequences are
+//!   concerned: where they go, whether they are shown, whether they have the
+//!   keyboard focus. Their pixels stay with the connection. A change to a
+//!   surface becomes a [`Request::CommitSurface`] in the next manage or
+//!   render sequence, so that its new position, its stacking and its new
+//!   buffer appear in the same frame (see `sync_next_commit` in the
+//!   protocol).
+//!
 //! Because the model is plain data, the sequence logic is tested here without
 //! a compositor.
 
@@ -288,6 +297,11 @@ pub enum Request {
     DisableBinding(BindingId),
     DestroyBinding(BindingId),
     SetDefaultLayerOutput(u32),
+    /// Keyboard focus to one of Tessera's shell surfaces (the launcher).
+    FocusSurface {
+        seat: u32,
+        surface: u32,
+    },
 
     // Rendering state: in a manage or render sequence.
     SetPosition {
@@ -307,6 +321,18 @@ pub enum Request {
         width: i32,
         color: Option<Color>,
     },
+    /// Applies a Tessera surface's state with the next frame: its position
+    /// (global for a shell surface, relative to the window's content for a
+    /// decoration), then `sync_next_commit` and a commit of the buffer staged
+    /// for it, or of no buffer when it is hidden.
+    CommitSurface {
+        surface: u32,
+        x: i32,
+        y: i32,
+        visible: bool,
+    },
+    /// Puts a shell surface above everything else.
+    PlaceSurfaceTop(u32),
 }
 
 impl Request {
@@ -321,8 +347,44 @@ impl Request {
                 | Self::Show(_)
                 | Self::Hide(_)
                 | Self::SetBorders { .. }
+                | Self::CommitSurface { .. }
+                | Self::PlaceSurfaceTop(_)
         )
     }
+}
+
+/// What kind of surface a Tessera surface is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceKind {
+    /// A shell surface (`river_shell_surface_v1`) above all windows; among
+    /// each other, higher layers stay above lower ones.
+    Shell { layer: u8 },
+    /// A decoration drawn above a window (`get_decoration_above`), which
+    /// moves with the window in the same frame.
+    Decoration { window: u32 },
+}
+
+#[derive(Debug, Clone)]
+struct SurfaceState {
+    kind: SurfaceKind,
+    /// Where it goes, in global logical coordinates.
+    rect: Rect,
+    visible: bool,
+    /// Position, visibility or buffer changed since the last commit.
+    dirty: bool,
+    /// Must be put on top again (it was just shown).
+    raise: bool,
+    /// When it was last shown: of two surfaces in the same layer the one
+    /// shown later stays on top.
+    shown_at: u64,
+}
+
+/// Who river was last told to give the keyboard to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusTarget {
+    Window(u32),
+    Surface(u32),
+    Nothing,
 }
 
 /// Where in river's loop the window manager currently is.
@@ -452,7 +514,15 @@ pub struct Model {
     /// The window with the keyboard focus, as Tessera wants it.
     focused: Option<u32>,
     /// What river was last told about the focus (`None`: nothing yet).
-    sent_focus: Option<Option<u32>>,
+    sent_focus: Option<FocusTarget>,
+    /// Tessera's own shell surface that should have the keyboard (the open
+    /// launcher); it takes precedence over [`Model::focused`], which keeps
+    /// the window that gets the keyboard back afterwards.
+    surface_focus: Option<u32>,
+    surfaces: BTreeMap<u32, SurfaceState>,
+    next_surface: u32,
+    /// Counter for [`SurfaceState::shown_at`].
+    shows: u64,
     /// Windows in the order they had the focus, most recent last.
     focus_history: Vec<u32>,
     layer_focus: Option<LayerFocus>,
@@ -685,8 +755,10 @@ impl Model {
                 }
             }
             Input::WindowInteraction { window, .. } => {
-                // Click to focus, which also raises the window.
+                // Click to focus, which also raises the window (and takes
+                // the keyboard from the launcher, like on Windows).
                 if self.windows.contains_key(&window) {
+                    self.drop_surface_focus();
                     self.set_focus(Some(window), true);
                     self.raise(window);
                 }
@@ -734,7 +806,7 @@ impl Model {
             let next = self.next_focus(id);
             self.set_focus(next, true);
         }
-        if self.sent_focus == Some(Some(id)) {
+        if self.sent_focus == Some(FocusTarget::Window(id)) {
             self.sent_focus = None;
         }
     }
@@ -903,6 +975,9 @@ impl Model {
             self.ready.push(event);
         }
         if let Some(id) = newest {
+            // A new window takes the keyboard, also from the launcher (on
+            // Windows it would become the foreground window).
+            self.drop_surface_focus();
             self.set_focus(Some(id), false);
             self.raise(id);
         }
@@ -992,14 +1067,16 @@ impl Model {
             }
         }
 
-        if let Some(seat) = seat
-            && self.sent_focus != Some(self.focused)
-        {
-            self.sent_focus = Some(self.focused);
-            out.push(match self.focused {
-                Some(window) => Request::FocusWindow { seat, window },
-                None => Request::ClearFocus { seat },
-            });
+        if let Some(seat) = seat {
+            let target = self.focus_target();
+            if self.sent_focus != Some(target) {
+                self.sent_focus = Some(target);
+                out.push(match target {
+                    FocusTarget::Window(window) => Request::FocusWindow { seat, window },
+                    FocusTarget::Surface(surface) => Request::FocusSurface { seat, surface },
+                    FocusTarget::Nothing => Request::ClearFocus { seat },
+                });
+            }
         }
 
         self.render_requests(&mut out);
@@ -1085,6 +1162,60 @@ impl Model {
             out.extend(children.into_iter().map(Request::PlaceTop));
         }
         out.append(&mut self.render_queue);
+        self.surface_requests(!raise.is_empty(), out);
+    }
+
+    /// Tessera's surfaces: what changed, and the shell surfaces back on top
+    /// when windows were raised above them or one was just shown.
+    fn surface_requests(&mut self, windows_raised: bool, out: &mut Vec<Request>) {
+        let mut restack = windows_raised;
+        for (&id, s) in &mut self.surfaces {
+            restack |= std::mem::take(&mut s.raise);
+            if !std::mem::take(&mut s.dirty) {
+                continue;
+            }
+            let (x, y) = match s.kind {
+                SurfaceKind::Shell { .. } => (s.rect.x, s.rect.y),
+                // Relative to the window's content, which river positions.
+                SurfaceKind::Decoration { window } => match self.windows.get(&window) {
+                    Some(w) => (s.rect.x - w.content.x, s.rect.y - w.content.y),
+                    None => continue,
+                },
+            };
+            out.push(Request::CommitSurface {
+                surface: id,
+                x,
+                y,
+                visible: s.visible,
+            });
+        }
+        if restack {
+            let mut shown: Vec<(u8, u64, u32)> = self
+                .surfaces
+                .iter()
+                .filter_map(|(&id, s)| match s.kind {
+                    SurfaceKind::Shell { layer } if s.visible => Some((layer, s.shown_at, id)),
+                    _ => None,
+                })
+                .collect();
+            shown.sort_unstable();
+            out.extend(
+                shown
+                    .into_iter()
+                    .map(|(_, _, id)| Request::PlaceSurfaceTop(id)),
+            );
+        }
+    }
+
+    /// Who should have the keyboard: the launcher while it wants it and is
+    /// shown, else the focused window.
+    fn focus_target(&self) -> FocusTarget {
+        match self.surface_focus.filter(|s| self.surface_visible(*s)) {
+            Some(surface) => FocusTarget::Surface(surface),
+            None => self
+                .focused
+                .map_or(FocusTarget::Nothing, FocusTarget::Window),
+        }
     }
 
     /// Where a window that Tessera did not place goes: centered over its
@@ -1462,6 +1593,8 @@ impl Model {
             return false;
         }
         self.restore(window);
+        // Like SetForegroundWindow: the launcher loses the keyboard.
+        self.drop_surface_focus();
         self.set_focus(Some(window), false);
         self.raise(window);
         true
@@ -1527,6 +1660,115 @@ impl Model {
         }
         self.touch();
         true
+    }
+
+    // ----- Tessera's surfaces ---------------------------------------------
+
+    /// Registers a new surface of Tessera (hidden) and returns its number.
+    pub fn add_surface(&mut self, kind: SurfaceKind) -> u32 {
+        self.next_surface += 1;
+        let id = self.next_surface;
+        self.surfaces.insert(
+            id,
+            SurfaceState {
+                kind,
+                rect: Rect::default(),
+                visible: false,
+                dirty: false,
+                raise: false,
+                shown_at: 0,
+            },
+        );
+        id
+    }
+
+    /// Forgets a surface (the connection destroys its objects).
+    pub fn remove_surface(&mut self, id: u32) {
+        if self.surfaces.remove(&id).is_some() && self.surface_focus == Some(id) {
+            self.surface_focus = None;
+            self.touch();
+        }
+    }
+
+    /// Shows a surface at `rect` (global logical coordinates) with the
+    /// buffer the connection staged for it, in the next frame.
+    pub fn present_surface(&mut self, id: u32, rect: Rect) {
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        if !s.visible {
+            s.visible = true;
+            s.raise = true;
+            self.shows += 1;
+            s.shown_at = self.shows;
+        }
+        s.rect = rect;
+        s.dirty = true;
+        self.touch();
+    }
+
+    /// Hides a surface with the next frame; it loses the keyboard focus.
+    pub fn hide_surface(&mut self, id: u32) {
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return;
+        };
+        if s.visible {
+            s.visible = false;
+            s.dirty = true;
+            self.touch();
+        }
+        if self.surface_focus == Some(id) {
+            self.surface_focus = None;
+            self.touch();
+        }
+    }
+
+    pub fn surface_visible(&self, id: u32) -> bool {
+        self.surfaces.get(&id).is_some_and(|s| s.visible)
+    }
+
+    /// Gives a shown shell surface the keyboard focus (in the next manage
+    /// sequence). The focused window stays [`Model::focused`] and gets the
+    /// keyboard back when the surface is hidden.
+    pub fn focus_surface(&mut self, id: u32) -> bool {
+        let shell = self
+            .surfaces
+            .get(&id)
+            .is_some_and(|s| s.visible && matches!(s.kind, SurfaceKind::Shell { .. }));
+        if !shell || self.first_seat().is_none() {
+            return false;
+        }
+        if self.surface_focus != Some(id) {
+            self.surface_focus = Some(id);
+            self.touch();
+        }
+        true
+    }
+
+    /// Does the surface have (or is it about to get) the keyboard focus?
+    pub fn surface_has_focus(&self, id: u32) -> bool {
+        self.surface_focus == Some(id) && self.surface_visible(id)
+    }
+
+    /// The keyboard goes back to the windows (a click on a window, a new
+    /// window).
+    fn drop_surface_focus(&mut self) {
+        if self.surface_focus.take().is_some() {
+            self.touch();
+        }
+    }
+
+    /// The scale factor of the output under the middle of `rect` (else of
+    /// the primary output), for drawing a surface there sharply.
+    pub fn scale_at(&self, rect: Rect) -> f64 {
+        let (x, y) = rect.center();
+        let Some(output) = self.output_at(x, y).or_else(|| self.primary_output()) else {
+            return 1.0;
+        };
+        self.outputs()
+            .into_iter()
+            .find(|o| o.id == output)
+            .map_or(1.0, |o| o.scale)
     }
 
     // ----- key bindings ---------------------------------------------------
@@ -2135,5 +2377,214 @@ mod tests {
         assert_eq!(out.serial.as_deref(), Some("ABC123"));
         assert_eq!(out.make.as_deref(), Some("Dell"));
         assert!((out.scale - 1.5).abs() < f64::EPSILON);
+    }
+
+    fn surface_requests(requests: &[Request]) -> Vec<Request> {
+        requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Request::CommitSurface { .. }
+                        | Request::PlaceSurfaceTop(_)
+                        | Request::FocusSurface { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn surface_shown_outside_a_sequence_is_committed_and_raised_in_the_next() {
+        let mut m = model();
+        let s = m.add_surface(SurfaceKind::Shell { layer: 0 });
+        assert!(!m.take_needs_manage());
+        m.present_surface(s, Rect::new(10, 20, 300, 200));
+        assert!(m.take_needs_manage());
+        assert!(m.surface_visible(s));
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        assert_eq!(
+            surface_requests(&requests),
+            vec![
+                Request::CommitSurface {
+                    surface: s,
+                    x: 10,
+                    y: 20,
+                    visible: true
+                },
+                Request::PlaceSurfaceTop(s),
+            ]
+        );
+        // Nothing changed: nothing to send.
+        m.apply(Input::RenderStart);
+        assert!(surface_requests(&m.finish_render()).is_empty());
+        // A move is committed without raising it again.
+        m.present_surface(s, Rect::new(15, 20, 300, 200));
+        m.apply(Input::RenderStart);
+        assert_eq!(
+            surface_requests(&m.finish_render()),
+            vec![Request::CommitSurface {
+                surface: s,
+                x: 15,
+                y: 20,
+                visible: true
+            }]
+        );
+        m.hide_surface(s);
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            surface_requests(&m.finish_manage()),
+            vec![Request::CommitSurface {
+                surface: s,
+                x: 15,
+                y: 20,
+                visible: false
+            }]
+        );
+    }
+
+    #[test]
+    fn surfaces_stay_above_raised_windows_in_layer_order() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        let launcher = m.add_surface(SurfaceKind::Shell { layer: 2 });
+        let overlay = m.add_surface(SurfaceKind::Shell { layer: 0 });
+        let hidden = m.add_surface(SurfaceKind::Shell { layer: 1 });
+        m.present_surface(launcher, Rect::new(0, 0, 10, 10));
+        m.present_surface(overlay, Rect::new(0, 0, 10, 10));
+        m.apply(Input::ManageStart);
+        m.finish_manage();
+        m.focus(1);
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        let raise = requests
+            .iter()
+            .position(|r| *r == Request::PlaceTop(1))
+            .unwrap();
+        let tops: Vec<&Request> = requests[raise..]
+            .iter()
+            .filter(|r| matches!(r, Request::PlaceSurfaceTop(_)))
+            .collect();
+        assert_eq!(
+            tops,
+            [
+                &Request::PlaceSurfaceTop(overlay),
+                &Request::PlaceSurfaceTop(launcher)
+            ]
+        );
+        assert!(!requests.contains(&Request::PlaceSurfaceTop(hidden)));
+    }
+
+    #[test]
+    fn launcher_takes_the_keyboard_and_gives_it_back_when_hidden() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        let s = m.add_surface(SurfaceKind::Shell { layer: 2 });
+        // Not shown yet: no focus.
+        assert!(!m.focus_surface(s));
+        m.present_surface(s, Rect::new(0, 0, 10, 10));
+        assert!(m.focus_surface(s));
+        assert!(m.surface_has_focus(s));
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        assert!(requests.contains(&Request::FocusSurface {
+            seat: SEAT,
+            surface: s
+        }));
+        // The window keeps the focus as far as Tessera is concerned.
+        assert_eq!(m.focused(), Some(1));
+        m.hide_surface(s);
+        assert!(!m.surface_has_focus(s));
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        assert!(requests.contains(&Request::FocusWindow {
+            seat: SEAT,
+            window: 1
+        }));
+    }
+
+    #[test]
+    fn click_on_a_window_takes_the_keyboard_from_the_launcher() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        open(&mut m, 2, (400, 300));
+        let s = m.add_surface(SurfaceKind::Shell { layer: 2 });
+        m.present_surface(s, Rect::new(0, 0, 10, 10));
+        m.focus_surface(s);
+        m.apply(Input::ManageStart);
+        m.finish_manage();
+        m.apply(Input::WindowInteraction {
+            seat: SEAT,
+            window: 1,
+        });
+        assert!(!m.surface_has_focus(s));
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        assert!(requests.contains(&Request::FocusWindow {
+            seat: SEAT,
+            window: 1
+        }));
+        // Still shown: the launcher hears that it lost the keyboard.
+        assert!(m.surface_visible(s));
+    }
+
+    #[test]
+    fn decoration_is_placed_relative_to_the_window_content() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        m.set_rect(1, Rect::new(100, 130, 404, 304));
+        let d = m.add_surface(SurfaceKind::Decoration { window: 1 });
+        // The bar sits 30 px above the frame.
+        m.present_surface(d, Rect::new(100, 100, 404, 26));
+        m.apply(Input::ManageStart);
+        let requests = surface_requests(&m.finish_manage());
+        assert_eq!(
+            requests,
+            vec![Request::CommitSurface {
+                surface: d,
+                x: -BORDER,
+                y: -30 - BORDER,
+                visible: true
+            }]
+        );
+        // Decorations are not raised: they belong to their window.
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, Request::PlaceSurfaceTop(_)))
+        );
+    }
+
+    #[test]
+    fn removed_surface_sends_nothing_and_drops_its_focus() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        let s = m.add_surface(SurfaceKind::Shell { layer: 2 });
+        m.present_surface(s, Rect::new(0, 0, 10, 10));
+        m.focus_surface(s);
+        m.remove_surface(s);
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        assert!(surface_requests(&requests).is_empty());
+    }
+
+    #[test]
+    fn scale_comes_from_the_output_under_the_rectangle() {
+        let mut m = model();
+        m.apply(Input::OutputGlobal {
+            output: OUT,
+            global: 7,
+        });
+        m.apply(Input::OutputInfo {
+            global: 7,
+            info: WlOutputInfo {
+                scale: 2,
+                ..WlOutputInfo::default()
+            },
+        });
+        assert!((m.scale_at(Rect::new(10, 10, 100, 100)) - 2.0).abs() < f64::EPSILON);
+        // Off every output: the primary's.
+        assert!((m.scale_at(Rect::new(5000, 10, 100, 100)) - 2.0).abs() < f64::EPSILON);
     }
 }

@@ -16,6 +16,9 @@
 //!   changed anything then, river is asked for a manage sequence to carry the
 //!   changes (see `river::commit`).
 //!
+//! Key repeat on Tessera's own surfaces (the launcher) is a deadline of the
+//! river module that the loop's timeout includes (`river::repeat_timeout`).
+//!
 //! Without a river connection (unit tests) the loop still runs timers and
 //! wake-ups.
 
@@ -230,6 +233,11 @@ pub fn run(mut after_message: impl FnMut()) -> i32 {
         }
 
         let (_, timeout) = due_timers();
+        // A key held in the launcher repeats on time.
+        let timeout = match (timeout, river::repeat_timeout()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(2);
         if let Some(fd) = wake_fd() {
             fds.push(fd.as_fd());
@@ -260,6 +268,7 @@ pub fn run(mut after_message: impl FnMut()) -> i32 {
             tracing::error!("{e:#}");
             return 1;
         }
+        river::fire_repeats();
         let woken = WOKEN.swap(false, Ordering::AcqRel);
         let (due, _) = due_timers();
         let timers = !due.is_empty();

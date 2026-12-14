@@ -20,7 +20,8 @@ png = "0.18"
 resvg = { version = "0.51", default-features = false, features = ["svgz"] }
 # Peer credentials of the IPC socket and the own user id; poll, eventfd and
 # pipes for the message loop.
-rustix = { version = "1", features = ["event", "net", "pipe", "process", "std"] }
+# memfd_create for the wl_shm buffers of Tessera's own surfaces.
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "std"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tessera-core.workspace = true
@@ -36,7 +37,14 @@ bitflags = "2"
 wayland-backend = "0.3"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# wp_viewporter: Tessera's surfaces are drawn at the output's (possibly
+# fractional) scale and shown at their logical size.
+wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-scanner = "0.31"
+# Keys typed into the launcher: the keymap river sends with `wl_keyboard` is
+# compiled and looked up in pure Rust (no libxkbcommon to build or link
+# against); `log` off, diagnostics are logged through tracing.
+kbvm = { version = "0.2", default-features = false }
 # SIGTERM/SIGINT end the message loop cleanly (the state is saved).
 signal-hook = "0.4"
 

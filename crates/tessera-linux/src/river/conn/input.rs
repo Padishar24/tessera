@@ -1,0 +1,491 @@
+//! Input to Tessera's own surfaces and the clipboard, from the seats'
+//! `wl_seat` objects: keys typed into the launcher (`wl_keyboard`), clicks
+//! on the launcher and the tab bars (`wl_pointer`), and the clipboard's text
+//! for the launcher's Ctrl+V (`zwlr_data_control_v1`).
+//!
+//! river sends keyboard and pointer events of Tessera's surfaces like to
+//! any client: the window manager protocol only decides *who* gets the
+//! keyboard (`focus_shell_surface`). The events are translated into
+//! [`SurfaceInput`]s for the surface they concern; `river::mod` hands them
+//! to the surface's handler after the dispatch.
+//!
+//! # Keys
+//!
+//! The keymap comes with `wl_keyboard.keymap` and is compiled with `kbvm`,
+//! a pure-Rust implementation of XKB, into a lookup table; a key press is
+//! looked up with the modifiers and layout group of the last
+//! `wl_keyboard.modifiers`. The result is the keysym, the character it
+//! types (if any) and Shift/Ctrl/Alt: enough for the launcher, which
+//! translates it into its own input (see `launcher::translate_key`). Key
+//! repeat is left to `river::mod`, which has the timers; a press tells it
+//! the delay and rate of `wl_keyboard.repeat_info`.
+//!
+//! # Clipboard
+//!
+//! A regular client may only read the clipboard while it has the keyboard
+//! focus and with the serial of a recent input event (`wl_data_device`).
+//! The data-control protocol has neither restriction and river offers it to
+//! all clients outside a sandbox, so Tessera follows the current selection
+//! with it and reads it on demand ([`Conn::receive_clipboard`]).
+
+use std::fs::File;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::time::Duration;
+
+use kbvm::lookup::LookupTable;
+use kbvm::xkb::Context as XkbContext;
+use kbvm::xkb::diagnostic::Diagnostic;
+use kbvm::{Components, GroupIndex, Keycode, ModifierMask};
+use rustix::pipe::PipeFlags;
+use wayland_client::backend::ObjectId;
+use wayland_client::protocol::{
+    wl_keyboard::{self, WlKeyboard},
+    wl_pointer::{self, WlPointer},
+    wl_seat::{self, WlSeat},
+    wl_surface::WlSurface,
+};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+};
+
+use super::{Conn, State};
+use crate::river::surface::{Button, Key, SurfaceEvent};
+
+/// `BTN_LEFT`, `BTN_RIGHT` and `BTN_MIDDLE` of `linux/input-event-codes.h`.
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+
+/// Text formats of the clipboard, best first.
+const TEXT_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "STRING",
+    "TEXT",
+];
+
+/// Something that happened on one of Tessera's surfaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceInput {
+    pub surface: u32,
+    pub event: SurfaceEvent,
+    /// For a key press that repeats while held: the delay before the first
+    /// repetition and the interval between them.
+    pub repeat: Option<(Duration, Duration)>,
+}
+
+/// A `wl_seat` and the input devices Tessera uses of it.
+pub(super) struct SeatInput {
+    seat: WlSeat,
+    keyboard: Option<WlKeyboard>,
+    pointer: Option<WlPointer>,
+    data_device: Option<ZwlrDataControlDeviceV1>,
+}
+
+impl SeatInput {
+    pub(super) fn release(self) {
+        if let Some(keyboard) = self.keyboard {
+            keyboard.release();
+        }
+        if let Some(pointer) = self.pointer {
+            pointer.release();
+        }
+        if let Some(device) = self.data_device {
+            device.destroy();
+        }
+        self.seat.release();
+    }
+}
+
+/// What a keyboard needs to turn key codes into keys.
+#[derive(Default)]
+pub(super) struct KeyboardState {
+    table: Option<LookupTable>,
+    components: Components,
+    /// The surface with the keyboard focus, if one of Tessera's.
+    focus: Option<u32>,
+    /// From `repeat_info`; `None`: keys do not repeat.
+    repeat: Option<(Duration, Duration)>,
+}
+
+/// Where the pointer is, if over one of Tessera's surfaces.
+#[derive(Default)]
+pub(super) struct PointerState {
+    focus: Option<u32>,
+    x: f64,
+    y: f64,
+}
+
+impl Conn {
+    /// Asks the owner of the clipboard for its text. Returns the read end
+    /// of the pipe it writes into (and closes when done), `None` without a
+    /// selection in a text format or without data control.
+    pub fn receive_clipboard(&mut self) -> Option<OwnedFd> {
+        let id = self.state.selection.clone()?;
+        let (offer, types) = self.state.offers.get(&id)?;
+        let mime = TEXT_TYPES.iter().find(|t| types.iter().any(|m| m == *t))?;
+        let (read, write) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)
+            .inspect_err(|e| tracing::warn!("No pipe for the clipboard: {e}"))
+            .ok()?;
+        offer.receive((*mime).to_owned(), write.as_fd());
+        // The request carries a duplicate of the write end; once sent, ours
+        // must be closed so that the end of the text is seen.
+        if let Err(e) = self.flush() {
+            tracing::warn!("Asking for the clipboard: {e:#}");
+            return None;
+        }
+        drop(write);
+        Some(read)
+    }
+
+    /// Does river offer data control (reading the clipboard)?
+    pub fn has_clipboard(&self) -> bool {
+        self.state.data_control.is_some()
+    }
+}
+
+impl State {
+    /// Binds a `wl_seat` global (all of them: river has one per
+    /// `river_seat_v1`, and input goes to whichever has it).
+    pub(super) fn bind_seat(
+        &mut self,
+        registry: &wayland_client::protocol::wl_registry::WlRegistry,
+        name: u32,
+        version: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        let seat = registry.bind::<WlSeat, _, _>(name, version.clamp(1, 7), qh, name);
+        let data_device = self
+            .data_control
+            .as_ref()
+            .map(|m| m.get_data_device(&seat, qh, name));
+        self.wl_seats.insert(
+            name,
+            SeatInput {
+                seat,
+                keyboard: None,
+                pointer: None,
+                data_device,
+            },
+        );
+    }
+
+    /// Destroys a data offer that is not the clipboard (any more).
+    fn forget_offer(&mut self, id: &ObjectId) {
+        if let Some((offer, _)) = self.offers.remove(id) {
+            offer.destroy();
+        }
+    }
+
+    fn surface_event(&mut self, surface: u32, event: SurfaceEvent) {
+        self.surface_inputs.push(SurfaceInput {
+            surface,
+            event,
+            repeat: None,
+        });
+    }
+}
+
+/// The number of one of Tessera's surfaces.
+fn surface_id(surface: &WlSurface) -> Option<u32> {
+    surface.data::<u32>().copied()
+}
+
+impl Dispatch<WlSeat, u32> for State {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        &name: &u32,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_seat::Event::Capabilities { capabilities } = event else {
+            return;
+        };
+        let caps = match capabilities {
+            WEnum::Value(caps) => caps,
+            WEnum::Unknown(raw) => wl_seat::Capability::from_bits_truncate(raw),
+        };
+        let Some(input) = state.wl_seats.get_mut(&name) else {
+            return;
+        };
+        match (
+            caps.contains(wl_seat::Capability::Keyboard),
+            &input.keyboard,
+        ) {
+            (true, None) => {
+                input.keyboard = Some(seat.get_keyboard(qh, name));
+                state.keyboards.insert(name, KeyboardState::default());
+            }
+            (false, Some(_)) => {
+                if let Some(keyboard) = input.keyboard.take() {
+                    keyboard.release();
+                }
+                state.keyboards.remove(&name);
+            }
+            _ => {}
+        }
+        match (caps.contains(wl_seat::Capability::Pointer), &input.pointer) {
+            (true, None) => {
+                input.pointer = Some(seat.get_pointer(qh, name));
+                state.pointers.insert(name, PointerState::default());
+            }
+            (false, Some(_)) => {
+                if let Some(pointer) = input.pointer.take() {
+                    pointer.release();
+                }
+                state.pointers.remove(&name);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, u32> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        seat: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(keyboard) = state.keyboards.get_mut(seat) else {
+            return;
+        };
+        match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if format == WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) {
+                    keyboard.table = compile_keymap(fd, size);
+                }
+            }
+            wl_keyboard::Event::Enter { surface, .. } => {
+                keyboard.focus = surface_id(&surface);
+                if let Some(id) = keyboard.focus {
+                    state.surface_event(id, SurfaceEvent::Focused);
+                }
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                if let Some(id) = keyboard.focus.take() {
+                    state.surface_event(id, SurfaceEvent::Unfocused);
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                let c = &mut keyboard.components;
+                c.mods_pressed = ModifierMask(mods_depressed);
+                c.mods_latched = ModifierMask(mods_latched);
+                c.mods_locked = ModifierMask(mods_locked);
+                c.group_locked = GroupIndex(group);
+                c.update_effective();
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                keyboard.repeat = (rate > 0).then(|| {
+                    (
+                        Duration::from_millis(u64::from(delay.max(0).cast_unsigned())),
+                        Duration::from_micros(1_000_000 / u64::from(rate.cast_unsigned())),
+                    )
+                });
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: key_state,
+                ..
+            } => {
+                let Some(surface) = keyboard.focus else {
+                    return;
+                };
+                if key_state != WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                    state.surface_event(surface, SurfaceEvent::KeyReleased { code: key });
+                    return;
+                }
+                let Some(table) = &keyboard.table else {
+                    return;
+                };
+                let (key, repeats) = look_up(table, &keyboard.components, key);
+                let repeat = keyboard.repeat.filter(|_| repeats);
+                state.surface_inputs.push(SurfaceInput {
+                    surface,
+                    event: SurfaceEvent::Key(key),
+                    repeat,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads and compiles the keymap river sent. The file may be shared with
+/// other clients, so it is read at an explicit offset (never through the
+/// shared file position).
+fn compile_keymap(fd: OwnedFd, size: u32) -> Option<LookupTable> {
+    let mut bytes = vec![0; size as usize];
+    if let Err(e) = File::from(fd).read_exact_at(&mut bytes, 0) {
+        tracing::warn!("Cannot read the keymap: {e}");
+        return None;
+    }
+    // A C string: the terminating NUL is not part of the keymap.
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    match XkbContext::default().keymap_from_bytes(&mut diagnostics, None, &bytes) {
+        Ok(keymap) => {
+            tracing::debug!(warnings = diagnostics.len(), "Keymap compiled");
+            Some(keymap.to_builder().build_lookup_table())
+        }
+        Err(e) => {
+            tracing::warn!("Cannot compile the keymap: {e}");
+            None
+        }
+    }
+}
+
+/// The key that the evdev key `code` is with the current modifiers and
+/// layout, and whether it repeats.
+fn look_up(table: &LookupTable, components: &Components, code: u32) -> (Key, bool) {
+    let keycode = Keycode::from_evdev(code);
+    let lookup = table
+        .lookup(components.group, components.mods, keycode)
+        .with_ctrl_transform(false);
+    let first = lookup.into_iter().next();
+    let mods = components.mods;
+    let key = Key {
+        keysym: first.map_or(0, |p| p.keysym().0),
+        ch: first.and_then(|p| p.char()),
+        code,
+        shift: mods.contains(ModifierMask::SHIFT),
+        ctrl: mods.contains(ModifierMask::CONTROL),
+        alt: mods.contains(ModifierMask::MOD1),
+    };
+    (key, table.repeats(keycode))
+}
+
+impl Dispatch<WlPointer, u32> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        seat: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(pointer) = state.pointers.get_mut(seat) else {
+            return;
+        };
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                pointer.focus = surface_id(&surface);
+                (pointer.x, pointer.y) = (surface_x, surface_y);
+            }
+            wl_pointer::Event::Leave { .. } => pointer.focus = None,
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => (pointer.x, pointer.y) = (surface_x, surface_y),
+            // Like the Windows displays, which act on the button going up.
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(wl_pointer::ButtonState::Released),
+                ..
+            } => {
+                let button = match button {
+                    BTN_LEFT => Button::Left,
+                    BTN_MIDDLE => Button::Middle,
+                    BTN_RIGHT => Button::Right,
+                    _ => return,
+                };
+                if let Some(surface) = pointer.focus {
+                    let (x, y) = (pointer.x, pointer.y);
+                    state.surface_event(surface, SurfaceEvent::Click { x, y, button });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrDataControlManagerV1,
+        _: <ZwlrDataControlManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, u32> for State {
+    fn event(
+        state: &mut Self,
+        device: &ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwlr_data_control_device_v1::Event as E;
+        match event {
+            E::DataOffer { id } => {
+                state.offers.insert(id.id(), (id, Vec::new()));
+            }
+            E::Selection { id } => {
+                let new = id.map(|o| o.id());
+                if state.selection != new
+                    && let Some(old) = state.selection.take()
+                {
+                    state.forget_offer(&old);
+                }
+                state.selection = new;
+            }
+            E::PrimarySelection { id: Some(offer) } => {
+                // Only the clipboard is pasted.
+                if state.selection.as_ref() != Some(&offer.id()) {
+                    state.forget_offer(&offer.id());
+                }
+            }
+            E::Finished => device.destroy(),
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        offer: &ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
+            && let Some((_, types)) = state.offers.get_mut(&offer.id())
+        {
+            types.push(mime_type);
+        }
+    }
+}

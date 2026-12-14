@@ -10,6 +10,14 @@
 //! Objects river creates (windows, outputs, seats) get a Tessera number as
 //! their user data the moment they are created; requests name objects by
 //! that number, and the maps here find the proxy again.
+//!
+//! Tessera's own surfaces (`surfaces`) and the input to them and the
+//! clipboard (`input`) are in submodules.
+
+mod input;
+mod surfaces;
+
+pub use input::SurfaceInput;
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -21,10 +29,18 @@ use anyhow::{Context, anyhow, bail};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+    zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
 };
 use wayland_protocols_wlr::output_management::v1::client::{
     zwlr_output_head_v1::{self, ZwlrOutputHeadV1},
@@ -98,6 +114,23 @@ struct State {
     heads: HashMap<ObjectId, (ZwlrOutputHeadV1, HeadInfo)>,
     /// river's events in order, for the model.
     inputs: Vec<Input>,
+
+    // Tessera's own surfaces and the input to them.
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    viewporter: Option<WpViewporter>,
+    data_control: Option<ZwlrDataControlManagerV1>,
+    surfaces: HashMap<u32, surfaces::SurfaceObjects>,
+    /// `wl_seat` global name → its devices.
+    wl_seats: HashMap<u32, input::SeatInput>,
+    keyboards: HashMap<u32, input::KeyboardState>,
+    pointers: HashMap<u32, input::PointerState>,
+    /// Data offers announced by data control, with their MIME types.
+    offers: HashMap<ObjectId, (ZwlrDataControlOfferV1, Vec<String>)>,
+    /// The offer that is the clipboard.
+    selection: Option<ObjectId>,
+    /// Input to Tessera's surfaces in order, for their handlers.
+    surface_inputs: Vec<SurfaceInput>,
 }
 
 /// The connection to river.
@@ -147,8 +180,32 @@ impl Conn {
                 tracing::info!("wlr-output-management not available: monitors without serials");
             })
             .ok();
+        // Tessera's own surfaces (overlay, launcher, …): optional, the
+        // window management works without them.
+        let compositor = globals
+            .bind::<WlCompositor, _, _>(&qh, 4..=6, ())
+            .inspect_err(|e| tracing::warn!("No wl_compositor ({e}): no overlays or launcher"))
+            .ok();
+        let shm = globals
+            .bind::<WlShm, _, _>(&qh, 1..=1, ())
+            .inspect_err(|e| tracing::warn!("No wl_shm ({e}): no overlays or launcher"))
+            .ok();
+        let viewporter = globals
+            .bind::<WpViewporter, _, _>(&qh, 1..=1, ())
+            .inspect_err(|_| {
+                tracing::info!("No wp_viewporter: Tessera's surfaces are drawn at scale 1");
+            })
+            .ok();
+        let data_control = globals
+            .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
+            .inspect_err(|_| tracing::info!("No data control: the clipboard is read with wl-paste"))
+            .ok();
         let mut wl_outputs = HashMap::new();
+        let mut seat_globals = Vec::new();
         for global in globals.contents().clone_list() {
+            if global.interface == WlSeat::interface().name {
+                seat_globals.push((global.name, global.version));
+            }
             if global.interface == WlOutput::interface().name {
                 let output = globals.registry().bind::<WlOutput, _, _>(
                     global.name,
@@ -159,7 +216,7 @@ impl Conn {
                 wl_outputs.insert(global.name, (output, WlOutputInfo::default()));
             }
         }
-        let state = State {
+        let mut state = State {
             wm,
             xkb,
             layer,
@@ -170,7 +227,21 @@ impl Conn {
             wl_outputs,
             heads: HashMap::new(),
             inputs: Vec::new(),
+            compositor,
+            shm,
+            viewporter,
+            data_control,
+            surfaces: HashMap::new(),
+            wl_seats: HashMap::new(),
+            keyboards: HashMap::new(),
+            pointers: HashMap::new(),
+            offers: HashMap::new(),
+            selection: None,
+            surface_inputs: Vec::new(),
         };
+        for (name, version) in seat_globals {
+            state.bind_seat(globals.registry(), name, version, &qh);
+        }
         let mut conn = Self {
             connection,
             queue,
@@ -207,6 +278,11 @@ impl Conn {
     /// river's events since the last call, in order.
     pub fn take_inputs(&mut self) -> Vec<Input> {
         std::mem::take(&mut self.state.inputs)
+    }
+
+    /// Input to Tessera's surfaces since the last call, in order.
+    pub fn take_surface_inputs(&mut self) -> Vec<SurfaceInput> {
+        std::mem::take(&mut self.state.surface_inputs)
     }
 
     /// Sends what the model asked for. Requests for objects that are gone
@@ -349,6 +425,21 @@ impl Conn {
                     b.destroy();
                 }
             }
+            Request::FocusSurface { seat, surface } => {
+                if let (Some(seat), Some(shell)) = (
+                    s.seats.get(&seat),
+                    s.surfaces.get(&surface).and_then(|o| o.shell_surface()),
+                ) {
+                    seat.seat.focus_shell_surface(shell);
+                }
+            }
+            Request::CommitSurface {
+                surface,
+                x,
+                y,
+                visible,
+            } => self.commit_surface(surface, x, y, visible),
+            Request::PlaceSurfaceTop(surface) => self.place_surface_top(surface),
             Request::SetDefaultLayerOutput(id) => {
                 if let Some(layer) = s.outputs.get(&id).and_then(|o| o.layer.as_ref()) {
                     layer.set_default();
@@ -541,11 +632,23 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
                     .wl_outputs
                     .insert(name, (output, WlOutputInfo::default()));
             }
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == WlSeat::interface().name => {
+                state.bind_seat(registry, name, version, qh);
+            }
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some((output, _)) = state.wl_outputs.remove(&name)
                     && output.version() >= 3
                 {
                     output.release();
+                }
+                if let Some(seat) = state.wl_seats.remove(&name) {
+                    seat.release();
+                    state.keyboards.remove(&name);
+                    state.pointers.remove(&name);
                 }
             }
             _ => {}
