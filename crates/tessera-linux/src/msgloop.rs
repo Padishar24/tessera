@@ -56,6 +56,11 @@ fn lock() -> MutexGuard<'static, State> {
 /// timeout.
 static WOKEN: AtomicBool = AtomicBool::new(false);
 
+/// Set by the thread of [`MessageWindow::watch_power`] when logind reports
+/// that the system woke up; the loop turns it into `Awake(Resumed)` (events
+/// go into the main thread's queue, which other threads cannot reach).
+static RESUMED: AtomicBool = AtomicBool::new(false);
+
 /// The eventfd that interrupts the loop's `poll`.
 fn wake_fd() -> Option<&'static OwnedFd> {
     static FD: OnceLock<Option<OwnedFd>> = OnceLock::new();
@@ -115,10 +120,40 @@ impl MessageWindow {
         Ok(Self(()))
     }
 
-    /// Waking up from standby is not reported yet (TODO: logind's
-    /// `PrepareForSleep` over D-Bus).
+    /// Reports waking up from standby as `Awake(Resumed)`, like Windows'
+    /// resume notification: logind sends `PrepareForSleep(false)` on the
+    /// system bus then (`true` just before sleeping, which needs nothing).
+    /// A thread waits for the signal. `false` if there is no system bus or
+    /// logind's signal cannot be subscribed to.
     pub fn watch_power(&mut self) -> bool {
-        false
+        let messages = crate::dbus::connect(crate::dbus::Bus::System).and_then(|conn| {
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.freedesktop.login1")?
+                .interface("org.freedesktop.login1.Manager")?
+                .member("PrepareForSleep")?
+                .build();
+            zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(8))
+        });
+        let messages = match messages {
+            Ok(messages) => messages,
+            Err(e) => {
+                tracing::debug!("logind's sleep signal not available: {e}");
+                return false;
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("power".into())
+            .spawn(move || {
+                for message in messages {
+                    let Ok(message) = message else { continue };
+                    if let Ok(false) = message.body().deserialize::<bool>() {
+                        RESUMED.store(true, Ordering::Release);
+                        interrupt();
+                    }
+                }
+            });
+        spawned.is_ok()
     }
 
     /// Windows asking for attention are not reported yet (TODO: river's
@@ -269,6 +304,9 @@ pub fn run(mut after_message: impl FnMut()) -> i32 {
             return 1;
         }
         river::fire_repeats();
+        if RESUMED.swap(false, Ordering::AcqRel) {
+            events::push(Event::Awake(events::Wake::Resumed));
+        }
         let woken = WOKEN.swap(false, Ordering::AcqRel);
         let (due, _) = due_timers();
         let timers = !due.is_empty();
@@ -293,6 +331,15 @@ pub fn quit(exit_code: i32) {
 
 #[cfg(test)]
 mod tests {
+    /// Subscribes to logind's sleep signal on the real system bus (read-only;
+    /// waking up itself cannot be tested without sleeping).
+    #[test]
+    #[ignore = "needs the system bus with logind"]
+    fn watch_power_subscribes_to_logind() {
+        let mut window = MessageWindow::new().expect("no connection in tests");
+        assert!(window.watch_power());
+    }
+
     use super::*;
 
     #[test]
