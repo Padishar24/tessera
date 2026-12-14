@@ -1,5 +1,6 @@
 //! Tessera's own surfaces under river: the zone overlay, the launcher, the
-//! window-hint badges and the tab bars.
+//! window-hint badges, the tab bars, the task bars with their menus and
+//! tooltips.
 //!
 //! A [`Surface`] is a `wl_surface` with a river role (a shell surface above
 //! all windows, or a decoration above one window), a few `wl_shm` buffers
@@ -7,6 +8,13 @@
 //! [`Pixmap`] with `crate::render` and hand it to [`Surface::present`] with
 //! the rectangle it goes to; [`Surface::hide`] takes it away. Nothing about
 //! Wayland leaks into their public APIs.
+//!
+//! A [`LayerSurface`] is the other kind: a `zwlr_layer_surface_v1` docked to
+//! the edge of an output, for the task bar. It is not river window
+//! management state at all (river arranges layer surfaces itself and
+//! reports what they leave free as the output's `non_exclusive_area`, which
+//! becomes the monitor's work area), so it bypasses the shadow model and
+//! its sequences: its pixels are committed as soon as they are drawn.
 //!
 //! # Frames
 //!
@@ -29,10 +37,16 @@
 //!
 //! # Input
 //!
-//! Shell surfaces with input get clicks ([`SurfaceEvent::Click`]) and, while
-//! they have the keyboard focus ([`Surface::focus`]), keys
+//! Surfaces with input get the pointer (buttons pressed and released,
+//! motion, leaving, the wheel: [`SurfaceEvent::Click`] and friends) and,
+//! while they have the keyboard focus ([`Surface::focus`]), keys
 //! ([`SurfaceEvent::Key`], repeated while held). Surfaces without input are
-//! click-through (an empty input region).
+//! click-through (an empty input region). While a button is held the
+//! pointer stays with the surface it was pressed on, also outside of it
+//! (Wayland's implicit grab): positions may then lie outside the surface,
+//! which is what dragging from the task bar relies on.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tessera_core::geometry::Rect;
 use tiny_skia::Pixmap;
@@ -48,6 +62,11 @@ pub enum Layer {
     Overlay = 0,
     Hints = 1,
     Launcher = 2,
+    /// The tooltips and window previews of the task bar.
+    Tooltip = 3,
+    /// Popup menus (and the transparent surface behind them that catches
+    /// a press beside them).
+    Menu = 4,
 }
 
 /// A mouse button.
@@ -86,6 +105,18 @@ pub enum SurfaceEvent {
     /// A button was released over the surface at `x`, `y` (logical pixels
     /// relative to its top left corner).
     Click { x: f64, y: f64, button: Button },
+    /// A button was pressed at `x`, `y`.
+    Pressed { x: f64, y: f64, button: Button },
+    /// The pointer moved to `x`, `y` (also onto the surface).
+    Motion { x: f64, y: f64 },
+    /// The pointer left the surface.
+    Left,
+    /// The wheel turned by `steps` notches at `x`, `y`; positive away from
+    /// the user (up), as on Windows. Touchpads add up to notches.
+    Scroll { x: f64, y: f64, steps: i32 },
+    /// The compositor took a layer surface away (its output is gone); it
+    /// stays blank until it is created again.
+    Closed,
 }
 
 /// What handles a surface's input.
@@ -126,6 +157,12 @@ impl Surface {
             super::set_handler(id, handler);
         }
         Ok(Self { id })
+    }
+
+    /// Can the compositor scale a buffer to any size (`wp_viewporter`)?
+    /// Without, a buffer has the surface's size (at scale 1).
+    pub fn can_scale() -> bool {
+        super::with_conn(|c| c.has_viewporter()).unwrap_or(false)
     }
 
     /// The scale to draw at for a surface at `rect` (logical pixels): the
@@ -180,6 +217,72 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         super::forget_surface(self.id);
+    }
+}
+
+/// Numbers of layer surfaces. They share the connection's surface map
+/// (and the input routing by number) with the model's surfaces, so they
+/// come from the upper half of the range, which the model never reaches.
+static NEXT_LAYER_ID: AtomicU32 = AtomicU32::new(0x8000_0000);
+
+/// A layer-shell surface docked to the top edge of an output, reserving its
+/// height there (`exclusive_zone`), in the bottom layer: below windows, so
+/// that like the Windows task bar it is not topmost and a full-screen
+/// window covers it. See the module documentation. Destroyed when dropped,
+/// which gives the strip back.
+pub struct LayerSurface {
+    id: u32,
+}
+
+impl LayerSurface {
+    /// A bar of `height` logical pixels along the top edge of the output
+    /// whose rectangle is `monitor`, with `handler` for its pointer input
+    /// (and [`SurfaceEvent::Closed`]). Fails without layer shell or if no
+    /// output has that rectangle.
+    pub fn top_bar(
+        monitor: Rect,
+        height: i32,
+        namespace: &str,
+        handler: Handler,
+    ) -> anyhow::Result<Self> {
+        if !super::is_connected() {
+            anyhow::bail!("not connected to river");
+        }
+        let global = super::read(|m| m.output_global_at(monitor))
+            .ok_or_else(|| anyhow::anyhow!("no output at {monitor:?}"))?;
+        let id = NEXT_LAYER_ID.fetch_add(1, Ordering::Relaxed);
+        super::with_conn(|c| c.create_layer_surface(id, global, height, namespace))
+            .unwrap_or_else(|| Err(anyhow::anyhow!("not connected to river")))?;
+        super::set_handler(id, handler);
+        Ok(Self { id })
+    }
+
+    /// Shows `pixmap` (physical pixels) as the bar, `width` × `height`
+    /// logical pixels: right away, or as soon as the compositor has
+    /// configured the surface.
+    pub fn present(&mut self, width: i32, height: i32, pixmap: &Pixmap) -> anyhow::Result<()> {
+        super::with_conn(|c| {
+            c.stage_buffer(self.id, pixmap, width, height)?;
+            c.commit_layer_surface(self.id);
+            c.flush()
+        })
+        .unwrap_or_else(|| Err(anyhow::anyhow!("not connected to river")))
+    }
+
+    /// Has the compositor closed the surface (see [`SurfaceEvent::Closed`])?
+    pub fn is_closed(&self) -> bool {
+        super::with_conn(|c| c.layer_surface_closed(self.id)).unwrap_or(true)
+    }
+}
+
+impl Drop for LayerSurface {
+    fn drop(&mut self) {
+        super::forget_surface(self.id);
+        let _ = super::CONN.try_with(|c| {
+            if let Some(conn) = c.borrow_mut().as_mut() {
+                let _ = conn.flush();
+            }
+        });
     }
 }
 

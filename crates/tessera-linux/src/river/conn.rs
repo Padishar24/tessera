@@ -42,6 +42,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
     zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
 use wayland_protocols_wlr::output_management::v1::client::{
     zwlr_output_head_v1::{self, ZwlrOutputHeadV1},
     zwlr_output_manager_v1::{self, ZwlrOutputManagerV1},
@@ -119,6 +120,8 @@ struct State {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     viewporter: Option<WpViewporter>,
+    /// For the task bars (`zwlr_layer_shell_v1`).
+    layer_shell: Option<ZwlrLayerShellV1>,
     data_control: Option<ZwlrDataControlManagerV1>,
     surfaces: HashMap<u32, surfaces::SurfaceObjects>,
     /// `wl_seat` global name → its devices.
@@ -196,6 +199,12 @@ impl Conn {
                 tracing::info!("No wp_viewporter: Tessera's surfaces are drawn at scale 1");
             })
             .ok();
+        // Tessera's own task bars dock to the outputs' edges with it, like
+        // waybar; optional.
+        let layer_shell = globals
+            .bind::<ZwlrLayerShellV1, _, _>(&qh, 1..=4, ())
+            .inspect_err(|_| tracing::info!("No wlr layer shell: no task bars"))
+            .ok();
         let data_control = globals
             .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
             .inspect_err(|_| tracing::info!("No data control: the clipboard is read with wl-paste"))
@@ -230,6 +239,7 @@ impl Conn {
             compositor,
             shm,
             viewporter,
+            layer_shell,
             data_control,
             surfaces: HashMap::new(),
             wl_seats: HashMap::new(),

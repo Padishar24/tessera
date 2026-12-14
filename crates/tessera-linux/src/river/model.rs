@@ -1427,6 +1427,17 @@ impl Model {
             .collect()
     }
 
+    /// The `wl_output` global of the output whose rectangle is `rect` (else
+    /// the one under its middle), for docking a task bar to it.
+    pub fn output_global_at(&self, rect: Rect) -> Option<u32> {
+        let (x, y) = rect.center();
+        self.outputs
+            .values()
+            .find(|o| o.rect == rect)
+            .or_else(|| self.outputs.values().find(|o| o.rect.contains_point(x, y)))
+            .and_then(|o| o.global)
+    }
+
     // ----- Tessera's writes -----------------------------------------------
 
     /// Moves and sizes a window so that its frame (content plus border) is

@@ -47,6 +47,12 @@ wayland-scanner = "0.31"
 kbvm = { version = "0.2", default-features = false }
 # SIGTERM/SIGINT end the message loop cleanly (the state is saved).
 signal-hook = "0.4"
+# The task bar's clock: local time in the system's time zone (TZ or
+# /etc/localtime with the zoneinfo database), daylight saving included.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
+# The clock's names of weekdays and months in the user's LC_TIME locale
+# (`newlocale`/`nl_langinfo_l`, as Windows formats in the user's locale).
+libc = "0.2"
 
 [lints]
 workspace = true

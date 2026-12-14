@@ -1,5 +1,6 @@
 //! Software renderer for Tessera's own surfaces on Linux: the zone overlay,
-//! the window-hint badges, the tab bars above stacks and the launcher.
+//! the window-hint badges, the tab bars above stacks, the launcher, and the
+//! task bar with its menus and tooltips.
 //!
 //! Under river these are shell surfaces and window decorations whose pixels
 //! Tessera supplies itself in `wl_shm` buffers; there is no Direct2D or
@@ -23,8 +24,10 @@
 
 pub mod hints;
 pub mod launcher;
+pub mod menu;
 pub mod overlay;
 pub mod tabbar;
+pub mod taskbar;
 pub mod text;
 
 pub use text::{TextFormat, Weight, text_width};

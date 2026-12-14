@@ -119,7 +119,16 @@ pub(super) struct PointerState {
     focus: Option<u32>,
     x: f64,
     y: f64,
+    /// Scrolling (touchpads) that has not added up to a notch yet.
+    scroll: f64,
+    /// The current frame brought the wheel's notches (`axis_discrete`):
+    /// its `axis` event is the same movement again.
+    discrete: bool,
 }
+
+/// Scrolling of this much (`wl_pointer.axis` units, one notch of a wheel
+/// in wlroots) is one step, for touchpads that send no notches.
+const SCROLL_STEP: f64 = 15.0;
 
 impl Conn {
     /// Asks the owner of the clipboard for its text. Returns the read end
@@ -393,17 +402,33 @@ impl Dispatch<WlPointer, u32> for State {
             } => {
                 pointer.focus = surface_id(&surface);
                 (pointer.x, pointer.y) = (surface_x, surface_y);
+                pointer.scroll = 0.0;
+                if let Some(id) = pointer.focus {
+                    let (x, y) = (pointer.x, pointer.y);
+                    state.surface_event(id, SurfaceEvent::Motion { x, y });
+                }
             }
-            wl_pointer::Event::Leave { .. } => pointer.focus = None,
+            wl_pointer::Event::Leave { .. } => {
+                if let Some(id) = pointer.focus.take() {
+                    state.surface_event(id, SurfaceEvent::Left);
+                }
+            }
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..
-            } => (pointer.x, pointer.y) = (surface_x, surface_y),
-            // Like the Windows displays, which act on the button going up.
+            } => {
+                (pointer.x, pointer.y) = (surface_x, surface_y);
+                if let Some(id) = pointer.focus {
+                    let (x, y) = (pointer.x, pointer.y);
+                    state.surface_event(id, SurfaceEvent::Motion { x, y });
+                }
+            }
+            // Clicks act on the button going up, like the Windows
+            // displays; the press is for menus and dragging.
             wl_pointer::Event::Button {
                 button,
-                state: WEnum::Value(wl_pointer::ButtonState::Released),
+                state: WEnum::Value(button_state),
                 ..
             } => {
                 let button = match button {
@@ -414,9 +439,44 @@ impl Dispatch<WlPointer, u32> for State {
                 };
                 if let Some(surface) = pointer.focus {
                     let (x, y) = (pointer.x, pointer.y);
-                    state.surface_event(surface, SurfaceEvent::Click { x, y, button });
+                    let event = if button_state == wl_pointer::ButtonState::Pressed {
+                        SurfaceEvent::Pressed { x, y, button }
+                    } else {
+                        SurfaceEvent::Click { x, y, button }
+                    };
+                    state.surface_event(surface, event);
                 }
             }
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                discrete,
+            } => {
+                pointer.discrete = true;
+                if let Some(id) = pointer.focus {
+                    let (x, y) = (pointer.x, pointer.y);
+                    // Wayland counts down the page, Windows away from the user.
+                    let steps = -discrete;
+                    state.surface_event(id, SurfaceEvent::Scroll { x, y, steps });
+                }
+            }
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => {
+                if pointer.discrete {
+                    return;
+                }
+                pointer.scroll += value;
+                let steps = (pointer.scroll / SCROLL_STEP).trunc();
+                pointer.scroll -= steps * SCROLL_STEP;
+                if let Some(id) = pointer.focus.filter(|_| steps != 0.0) {
+                    let (x, y) = (pointer.x, pointer.y);
+                    let steps = -(steps as i32);
+                    state.surface_event(id, SurfaceEvent::Scroll { x, y, steps });
+                }
+            }
+            wl_pointer::Event::Frame => pointer.discrete = false,
             _ => {}
         }
     }

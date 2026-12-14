@@ -44,18 +44,32 @@ use wayland_protocols::wp::viewporter::client::{
 use super::{Conn, State};
 use crate::render;
 use crate::river::model::SurfaceKind;
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
+};
+
 use crate::river::protocols::window_management::{
     river_decoration_v1::RiverDecorationV1, river_node_v1::RiverNodeV1,
     river_shell_surface_v1::RiverShellSurfaceV1,
 };
 
-/// The river role of a surface.
+/// The role of a surface: river's shell surface or decoration, or a layer
+/// surface of the wlr layer shell (the task bar).
 enum Role {
     Shell {
         shell: RiverShellSurfaceV1,
         node: RiverNodeV1,
     },
     Decoration(RiverDecorationV1),
+    Layer {
+        layer: ZwlrLayerSurfaceV1,
+        /// The size of the last `configure` (acknowledged), once there was
+        /// one: buffers may only be attached from then on.
+        configured: Option<(i32, i32)>,
+        /// The compositor closed it (`closed`).
+        closed: bool,
+    },
 }
 
 /// A `wl_shm` buffer with its own pool and file.
@@ -105,8 +119,26 @@ impl SurfaceObjects {
     pub(super) fn shell_surface(&self) -> Option<&RiverShellSurfaceV1> {
         match &self.role {
             Role::Shell { shell, .. } => Some(shell),
-            Role::Decoration(_) => None,
+            Role::Decoration(_) | Role::Layer { .. } => None,
         }
+    }
+
+    /// Attaches the staged buffer and commits, sized `size` (logical
+    /// pixels) by the viewport if there is one.
+    fn attach_staged(&mut self, size: Option<(i32, i32)>) {
+        let Some(staged) = self.staged.take() else {
+            return;
+        };
+        let buffer = &self.buffers[staged.index];
+        self.surface.attach(Some(&buffer.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        if let Some(viewport) = &self.viewport {
+            let (width, height) = size.unwrap_or((staged.width, staged.height));
+            viewport.set_destination(width, height);
+        }
+        buffer.busy.store(true, Ordering::Release);
+        self.attached = true;
+        self.surface.commit();
     }
 }
 
@@ -174,6 +206,99 @@ impl Conn {
         Ok(())
     }
 
+    /// Creates layer surface `id`: a bar of `height` logical pixels along the
+    /// top edge of the output whose `wl_output` global is `global`, keeping
+    /// that strip free of windows (`exclusive_zone`), in the bottom layer,
+    /// without the keyboard. The compositor answers with a `configure`, after
+    /// which the first buffer can be attached ([`Conn::commit_layer_surface`]).
+    pub fn create_layer_surface(
+        &mut self,
+        id: u32,
+        global: u32,
+        height: i32,
+        namespace: &str,
+    ) -> anyhow::Result<()> {
+        let s = &mut self.state;
+        let compositor = s
+            .compositor
+            .as_ref()
+            .ok_or_else(|| anyhow!("river offers no wl_compositor"))?;
+        if s.shm.is_none() {
+            return Err(anyhow!("river offers no wl_shm"));
+        }
+        let shell = s
+            .layer_shell
+            .as_ref()
+            .ok_or_else(|| anyhow!("river offers no wlr layer shell"))?;
+        let output = s
+            .wl_outputs
+            .get(&global)
+            .map(|(o, _)| o.clone())
+            .ok_or_else(|| anyhow!("the output is gone"))?;
+        let surface = compositor.create_surface(&self.qh, id);
+        let layer = shell.get_layer_surface(
+            &surface,
+            Some(&output),
+            zwlr_layer_shell_v1::Layer::Bottom,
+            namespace.to_owned(),
+            &self.qh,
+            id,
+        );
+        use zwlr_layer_surface_v1::Anchor;
+        layer.set_anchor(Anchor::Top | Anchor::Left | Anchor::Right);
+        // Width 0: as wide as the output (anchored left and right).
+        layer.set_size(0, height.max(1).cast_unsigned());
+        layer.set_exclusive_zone(height.max(1));
+        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+        let viewport = s
+            .viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(&surface, &self.qh, ()));
+        // The initial commit without a buffer asks for the configure.
+        surface.commit();
+        s.surfaces.insert(
+            id,
+            SurfaceObjects {
+                surface,
+                role: Role::Layer {
+                    layer,
+                    configured: None,
+                    closed: false,
+                },
+                viewport,
+                buffers: Vec::new(),
+                staged: None,
+                attached: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Attaches the staged buffer of layer surface `id` and commits it now,
+    /// if the compositor has configured the surface; otherwise that happens
+    /// with the configure.
+    pub fn commit_layer_surface(&mut self, id: u32) {
+        let Some(objects) = self.state.surfaces.get_mut(&id) else {
+            return;
+        };
+        if let Role::Layer {
+            configured: Some(size),
+            closed: false,
+            ..
+        } = objects.role
+        {
+            objects.attach_staged(Some(size));
+        }
+    }
+
+    /// Has the compositor closed layer surface `id` (or is it gone)?
+    pub fn layer_surface_closed(&self, id: u32) -> bool {
+        match self.state.surfaces.get(&id).map(|o| &o.role) {
+            Some(Role::Layer { closed, .. }) => *closed,
+            _ => true,
+        }
+    }
+
     /// Destroys the objects of surface `id`. Allowed at any time.
     pub fn destroy_surface(&mut self, id: u32) {
         let Some(objects) = self.state.surfaces.remove(&id) else {
@@ -185,6 +310,7 @@ impl Conn {
                 shell.destroy();
             }
             Role::Decoration(decoration) => decoration.destroy(),
+            Role::Layer { layer, .. } => layer.destroy(),
         }
         if let Some(viewport) = objects.viewport {
             viewport.destroy();
@@ -264,22 +390,21 @@ impl Conn {
                 decoration.set_offset(x, y);
                 decoration.sync_next_commit();
             }
+            // Not the model's: committed by `commit_layer_surface`.
+            Role::Layer { .. } => return,
         }
-        let staged = objects.staged.take();
         if visible {
-            if let Some(staged) = staged {
-                let buffer = &objects.buffers[staged.index];
-                objects.surface.attach(Some(&buffer.buffer), 0, 0);
-                objects.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-                if let Some(viewport) = &objects.viewport {
-                    viewport.set_destination(staged.width, staged.height);
-                }
-                buffer.busy.store(true, Ordering::Release);
-                objects.attached = true;
+            if objects.staged.is_some() {
+                // Commits.
+                objects.attach_staged(None);
+                return;
             }
-        } else if objects.attached {
-            objects.surface.attach(None, 0, 0);
-            objects.attached = false;
+        } else {
+            objects.staged = None;
+            if objects.attached {
+                objects.surface.attach(None, 0, 0);
+                objects.attached = false;
+            }
         }
         objects.surface.commit();
     }
@@ -359,6 +484,57 @@ impl Dispatch<WlSurface, u32> for State {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, u32> for State {
+    fn event(
+        state: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        &id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(objects) = state.surfaces.get_mut(&id) else {
+            return;
+        };
+        let Role::Layer {
+            configured, closed, ..
+        } = &mut objects.role
+        else {
+            return;
+        };
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                layer.ack_configure(serial);
+                let size = (
+                    i32::try_from(width).unwrap_or(i32::MAX),
+                    i32::try_from(height).unwrap_or(i32::MAX),
+                );
+                let first = configured.is_none();
+                *configured = Some(size);
+                // Pixels drawn before the first configure go up now; a later
+                // configure (a new size) gets the next drawing.
+                if first || objects.staged.is_some() {
+                    objects.attach_staged(Some(size));
+                }
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                *closed = true;
+                state.surface_inputs.push(super::SurfaceInput {
+                    surface: id,
+                    event: crate::river::surface::SurfaceEvent::Closed,
+                    repeat: None,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore ZwlrLayerShellV1);
 delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlShmPool);

@@ -35,6 +35,16 @@
 //! after the dispatch; key repeat is done here too, with a deadline the
 //! message loop waits for ([`repeat_timeout`], [`fire_repeats`]).
 //! [`clipboard_text`] reads the clipboard for the launcher.
+//!
+//! # Modal loops
+//!
+//! The task bar's menus block until an entry is chosen, like
+//! `TrackPopupMenu` on Windows: [`run_modal`] keeps river's sequences
+//! answered (without the daemon, whose events wait for the menu to close)
+//! and the surfaces' input flowing meanwhile. If the daemon opened the menu
+//! inside a manage sequence, that sequence is ended first, so that river
+//! can show the menu at all; the rest of the daemon's reaction then goes
+//! out with a manage sequence of its own (see [`finish_manage`]).
 
 mod conn;
 pub mod model;
@@ -94,6 +104,8 @@ thread_local! {
     /// The input handlers of Tessera's surfaces.
     static HANDLERS: RefCell<HashMap<u32, Rc<RefCell<Handler>>>> = RefCell::new(HashMap::new());
     static REPEAT: RefCell<Option<Repeating>> = const { RefCell::new(None) };
+    /// The manage sequence the daemon runs in was ended by [`run_modal`].
+    static MANAGE_ENDED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Changes the model; the events this causes go to the daemon's queue.
@@ -226,6 +238,10 @@ fn finish_manage(after_message: &mut dyn FnMut()) -> anyhow::Result<()> {
             break;
         }
     }
+    if MANAGE_ENDED.take() {
+        // A menu ended the sequence; what changed since needs a new one.
+        return commit();
+    }
     let requests = with_model(Model::finish_manage);
     if !requests.is_empty() {
         tracing::trace!(?requests, "manage sequence");
@@ -327,6 +343,57 @@ fn call_handler(surface: u32, event: SurfaceEvent) {
     if let Ok(mut handler) = handler.try_borrow_mut() {
         handler(event);
     }
+}
+
+/// Runs a modal loop, e.g. for a popup menu: waits for river and handles
+/// what it sends (answering its sequences, delivering the input to
+/// Tessera's surfaces, repeating held keys) without running the daemon,
+/// until `step` breaks. `step` runs before every wait and returns the time
+/// it wants to run again by at the latest (`None`: only on input). Events
+/// for the daemon pile up meanwhile and are handled after the loop, as the
+/// Windows menu's own message loop does.
+///
+/// river sends nothing after `manage_start` until the sequence is finished,
+/// so ending the daemon's sequence early here cannot reorder its events.
+pub(crate) fn run_modal(
+    mut step: impl FnMut() -> std::ops::ControlFlow<(), Option<Instant>>,
+) -> anyhow::Result<()> {
+    if !is_connected() {
+        bail!("not connected to river");
+    }
+    // Set again at the end: the sequences answered in the loop must not
+    // take it for theirs.
+    let mut ended = MANAGE_ENDED.take();
+    if read(Model::phase) == model::Phase::Manage {
+        let requests = with_model(Model::finish_manage);
+        with_conn(|c| {
+            c.send(requests);
+            c.manage_finish();
+        });
+        ended = true;
+    }
+    let result = modal_loop(&mut step);
+    MANAGE_ENDED.set(ended);
+    result
+}
+
+fn modal_loop(
+    step: &mut dyn FnMut() -> std::ops::ControlFlow<(), Option<Instant>>,
+) -> anyhow::Result<()> {
+    commit()?;
+    while let std::ops::ControlFlow::Continue(until) = step() {
+        // What `step` changed (the menu drawn anew) goes out first.
+        commit()?;
+        let until = until.map(|at| at.saturating_duration_since(Instant::now()));
+        let timeout = match (until, repeat_timeout()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        poll(&[], timeout)?;
+        process(&mut || {})?;
+        fire_repeats();
+    }
+    commit()
 }
 
 /// Time until a held key repeats, for the message loop's timeout.
