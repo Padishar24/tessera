@@ -25,8 +25,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::icon::{self, Icon};
 use crate::window::Window;
 
-pub(crate) use entry::DesktopEntry;
-pub(crate) use exec::{Context as ExecContext, command_line, find_program, terminal};
+pub(crate) use entry::{DesktopEntry, current_desktops};
+pub(crate) use exec::{
+    Context as ExecContext, command_line, find_program, program as exec_program, terminal,
+};
 
 /// What [`App::launch_target`] starts with: [`shell::open`](crate::shell::open)
 /// starts the desktop entry with the ID after it.

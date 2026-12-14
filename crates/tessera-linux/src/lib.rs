@@ -41,6 +41,7 @@ pub mod taskbar;
 pub mod tooltip;
 pub mod vdesk;
 pub mod window;
+mod xdg_autostart;
 
 /// Error text of a feature the Linux backend does not have (yet).
 pub(crate) fn unsupported(what: &str) -> String {

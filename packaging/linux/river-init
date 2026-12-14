@@ -27,11 +27,17 @@ command -v kanshi >/dev/null && kanshi &
 # with it: river without a window manager is of no use. When it ends otherwise (a
 # crash, or `pkill -HUP -x tessera` to restart it, e.g. after a new build),
 # it is started again and takes over the open windows, which stay open.
+#
+# On its first start Tessera also starts the session's autostart entries
+# (~/.config/autostart, /etc/xdg/autostart, e.g. Nextcloud), which river does
+# not; not again when it is started again, or they would run twice.
 restarts=0
 since=$(date +%s)
+autostart=1
 while :; do
-    tessera
+    TESSERA_XDG_AUTOSTART=$autostart tessera
     status=$?
+    autostart=
     [ "$status" -eq 0 ] && break
     now=$(date +%s)
     if [ $((now - since)) -gt 60 ]; then

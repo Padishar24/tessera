@@ -46,7 +46,7 @@ pub fn open(target: &str) -> anyhow::Result<()> {
 /// Starts the app of the desktop entry in `file`: its `Exec` line (see
 /// [`apps::command_line`]), in a terminal if it has `Terminal=true`, in its
 /// `Path` if it names one.
-fn launch(file: &Path) -> anyhow::Result<()> {
+pub(crate) fn launch(file: &Path) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(file)
         .with_context(|| format!("{} is not readable", file.display()))?;
     let entry = DesktopEntry::parse(&text, &keyfile::current_locales())
@@ -94,8 +94,12 @@ pub fn run(program: &str, parameters: &str) -> anyhow::Result<()> {
 /// Starts a program detached from Tessera: no inherited input or output,
 /// and in a process group of its own, so that a signal to Tessera's group
 /// (Ctrl+C in the terminal it was started from) does not end it too.
+/// Without the request to start the autostart entries, which is for this
+/// Tessera only (a Tessera started from a terminal it opened must not
+/// start them again).
 fn spawn(command: &mut Command) -> anyhow::Result<()> {
     let mut child = command
+        .env_remove(crate::xdg_autostart::VARIABLE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

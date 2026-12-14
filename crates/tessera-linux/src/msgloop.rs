@@ -256,6 +256,8 @@ fn drain(mut source: impl Read) {
 /// loop with exit code 1.
 pub fn run(mut after_message: impl FnMut()) -> i32 {
     let signals = signal_pipe();
+    // The session's apps, once the task bar (and its tray) is up.
+    crate::xdg_autostart::start_if_asked();
     loop {
         if let Some(code) = take_quit() {
             return code;

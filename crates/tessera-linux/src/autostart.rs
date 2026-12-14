@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 /// File name of the entry in the autostart folder.
-const ENTRY_NAME: &str = "tessera.desktop";
+pub(crate) const ENTRY_NAME: &str = "tessera.desktop";
 /// The group of a desktop entry that holds its keys.
 const MAIN_GROUP: &str = "[Desktop Entry]";
 
