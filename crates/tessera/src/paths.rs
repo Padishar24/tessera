@@ -5,12 +5,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+#[cfg(windows)]
 use platform::package;
 use tessera_core::config::{DEFAULT_CONFIG, LoadedConfig};
 use tessera_core::layout::DEFAULT_LAYOUTS;
 
+#[cfg(windows)]
 const APP_DIR: &str = "Tessera";
+/// Lowercase, as is the custom for folders under `~/.config`.
+#[cfg(not(windows))]
+const APP_DIR: &str = "tessera";
 /// Folder under the former project name.
+#[cfg(windows)]
 const LEGACY_APP_DIR: &str = "TilingMgr";
 
 /// Base folders for the configuration (`%APPDATA%`) and the logs
@@ -21,6 +27,7 @@ const LEGACY_APP_DIR: &str = "TilingMgr";
 /// `%LOCALAPPDATA%\Packages\<family>\LocalCache\Roaming` and `...\Local`,
 /// where other programs do not look. An editor opened from the tray runs
 /// outside the package, so Tessera uses these real folders directly.
+#[cfg(windows)]
 fn base_dirs() -> (PathBuf, PathBuf) {
     let roaming = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
     let local = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
@@ -33,8 +40,21 @@ fn base_dirs() -> (PathBuf, PathBuf) {
     }
 }
 
+/// Base folders for the configuration (`$XDG_CONFIG_HOME`, usually
+/// `~/.config`) and the logs (`$XDG_STATE_HOME`, usually `~/.local/state`,
+/// which the XDG specification names for logs; `~/.local/share` where
+/// there is no state folder).
+#[cfg(not(windows))]
+fn base_dirs() -> (PathBuf, PathBuf) {
+    let config = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
+    let state = dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    (config, state)
+}
+
 /// `%APPDATA%\Tessera`; in the Store version the package's own folder
-/// (see [`base_dirs`]).
+/// (see [`base_dirs`]). On Linux `~/.config/tessera`.
 pub fn config_dir() -> PathBuf {
     base_dirs().0.join(APP_DIR)
 }
@@ -44,7 +64,8 @@ pub fn config_file() -> PathBuf {
 }
 
 /// `%LOCALAPPDATA%\Tessera\logs`; in the Store version under the
-/// package's own folder (see [`base_dirs`]).
+/// package's own folder (see [`base_dirs`]). On Linux
+/// `~/.local/state/tessera/logs`.
 pub fn log_dir() -> PathBuf {
     base_dirs().1.join(APP_DIR).join("logs")
 }
@@ -95,10 +116,11 @@ pub fn scenes_file_for(config: &Path) -> PathBuf {
 }
 
 /// Creates the default files on first start; returns the path of `config.toml`.
-/// An existing configuration is taken over first: in the zip version one
-/// under the former name (`%APPDATA%\TilingMgr`), in the Store version the
-/// zip version's (`%APPDATA%\Tessera`).
+/// On Windows an existing configuration is taken over first: in the zip
+/// version one under the former name (`%APPDATA%\TilingMgr`), in the Store
+/// version the zip version's (`%APPDATA%\Tessera`).
 pub fn ensure_config() -> io::Result<PathBuf> {
+    #[cfg(windows)]
     if package::is_packaged() {
         copy_unpackaged_config()?;
     } else {
@@ -119,6 +141,7 @@ pub fn ensure_config() -> io::Result<PathBuf> {
 /// Renames `%APPDATA%\TilingMgr` to `%APPDATA%\Tessera` as long as the
 /// new folder does not exist yet (so configuration, layouts and state are
 /// preserved).
+#[cfg(windows)]
 fn migrate_legacy_config_dir() -> io::Result<()> {
     let Some(base) = dirs::config_dir() else {
         return Ok(());
@@ -138,6 +161,7 @@ fn migrate_legacy_config_dir() -> io::Result<()> {
 /// Store version, first start: copies the files of the zip version's
 /// configuration folder (or the one under the former name) into the
 /// package's folder. Copies, so the zip version keeps working unchanged.
+#[cfg(windows)]
 fn copy_unpackaged_config() -> io::Result<()> {
     let target = config_dir();
     if target.join("config.toml").exists() {
@@ -163,6 +187,7 @@ fn copy_unpackaged_config() -> io::Result<()> {
 }
 
 /// Copies the files (not the subfolders) of `from` into `to`.
+#[cfg(windows)]
 fn copy_files(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {

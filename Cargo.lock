@@ -3484,6 +3484,8 @@ name = "tessera-linux"
 version = "2.0.24"
 dependencies = [
  "anyhow",
+ "dirs",
+ "rustix 1.1.6",
  "serde_json",
  "tessera-core",
  "thiserror 2.0.21",

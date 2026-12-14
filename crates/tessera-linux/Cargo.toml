@@ -10,6 +10,9 @@ repository.workspace = true
 # The crate is empty on other systems (see `lib.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
+dirs.workspace = true
+# Peer credentials of the IPC socket and the own user id.
+rustix = { version = "1", features = ["net", "process"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tessera-core.workspace = true
