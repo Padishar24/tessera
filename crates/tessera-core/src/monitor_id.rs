@@ -16,6 +16,33 @@
 //! leaves two identifiers for one monitor, the model code (EDID
 //! manufacturer and product, `DELD12C`) serves as a fallback whenever it is
 //! unambiguous.
+//!
+//! # Linux
+//!
+//! On Linux (river, wlr-output-management) a monitor comes with its
+//! connector name (`DP-1`, `eDP-1`, `HDMI-A-2`) and the make, model and
+//! serial number that wlroots read from its EDID, e.g. `Dell Inc.`,
+//! `DELL U2720Q`, `ABC123`. There is no device path and no registry, so
+//! [`linux_id`] builds the identifier from these alone:
+//!
+//! | known                    | identifier                          |
+//! |--------------------------|-------------------------------------|
+//! | serial number            | `OUTPUT#Dell Inc. DELL U2720Q#ABC123` |
+//! | make or model, no serial | `OUTPUT#Dell Inc. DELL U2720Q##DP-1`  |
+//! | nothing                  | `DP-1`                              |
+//!
+//! The middle part, make and model, is the model key: [`model_of`] returns
+//! it, so a monitor whose identifier changed (no serial number, another
+//! port) is still recognized by it like a Windows one by its model code.
+//! [`serial_of`] returns the serial number of the first form only. With a
+//! serial number the identifier is the same on every port, like
+//! [`serial_id`] on Windows; without one it includes the connector, like a
+//! Windows device path includes the port. The bare connector name stands in
+//! while nothing else is known, like the GDI name on Windows. The prefix
+//! keeps the forms apart from the Windows ones (a model key is not a model
+//! code, so a monitor never gets the same identifier on both systems
+//! anyway). Serial numbers that are no serial numbers (empty, `0`,
+//! `0x00000000`, `Unknown`, ...) count as missing, see [`linux_id`].
 
 /// Interface class of monitors: the last part of their device paths.
 const MONITOR_INTERFACE: &str = "{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
@@ -61,10 +88,14 @@ pub fn serial_id(model: &str, serial: &str) -> String {
     format!("DISPLAY#{model}#{serial}")
 }
 
-/// Serial number contained in an identifier made by [`serial_id`]; `None`
-/// for device paths and GDI names.
+/// Serial number contained in an identifier made by [`serial_id`] or by
+/// [`linux_id`] from a serial number; `None` for device paths, GDI names,
+/// connector names and Linux identifiers without a serial number.
 pub fn serial_of(id: &str) -> Option<&str> {
-    let mut parts = id.strip_prefix("DISPLAY#")?.split('#');
+    let rest = id
+        .strip_prefix("DISPLAY#")
+        .or_else(|| id.strip_prefix(LINUX_PREFIX))?;
+    let mut parts = rest.split('#');
     let (_model, serial) = (parts.next()?, parts.next()?);
     (parts.next().is_none() && !serial.is_empty()).then_some(serial)
 }
@@ -174,6 +205,144 @@ pub fn edid_serial(edid: &[u8]) -> Option<String> {
     })
 }
 
+/// Start of every Linux identifier with more than a connector name (see
+/// [`linux_id`]).
+const LINUX_PREFIX: &str = "OUTPUT#";
+
+/// What wlr-output-management reports about a connected monitor (an output
+/// of river), all as given: an unknown value is an empty string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinuxOutput<'a> {
+    /// Manufacturer from the EDID, e.g. `Dell Inc.` (or the PNP code `DEL`
+    /// when wlroots does not know the name).
+    pub make: &'a str,
+    /// Model from the EDID, e.g. `DELL U2720Q` (or the product code in hex).
+    pub model: &'a str,
+    /// Serial number from the EDID: the serial number descriptor or, without
+    /// one, the binary serial in hex (`0x00000000` and the like).
+    pub serial: &'a str,
+    /// Connector name, e.g. `DP-1`; unique among the connected monitors.
+    pub connector: &'a str,
+}
+
+/// Identifier and model key of a monitor on Linux, from what
+/// wlr-output-management reports about it:
+///
+/// - with a serial number `OUTPUT#<make> <model>#<serial>`, the same on
+///   every port (a monitor moved from `DP-1` to `DP-2` keeps it);
+/// - without one `OUTPUT#<make> <model>##<connector>`, which changes with
+///   the port; the model key still recognizes the monitor then, as long as
+///   it is unambiguous (see [`match_monitors`]);
+/// - with neither make nor model nor serial number just the connector
+///   name, which only stands in until more is known (the backend's
+///   `is_identified` tells it by `id == connector`).
+///
+/// The model key (`<make> <model>`, also what [`model_of`] returns for the
+/// identifier) is `None` if neither is known. `#` in any of the values
+/// becomes `_` (it separates the parts), runs of white space become one
+/// space, and make or model `Unknown` count as unknown.
+///
+/// Serial numbers that do not tell one unit from another count as missing:
+/// empty, `Unknown` and the like, and binary serials that monitors are
+/// known to leave unset (`0`, `1`, `0x01010101`, all bits set) in any
+/// spelling (`0x00000000`, `000000`). Two units with the same made-up
+/// serial number are kept apart by [`linux_ids`].
+pub fn linux_id(
+    make: &str,
+    model: &str,
+    serial: &str,
+    connector: &str,
+) -> (String, Option<String>) {
+    let key = linux_model_key(make, model);
+    let id = match (clean_serial(serial), &key) {
+        (Some(serial), key) => format!("{LINUX_PREFIX}{}#{serial}", key.as_deref().unwrap_or("")),
+        (None, Some(key)) => format!("{LINUX_PREFIX}{key}##{}", clean_text(connector)),
+        (None, None) => connector.to_owned(),
+    };
+    (id, key)
+}
+
+/// Identifiers and model keys of the connected monitors on Linux, in the
+/// order given: [`linux_id`] of each, except that two monitors never get
+/// the same identifier. Twins with the same made-up serial number (one that
+/// [`linux_id`] does not recognize as such) both fall back to the form with
+/// the connector, as on Windows to the device path (see [`stable_ids`]).
+pub fn linux_ids(outputs: &[LinuxOutput<'_>]) -> Vec<(String, Option<String>)> {
+    let mut ids: Vec<(String, Option<String>)> = outputs
+        .iter()
+        .map(|o| linux_id(o.make, o.model, o.serial, o.connector))
+        .collect();
+    let shared: Vec<usize> = (0..ids.len())
+        .filter(|&i| (0..ids.len()).any(|j| j != i && ids[j].0 == ids[i].0))
+        .collect();
+    for i in shared {
+        let o = outputs[i];
+        ids[i] = linux_id(o.make, o.model, "", o.connector);
+    }
+    ids
+}
+
+/// `<make> <model>` of a Linux identifier, whichever of the two is known.
+fn linux_model_key(make: &str, model: &str) -> Option<String> {
+    let known = |text: &str| {
+        let text = clean_text(text);
+        (!text.is_empty() && !text.eq_ignore_ascii_case("unknown")).then_some(text)
+    };
+    match (known(make), known(model)) {
+        (Some(make), Some(model)) => Some(format!("{make} {model}")),
+        (one, other) => one.or(other),
+    }
+}
+
+/// The serial number as it goes into an identifier, `None` if it does not
+/// tell one unit from another (see [`linux_id`]).
+fn clean_serial(serial: &str) -> Option<String> {
+    const MISSING: &[&str] = &["unknown", "none", "n/a", "na", "null", "default", "serial"];
+    let serial = clean_text(serial);
+    if serial.is_empty() || MISSING.iter().any(|m| serial.eq_ignore_ascii_case(m)) {
+        return None;
+    }
+    let digits = serial
+        .strip_prefix("0x")
+        .or_else(|| serial.strip_prefix("0X"))
+        .unwrap_or(&serial);
+    let hex = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit());
+    if hex {
+        let significant = digits.trim_start_matches('0');
+        let unset = significant.is_empty()
+            || significant == "1"
+            || significant.eq_ignore_ascii_case("1010101")
+            || (digits.len() >= 8 && digits.chars().all(|c| c.eq_ignore_ascii_case(&'f')));
+        if unset {
+            return None;
+        }
+    }
+    Some(serial)
+}
+
+/// A value as it goes into a Linux identifier: printable, without `#`
+/// (the separator), white space trimmed and collapsed.
+fn clean_text(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('#', "_")
+}
+
+/// Model key of a Linux identifier without its prefix: `<key>#<serial>` or
+/// `<key>##<connector>`.
+fn linux_model_of(rest: &str) -> Option<&str> {
+    let parts: Vec<&str> = rest.split('#').collect();
+    let well_formed = match parts.as_slice() {
+        [_, serial] => !serial.is_empty(),
+        [_, serial, connector] => serial.is_empty() && !connector.is_empty(),
+        _ => false,
+    };
+    let model = parts[0];
+    (well_formed && !model.is_empty()).then_some(model)
+}
+
 /// A monitor as far as matching is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorKey<'a> {
@@ -193,8 +362,13 @@ impl<'a> MonitorKey<'a> {
 }
 
 /// Model code contained in a monitor device path
-/// (`\\?\DISPLAY#<model>#...`); `None` for GDI names and anything else.
+/// (`\\?\DISPLAY#<model>#...`) or a [`serial_id`], or the model key of a
+/// Linux identifier (see [`linux_id`]); `None` for GDI names, connector
+/// names and anything else.
 pub fn model_of(id: &str) -> Option<&str> {
+    if let Some(rest) = id.strip_prefix(LINUX_PREFIX) {
+        return linux_model_of(rest);
+    }
     let mut parts = id.split('#');
     let prefix = parts.next()?;
     let model = parts.next()?;
@@ -451,6 +625,185 @@ mod tests {
         put_descriptor(&mut edid, 72, 0xFF, "  ");
         assert_eq!(edid_serial(&edid), None);
         assert_eq!(edid_serial(&edid[..100]), None);
+    }
+
+    // Linux: what wlr-output-management reports.
+
+    const U2720Q: (&str, &str) = ("Dell Inc.", "DELL U2720Q");
+
+    fn output<'a>(
+        make_model: (&'a str, &'a str),
+        serial: &'a str,
+        connector: &'a str,
+    ) -> LinuxOutput<'a> {
+        LinuxOutput {
+            make: make_model.0,
+            model: make_model.1,
+            serial,
+            connector,
+        }
+    }
+
+    #[test]
+    fn linux_ids_by_serial_number_then_by_connector() {
+        let (id, key) = linux_id("Dell Inc.", "DELL U2720Q", "ABC123", "DP-1");
+        assert_eq!(id, "OUTPUT#Dell Inc. DELL U2720Q#ABC123");
+        assert_eq!(key.as_deref(), Some("Dell Inc. DELL U2720Q"));
+        assert_eq!(model_of(&id), key.as_deref());
+        assert_eq!(serial_of(&id), Some("ABC123"));
+
+        let (id, key) = linux_id("BOE", "0x0B44", "", "eDP-1");
+        assert_eq!(id, "OUTPUT#BOE 0x0B44##eDP-1");
+        assert_eq!(model_of(&id), Some("BOE 0x0B44"));
+        assert_eq!(key.as_deref(), model_of(&id));
+        assert_eq!(serial_of(&id), None);
+
+        // Only one of make and model.
+        let (id, key) = linux_id("", "Virtual-1", "", "Virtual-1");
+        assert_eq!(id, "OUTPUT#Virtual-1##Virtual-1");
+        assert_eq!(key.as_deref(), Some("Virtual-1"));
+        let (id, _) = linux_id("Unknown", "LG ULTRAWIDE", "", "HDMI-A-2");
+        assert_eq!(id, "OUTPUT#LG ULTRAWIDE##HDMI-A-2");
+
+        // Nothing known: the connector name stands in.
+        assert_eq!(linux_id("", "", "", "DP-3"), ("DP-3".to_owned(), None));
+        assert_eq!(linux_id("unknown", " ", "0x00000000", "DP-3").0, "DP-3");
+        assert_eq!(model_of("DP-3"), None);
+        assert_eq!(serial_of("DP-3"), None);
+
+        // A serial number without make and model still identifies.
+        let (id, key) = linux_id("", "", "XYZ", "DP-4");
+        assert_eq!((id.as_str(), key), ("OUTPUT##XYZ", None));
+        assert_eq!(serial_of(&id), Some("XYZ"));
+        assert_eq!(model_of(&id), None);
+    }
+
+    #[test]
+    fn linux_values_are_cleaned_for_the_identifier() {
+        let (id, key) = linux_id(" Dell  Inc. ", "DELL\tU2720Q", " A#1 ", "DP-1");
+        assert_eq!(id, "OUTPUT#Dell Inc. DELL U2720Q#A_1");
+        assert_eq!(key.as_deref(), Some("Dell Inc. DELL U2720Q"));
+        let (id, key) = linux_id("Mak#er", "M#1", "", "DP-1");
+        assert_eq!(id, "OUTPUT#Mak_er M_1##DP-1");
+        assert_eq!(model_of(&id), key.as_deref());
+    }
+
+    #[test]
+    fn made_up_serial_numbers_count_as_missing() {
+        let without = linux_id(U2720Q.0, U2720Q.1, "", "DP-1").0;
+        for bogus in [
+            "",
+            " ",
+            "0",
+            "000000",
+            "0x00000000",
+            "0X0000",
+            "1",
+            "0x00000001",
+            "0x01010101",
+            "01010101",
+            "0xFFFFFFFF",
+            "ffffffff",
+            "Unknown",
+            "UNKNOWN",
+            "n/a",
+            "None",
+        ] {
+            assert_eq!(
+                linux_id(U2720Q.0, U2720Q.1, bogus, "DP-1").0,
+                without,
+                "{bogus:?}"
+            );
+        }
+        for real in ["ABC123", "0x5A3B2C1D", "10", "CN0F1234", "F", "0xFF"] {
+            let id = linux_id(U2720Q.0, U2720Q.1, real, "DP-1").0;
+            assert_eq!(serial_of(&id), Some(real), "{real:?}");
+        }
+    }
+
+    /// Keys of live Linux monitors, as the backend's `Monitor::key` makes
+    /// them from [`linux_ids`].
+    fn live_keys(ids: &[(String, Option<String>)]) -> Vec<MonitorKey<'_>> {
+        ids.iter()
+            .map(|(id, model)| MonitorKey {
+                id,
+                model: model.as_deref(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_linux_monitor_with_a_serial_number_is_the_same_on_every_port() {
+        let laptop = ("BOE", "0x0B44");
+        let before = linux_ids(&[
+            output(U2720Q, "ABC123", "DP-1"),
+            output(laptop, "", "eDP-1"),
+        ]);
+        let after = linux_ids(&[
+            output(laptop, "", "eDP-1"),
+            output(U2720Q, "ABC123", "DP-2"),
+        ]);
+        assert_eq!(before[0], after[1]);
+        assert_eq!(before[1], after[0]);
+        let stored: Vec<_> = before
+            .iter()
+            .map(|(id, _)| MonitorKey::from_id(id))
+            .collect();
+        assert_eq!(
+            match_monitors(&stored, &live_keys(&after)),
+            vec![Some(1), Some(0)]
+        );
+    }
+
+    #[test]
+    fn a_linux_monitor_without_a_serial_number_is_recognized_by_its_model() {
+        let lg = ("GSM", "LG ULTRAWIDE");
+        let before = linux_id(lg.0, lg.1, "", "DP-1");
+        let after = linux_id(lg.0, lg.1, "", "DP-2");
+        assert_ne!(before.0, after.0);
+        assert_eq!(before.1, after.1);
+        let stored = [MonitorKey::from_id(&before.0)];
+        let one = [after.clone()];
+        assert_eq!(match_monitors(&stored, &live_keys(&one)), vec![Some(0)]);
+        // Two of them on other ports: there is no telling which is which.
+        let two = [after, linux_id(lg.0, lg.1, "", "DP-3")];
+        assert_eq!(match_monitors(&stored, &live_keys(&two)), vec![None]);
+    }
+
+    #[test]
+    fn two_linux_monitors_never_share_an_identifier() {
+        // Twins with the same made-up serial number.
+        let ids = linux_ids(&[
+            output(U2720Q, "SERIAL0001", "DP-1"),
+            output(U2720Q, "SERIAL0001", "DP-2"),
+            output(U2720Q, "OWN", "DP-3"),
+        ]);
+        assert_eq!(ids[0].0, "OUTPUT#Dell Inc. DELL U2720Q##DP-1");
+        assert_eq!(ids[1].0, "OUTPUT#Dell Inc. DELL U2720Q##DP-2");
+        assert_eq!(ids[2].0, "OUTPUT#Dell Inc. DELL U2720Q#OWN");
+        assert!(
+            ids.iter()
+                .all(|(_, key)| key.as_deref() == Some("Dell Inc. DELL U2720Q"))
+        );
+    }
+
+    #[test]
+    fn linux_and_windows_identifiers_are_told_apart() {
+        // Windows forms are not taken for Linux ones and vice versa.
+        assert_eq!(model_of("OUTPUT#M"), None);
+        assert_eq!(model_of("OUTPUT#M#"), None);
+        assert_eq!(model_of("OUTPUT#M##"), None);
+        assert_eq!(model_of("OUTPUT#M#S#DP-1"), None);
+        assert_eq!(model_of("OUTPUT#M#S#"), None);
+        assert_eq!(serial_of("OUTPUT#M##DP-1"), None);
+        assert_eq!(serial_of("OUTPUT#M#"), None);
+        assert_eq!(model_of(r"\\?\OUTPUT#M#S"), None);
+        assert_eq!(model_of(S3422_DOCK_A), Some("DELD12C"));
+        assert_eq!(serial_of(&serial_id("DELD12C", "GSR6KK3")), Some("GSR6KK3"));
+        // Linux identifiers stand for themselves: there is no registry.
+        let id = linux_id(U2720Q.0, U2720Q.1, "ABC123", "DP-1").0;
+        assert_eq!(current_id(&id, &[]), id);
+        assert!(refers_to(&id, &id, &registry()));
     }
 
     #[test]

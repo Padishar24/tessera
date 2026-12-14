@@ -18,6 +18,7 @@ pub mod hints;
 pub mod hotkeys;
 pub mod icon;
 pub mod instance;
+pub mod keysym;
 pub mod launcher;
 pub mod menu;
 pub mod monitor;
