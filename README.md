@@ -72,7 +72,9 @@ terminal inside another Wayland session it opens as a window there, handy for tr
 river runs `~/.config/river/init`, which starts Tessera last (put `tessera` on your `PATH`, or
 change the path there); [`packaging/linux/river-init`](packaging/linux/river-init) is the
 example. Until Tessera's own task bar is ported, use [waybar](https://github.com/Alexays/Waybar)
-for a bar and the system tray.
+for a bar and the system tray. Ubuntu's `waybar` and `mako-notifier` packages enable systemd
+services that start them in every session, COSMIC's included; the river init starts them itself,
+so turn those off with `systemctl --user mask waybar.service mako.service`.
 
 On Linux the configuration lives in `~/.config/tessera/`, the logs in
 `~/.local/state/tessera/logs`; `tesserac` talks to the daemon over
