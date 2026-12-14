@@ -11,6 +11,9 @@ repository.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 dirs.workspace = true
+# App icons: PNG files and SVG files of the icon themes.
+png = "0.18"
+resvg = { version = "0.51", default-features = false, features = ["svgz"] }
 # Peer credentials of the IPC socket and the own user id.
 rustix = { version = "1", features = ["net", "process"] }
 serde_json.workspace = true
