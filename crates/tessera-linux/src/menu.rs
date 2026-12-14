@@ -126,7 +126,7 @@ fn run(x: i32, y: i32, items: &[Item], style: &Style) -> anyhow::Result<Option<u
     river::run_modal(|| {
         let events: Vec<_> = queue.borrow_mut().drain(..).collect();
         for (source, event) in events {
-            tracing::debug!(?source, ?event, "Menu input");
+            tracing::trace!(?source, ?event, "Menu input");
             let point = |x: f64, y: f64| (area.x + x.floor() as i32, area.y + y.floor() as i32);
             match (source, event) {
                 (Source::Panels, SurfaceEvent::Motion { x, y }) => {

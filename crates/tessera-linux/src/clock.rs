@@ -131,7 +131,7 @@ fn locale_names() -> Option<Names> {
     let list = |first: libc::nl_item, count: libc::nl_item| -> Vec<String> {
         (0..count).map(|i| item(first + i)).collect()
     };
-    let names = Names {
+    let mut names = Names {
         short_days: list(libc::ABDAY_1, 7).try_into().ok()?,
         days: list(libc::DAY_1, 7).try_into().ok()?,
         short_months: list(libc::ABMON_1, 12).try_into().ok()?,
@@ -139,6 +139,13 @@ fn locale_names() -> Option<Names> {
         am: item(libc::AM_STR),
         pm: item(libc::PM_STR),
     };
+    // Locales that write 24 hours (de_DE, fr_FR, ...) have no AM/PM
+    // markers; a 12-hour picture would then not tell morning from
+    // evening. Windows shows "AM"/"PM" for them, so does Tessera.
+    if names.am.is_empty() || names.pm.is_empty() {
+        names.am = "AM".into();
+        names.pm = "PM".into();
+    }
     // SAFETY: created above, not used afterwards.
     unsafe { libc::freelocale(locale) };
     (!names.days[0].is_empty()).then_some(names)
