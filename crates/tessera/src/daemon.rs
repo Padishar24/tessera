@@ -2,11 +2,18 @@
 //! window manager. Runs on the main thread.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use anyhow::Context;
+use platform::events::{self, Event, EventHooks};
+use platform::explorer;
+use platform::hotkeys::{HookEvent, Hotkeys};
+use platform::msgloop::{self, MessageWindow, Timers, Waker};
+use platform::pipe::{EventHub, Reply};
+use platform::shell::{self, MessageKind};
+use platform::vdesk::{self, DesktopListener, DesktopManager, DesktopNotice};
+use platform::{position, window};
 use tessera_core::action::{Action, DEFAULT_KEY_MODE};
 use tessera_core::config::{AutoApply, LoadedConfig, Memory};
 use tessera_core::display::{Command, DisplayWatcher, RetryStep, SceneStep, Timer};
@@ -16,15 +23,6 @@ use tessera_core::keys::Modifiers;
 use tessera_core::placement::PlacementStore;
 use tessera_core::scene::Scenes;
 use tessera_core::state::SavedState;
-use tessera_win::events::{self, Event, EventHooks};
-use tessera_win::explorer;
-use tessera_win::hotkeys::{HookEvent, Hotkeys};
-use tessera_win::msgloop::{self, MessageWindow, Timers, Waker};
-use tessera_win::pipe::{EventHub, Reply};
-use tessera_win::shell::{self, MessageKind};
-use tessera_win::vdesk::{self, DesktopListener, DesktopManager, DesktopNotice};
-use tessera_win::{position, window};
-use tray_icon::menu::{MenuEvent, MenuId};
 
 use crate::paths::{self, load_config};
 use crate::tray;
@@ -72,7 +70,7 @@ const SCENES_HEADER: &str = "\
 
 /// Events from other threads or callbacks for the main thread.
 enum AppEvent {
-    Menu(MenuId),
+    Menu(String),
     Hotkey(Action),
     /// Key pressed while window hints capture the keyboard.
     HintKey(u16, Modifiers),
@@ -112,7 +110,7 @@ struct Daemon {
 }
 
 pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
-    let Some(_instance) = tessera_win::instance::SingleInstance::acquire(INSTANCE_NAME)? else {
+    let Some(_instance) = platform::instance::SingleInstance::acquire(INSTANCE_NAME)? else {
         tracing::warn!("Tessera is already running");
         shell::message_box(TITLE, "Tessera is already running.", MessageKind::Info);
         return Ok(());
@@ -120,7 +118,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
 
     // Switch an autostart entry under the former name over to this exe.
     if let Ok(exe) = std::env::current_exe() {
-        match tessera_win::autostart::migrate_legacy(&exe) {
+        match platform::autostart::migrate_legacy(&exe) {
             Ok(true) => tracing::info!("Autostart switched from TilingMgr to Tessera"),
             Ok(false) => {}
             Err(e) => tracing::warn!("Could not switch old autostart entry: {e:#}"),
@@ -174,10 +172,10 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     let (tx, app_events) = mpsc::channel();
 
     let menu_tx = tx.clone();
-    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        let _ = menu_tx.send(AppEvent::Menu(event.id));
+    tray::set_handler(Some(move |id| {
+        let _ = menu_tx.send(AppEvent::Menu(id));
         waker.wake();
-    })));
+    }));
     let hotkey_tx = tx.clone();
     let hotkeys = Hotkeys::start(move |event| {
         let _ = hotkey_tx.send(match event {
@@ -205,11 +203,11 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     .inspect_err(|e| tracing::warn!("Automatic reload not available: {e:#}"))
     .ok();
     let hub = EventHub::new();
-    if let Err(e) = tessera_win::pipe::serve(move |line| handle_ipc_line(line, &tx, waker), &hub) {
+    if let Err(e) = platform::pipe::serve(move |line| handle_ipc_line(line, &tx, waker), &hub) {
         tracing::error!("IPC not available, tesserac cannot reach the daemon: {e:#}");
     }
 
-    let tray = tray::create(tessera_win::autostart::is_enabled())?;
+    let tray = tray::create(platform::autostart::is_enabled())?;
     let desktop_notices = desktop_listener.is_some();
     let mut daemon = Daemon {
         config_path,
@@ -276,7 +274,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
     daemon.wm.end_privacy();
     daemon.save_placement();
     daemon.wm.shutdown();
-    MenuEvent::set_event_handler(None);
+    tray::set_handler(None::<fn(String)>);
     drop(daemon);
     drop(window);
     tracing::info!("Tessera stopped");
@@ -320,7 +318,7 @@ impl Daemon {
     fn process_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                AppEvent::Menu(id) => self.on_menu(id.as_ref()),
+                AppEvent::Menu(id) => self.on_menu(&id),
                 AppEvent::Hotkey(action) => {
                     let before = position::foreground();
                     if let Err(message) = self.run_action(action) {
@@ -939,10 +937,10 @@ The previous configuration remains active."
     }
 
     fn toggle_autostart(&mut self) {
-        let enabled = !tessera_win::autostart::is_enabled();
+        let enabled = !platform::autostart::is_enabled();
         let result = std::env::current_exe()
             .map_err(anyhow::Error::from)
-            .and_then(|exe| tessera_win::autostart::set(enabled, &exe));
+            .and_then(|exe| platform::autostart::set(enabled, &exe));
         match result {
             Ok(()) => tracing::info!(enabled, "Autostart changed"),
             Err(e) => {
@@ -950,9 +948,7 @@ The previous configuration remains active."
                 shell::message_box_async(TITLE, &format!("{e:#}"), MessageKind::Warning);
             }
         }
-        self.tray
-            .autostart
-            .set_checked(tessera_win::autostart::is_enabled());
+        self.tray.set_autostart(platform::autostart::is_enabled());
     }
 
     /// Starts the zone editor as a separate process for the current monitor.

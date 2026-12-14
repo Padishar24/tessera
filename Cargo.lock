@@ -3443,6 +3443,7 @@ dependencies = [
  "serde_json",
  "tessera-core",
  "tessera-editor",
+ "tessera-linux",
  "tessera-win",
  "tracing",
  "tracing-appender",
@@ -3471,9 +3472,21 @@ dependencies = [
  "eframe",
  "raw-window-handle",
  "tessera-core",
+ "tessera-linux",
  "tessera-win",
  "toml",
  "toml_edit",
+ "tracing",
+]
+
+[[package]]
+name = "tessera-linux"
+version = "2.0.24"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tessera-core",
+ "thiserror 2.0.21",
  "tracing",
 ]
 

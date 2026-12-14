@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Color32, RichText};
+use platform::hotkeys::key_exists;
+use platform::recorder::{Recorded, Recorder};
 use tessera_core::action::{Action, Group};
 use tessera_core::config::Config;
 use tessera_core::keys::{KeyCombo, windows_function};
 use tessera_core::layout::DEFAULT_LAYOUTS;
 use tessera_core::shortcuts::{Binding, Entry, Invalid, Overview, Source};
-use tessera_win::hotkeys::key_exists;
-use tessera_win::recorder::{Recorded, Recorder};
 
 use crate::{config_store, widgets};
 

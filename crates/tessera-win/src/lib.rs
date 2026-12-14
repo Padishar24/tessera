@@ -1,4 +1,6 @@
-//! Win32 platform layer for Tessera.
+//! Win32 platform layer for Tessera. Empty on other systems: there the
+//! `tessera-linux` crate takes its place (as `platform`, see the manifests).
+#![cfg(windows)]
 
 pub mod apps;
 pub mod autostart;

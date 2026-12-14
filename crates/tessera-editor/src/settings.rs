@@ -120,7 +120,7 @@ impl Connected {
 
 /// The monitors Tessera arranges now; none if it does not run.
 fn connected_monitors() -> Vec<Connected> {
-    match tessera_win::pipe::call(&Request::QueryState, Duration::from_secs(2)) {
+    match platform::pipe::call(&Request::QueryState, Duration::from_secs(2)) {
         Ok(Response::State(state)) => state
             .monitors
             .into_iter()

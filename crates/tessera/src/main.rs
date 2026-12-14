@@ -3,13 +3,20 @@
 
 #![windows_subsystem = "windows"]
 
+// The platform layer: `tessera-win` on Windows, `tessera-linux` on Linux. Both
+// have the same module API, so the code uses either one as `platform`.
+#[cfg(target_os = "linux")]
+extern crate tessera_linux as platform;
+#[cfg(windows)]
+extern crate tessera_win as platform;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use platform::shell::{self, MessageKind};
 use tessera::{daemon, logging, paths};
 use tessera_core::config::LoadedConfig;
-use tessera_win::shell::{self, MessageKind};
 
 /// Tessera – zones and auto-tiling for Windows.
 #[derive(Parser)]

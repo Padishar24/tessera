@@ -5,9 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use platform::package;
 use tessera_core::config::{DEFAULT_CONFIG, LoadedConfig};
 use tessera_core::layout::DEFAULT_LAYOUTS;
-use tessera_win::package;
 
 const APP_DIR: &str = "Tessera";
 /// Folder under the former project name.

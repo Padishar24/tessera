@@ -4,19 +4,22 @@
 //! wake the main thread; nothing here waits on it.
 
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use platform::msgloop::Waker;
+use platform::sensors::{
+    Audio, ComThread, Media, MediaCommand, MediaReader, Network, NetworkReader, Volume,
+};
 use tessera_core::config::{BarPosition, TaskBar, TaskBarModule};
 use tessera_core::launcher::split_command;
 use tessera_core::scratchpad::expand_env;
-use tessera_win::msgloop::Waker;
-use tessera_win::sensors::{
-    Audio, ComThread, Media, MediaCommand, MediaReader, Network, NetworkReader, Volume,
-};
 
 /// How often each reading is taken.
 const VOLUME_EVERY: Duration = Duration::from_millis(400);
@@ -26,6 +29,7 @@ const MEDIA_EVERY: Duration = Duration::from_secs(1);
 const MAX_OUTPUT: u64 = 64 * 1024;
 const MAX_CHARS: usize = 200;
 /// `CREATE_NO_WINDOW`: console programs get no window.
+#[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000;
 
 pub(super) enum Reading {
@@ -322,6 +326,7 @@ fn watch_media(commands: Receiver<MediaCommand>, tx: Outbox) -> impl FnOnce() + 
 
 /// The program and the rest of `line`, with `%VARIABLES%` expanded, as a
 /// process that prints into a pipe and shows no window.
+#[cfg(windows)]
 fn command_for(line: &str) -> Option<Command> {
     let expanded = expand_env(line, |name| std::env::var(name).ok());
     let (program, parameters) = split_command(&expanded)?;
@@ -333,6 +338,46 @@ fn command_for(line: &str) -> Option<Command> {
         .stderr(Stdio::null())
         .creation_flags(NO_WINDOW);
     Some(command)
+}
+
+/// `line`, with `%VARIABLES%` expanded, as a command line for `sh` (which
+/// expands `$VARIABLES` itself) that prints into a pipe. It runs in a process
+/// group of its own, so that [`stop`] also ends what it started.
+#[cfg(unix)]
+fn command_for(line: &str) -> Option<Command> {
+    let expanded = expand_env(line, |name| std::env::var(name).ok());
+    split_command(&expanded)?;
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(expanded)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    Some(command)
+}
+
+/// Stops a command that took too long.
+#[cfg(windows)]
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+}
+
+/// Stops a command that took too long, with everything it started (its
+/// process group, see [`command_for`]): `sh -c` runs pipelines and scripts
+/// in processes of their own.
+#[cfg(unix)]
+fn stop(child: &mut Child) {
+    let group = format!("-{}", child.id());
+    let killed = Command::new("kill")
+        .args(["-KILL", "--", &group])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !killed {
+        let _ = child.kill();
+    }
 }
 
 /// The text a module shows of `output`: its first line that is not empty,
@@ -440,7 +485,7 @@ fn run_once(
                 command = line,
                 "Task bar module took too long and was stopped"
             );
-            let _ = child.kill();
+            stop(&mut child);
             None
         }
     };
@@ -461,7 +506,12 @@ mod tests {
 
     #[test]
     fn a_command_runs_without_a_window_and_its_output_is_read() {
-        let mut command = command_for("cmd /c echo hello %USERNAME%").unwrap();
+        let line = if cfg!(windows) {
+            "cmd /c echo hello %USERNAME%"
+        } else {
+            "echo hello %HOME%"
+        };
+        let mut command = command_for(line).unwrap();
         let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let text = run_once(child, stdout, Duration::from_secs(10), "test").unwrap();
@@ -471,7 +521,12 @@ mod tests {
 
     #[test]
     fn a_command_that_takes_too_long_is_stopped() {
-        let mut command = command_for("ping -n 30 127.0.0.1").unwrap();
+        let line = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30; echo late"
+        };
+        let mut command = command_for(line).unwrap();
         let mut child = command.spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let started = std::time::Instant::now();

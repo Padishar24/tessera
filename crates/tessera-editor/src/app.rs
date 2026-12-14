@@ -8,6 +8,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Pos2, Sense, Stroke, StrokeKind,
     Vec2,
 };
+use platform::position;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tessera_core::config::Color;
 use tessera_core::geometry::Rect;
@@ -15,7 +16,6 @@ use tessera_core::ipc::{Request, Response};
 use tessera_core::layout::{Layouts, SplitSpec, Template, template_spec};
 use tessera_core::layout_edit::Path;
 use tessera_core::tree::Orientation;
-use tessera_win::position;
 
 use crate::store;
 
@@ -654,7 +654,7 @@ fn color(c: Color, alpha: f32) -> Color32 {
 
 /// A request to the running daemon.
 fn send(request: &Request) -> Result<(), String> {
-    match tessera_win::pipe::call(request, Duration::from_secs(5)) {
+    match platform::pipe::call(request, Duration::from_secs(5)) {
         Ok(Response::Ok) => Ok(()),
         Ok(Response::Error { message }) => Err(message),
         Ok(Response::State(_) | Response::Scenes { .. }) => {

@@ -12,6 +12,7 @@ repository = "https://github.com/Padishar24/tessera"
 [workspace.dependencies]
 tessera-core = { path = "crates/tessera-core" }
 tessera-win = { path = "crates/tessera-win" }
+tessera-linux = { path = "crates/tessera-linux" }
 tessera-editor = { path = "crates/tessera-editor" }
 
 anyhow = "1"

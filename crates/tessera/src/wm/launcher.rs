@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use platform::apps::{self, App};
+use platform::icon::{self, Icon};
+use platform::launcher::{LauncherInput, LauncherKey, LauncherWindow, Row, View};
+use platform::msgloop::Waker;
+use platform::shell;
+use platform::window::{self, Window};
 use tessera_core::launcher::{self as search, History, Hit, OpenWindow};
 use tessera_core::scratchpad::expand_env;
-use tessera_win::apps::{self, App};
-use tessera_win::icon::{self, Icon};
-use tessera_win::launcher::{LauncherInput, LauncherKey, LauncherWindow, Row, View};
-use tessera_win::msgloop::Waker;
-use tessera_win::shell;
-use tessera_win::window::{self, Window};
 
 use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, WsKey, position};
 use crate::paths;
@@ -881,7 +881,7 @@ impl Wm {
                 session.query.truncate(start);
             }
             LauncherInput::Key(LauncherKey::Paste) => {
-                if let Some(text) = tessera_win::launcher::clipboard_text() {
+                if let Some(text) = platform::launcher::clipboard_text() {
                     session.query.push_str(&text);
                 }
             }
@@ -1113,7 +1113,8 @@ fn start_command(line: &str) -> Result<Option<String>, String> {
             .file_name()?
             .to_string_lossy()
             .into_owned();
-        (!name.contains('.') && !name.contains(':')).then(|| format!("{name}.exe"))
+        (cfg!(windows) && !name.contains('.') && !name.contains(':'))
+            .then(|| format!("{name}.exe"))
     }))
 }
 
@@ -1131,6 +1132,7 @@ fn program_name(exe: &str) -> String {
 }
 
 /// File name of a program path if it is an `.exe`, e.g. `Code.exe`.
+#[cfg(windows)]
 fn program_file(path: &str) -> Option<String> {
     let path = Path::new(path);
     path.extension()
@@ -1140,11 +1142,21 @@ fn program_file(path: &str) -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned())
 }
 
+/// File name of a program path, e.g. `foot`: under Wayland a window is
+/// known by its app_id, which most programs set to that name.
+#[cfg(not(windows))]
+fn program_file(path: &str) -> Option<String> {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn program_file_takes_only_exe_files() {
         assert_eq!(
             program_file(r"C:\Program Files\App\App.EXE"),
@@ -1152,6 +1164,14 @@ mod tests {
         );
         assert_eq!(program_file(r"C:\WINDOWS\system32\eventvwr.msc"), None);
         assert_eq!(program_file("notepad"), None);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn program_file_is_the_file_name() {
+        assert_eq!(program_file("/usr/bin/foot"), Some("foot".into()));
+        assert_eq!(program_file("firefox"), Some("firefox".into()));
+        assert_eq!(program_file(""), None);
     }
 
     #[test]

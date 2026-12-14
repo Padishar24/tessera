@@ -5,6 +5,26 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use platform::clock;
+use platform::events::{MouseButton, WindowEvent};
+use platform::health;
+use platform::hints::{Hint, HintOverlay, HintStyle};
+use platform::menu::Item as MenuItem;
+use platform::monitor::{self, Monitor};
+use platform::msgloop::Timers;
+use platform::overlay::{Scene, Style, ZoneOverlay};
+use platform::position;
+use platform::power::{self, PowerAction};
+use platform::preview::Preview;
+use platform::sensors::MediaCommand;
+use platform::tabbar::{TabBar, TabHit, Tabs};
+use platform::taskbar::{
+    self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, SpaceButton,
+    SpaceState, Spot, Task, TaskBar, TaskState, ZoneButton,
+};
+use platform::tooltip::Tooltip;
+use platform::vdesk::{self, DesktopManager, DesktopNotice};
+use platform::window::{self, Cloak, Window};
 use tessera_core::action::{Action, Count, Cycle, Direction, Resize};
 use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig, WorkspaceMode};
 use tessera_core::geometry::{Rect, scale_px};
@@ -30,26 +50,6 @@ use tessera_core::workspace::Zone;
 use tessera_core::workspace::{
     DropSide, DropTarget, GROUP_LAYOUT, GroupTag, Workspace, ZoneContent,
 };
-use tessera_win::clock;
-use tessera_win::events::{MouseButton, WindowEvent};
-use tessera_win::health;
-use tessera_win::hints::{Hint, HintOverlay, HintStyle};
-use tessera_win::menu::Item as MenuItem;
-use tessera_win::monitor::{self, Monitor};
-use tessera_win::msgloop::Timers;
-use tessera_win::overlay::{Scene, Style, ZoneOverlay};
-use tessera_win::position;
-use tessera_win::power::{self, PowerAction};
-use tessera_win::preview::Preview;
-use tessera_win::sensors::MediaCommand;
-use tessera_win::tabbar::{TabBar, TabHit, Tabs};
-use tessera_win::taskbar::{
-    self, Bar, BarHit, DragMark, DropMark, Indicator, IndicatorKind, Segment, SpaceButton,
-    SpaceState, Spot, Task, TaskBar, TaskState, ZoneButton,
-};
-use tessera_win::tooltip::Tooltip;
-use tessera_win::vdesk::{self, DesktopManager, DesktopNotice};
-use tessera_win::window::{self, Cloak, Window};
 
 mod launcher;
 mod modules;
@@ -1458,7 +1458,7 @@ impl Wm {
             (Some(BarHit::Clock), MouseButton::Left) => {
                 let command = self.config.config.taskbar.clock_command.trim();
                 if !command.is_empty()
-                    && let Err(e) = tessera_win::shell::open(command)
+                    && let Err(e) = platform::shell::open(command)
                 {
                     tracing::warn!("taskbar.clock_command {command}: {e:#}");
                 }
@@ -1495,7 +1495,7 @@ impl Wm {
     /// middle button: the next one); a module runs its `click`.
     fn indicator_clicked(&mut self, bar: usize, kind: IndicatorKind, button: MouseButton) {
         let open = |target: &str| {
-            if let Err(e) = tessera_win::shell::open(target) {
+            if let Err(e) = platform::shell::open(target) {
                 tracing::warn!("{target}: {e:#}");
             }
         };
@@ -1567,7 +1567,7 @@ impl Wm {
             Some(MENU_MEDIA_PREVIOUS) => self.modules.media(MediaCommand::Previous),
             Some(MENU_MEDIA_PLAYER) => {
                 let target = format!("shell:AppsFolder\\{}", media.app);
-                if let Err(e) = tessera_win::shell::open(&target) {
+                if let Err(e) = platform::shell::open(&target) {
                     tracing::warn!("{target}: {e:#}");
                 }
             }
@@ -4666,7 +4666,7 @@ impl Wm {
             .pending
             .iter()
             .any(|p| p.app_id.is_some())
-            .then(|| tessera_win::apps::window_app_id(window))
+            .then(|| platform::apps::window_app_id(window))
             .flatten();
         let index = self
             .pending
@@ -4699,7 +4699,7 @@ impl Wm {
         let Some(tracked) = self.windows.get(&window) else {
             return;
         };
-        let app_id = tessera_win::apps::window_app_id(window);
+        let app_id = platform::apps::window_app_id(window);
         let (exe, class) = (tracked.exe.clone(), tracked.class.clone());
         self.pending.retain(|p| {
             let keep = p.class.is_some()

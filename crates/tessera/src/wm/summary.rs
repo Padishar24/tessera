@@ -3,10 +3,10 @@
 
 use std::collections::BTreeMap;
 
+use platform::monitor;
+use platform::position;
+use platform::window::Window;
 use tessera_core::events::{MonitorSummary, Summary, WindowSummary, WorkspaceSummary};
-use tessera_win::monitor;
-use tessera_win::position;
-use tessera_win::window::Window;
 
 use super::{Mode, Wm};
 

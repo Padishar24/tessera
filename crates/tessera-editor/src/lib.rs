@@ -3,6 +3,13 @@
 //! `tessera settings`) so that their event loop does not get in the way of
 //! the daemon's.
 
+// The platform layer: `tessera-win` on Windows, `tessera-linux` on Linux. Both
+// have the same module API, so the code uses either one as `platform`.
+#[cfg(target_os = "linux")]
+extern crate tessera_linux as platform;
+#[cfg(windows)]
+extern crate tessera_win as platform;
+
 mod app;
 pub mod config_store;
 mod settings;
@@ -14,10 +21,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui;
+use platform::{monitor, position};
 use tessera_core::config::LoadedConfig;
 use tessera_core::ipc::{Request, Response};
 use tessera_core::layout::DEFAULT_LAYOUTS;
-use tessera_win::{monitor, position};
 
 pub struct Options {
     pub config: LoadedConfig,
@@ -29,7 +36,7 @@ pub struct Options {
 }
 
 pub fn run(options: Options) -> anyhow::Result<()> {
-    let Some(_instance) = tessera_win::instance::SingleInstance::acquire("Tessera.Editor")? else {
+    let Some(_instance) = platform::instance::SingleInstance::acquire("Tessera.Editor")? else {
         tracing::info!("zone editor is already open");
         return Ok(());
     };
@@ -89,7 +96,7 @@ pub fn run(options: Options) -> anyhow::Result<()> {
         ..Default::default()
     };
     // Which layouts the monitors are currently using – only known if the daemon is running.
-    let usage = match tessera_win::pipe::call(&Request::QueryState, Duration::from_secs(2)) {
+    let usage = match platform::pipe::call(&Request::QueryState, Duration::from_secs(2)) {
         Ok(Response::State(state)) => state
             .monitors
             .into_iter()
@@ -121,9 +128,8 @@ pub fn run(options: Options) -> anyhow::Result<()> {
 /// Opens the shortcuts window for `config_path`; if it is open already,
 /// brings it to the front.
 pub fn run_shortcuts(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Result<()> {
-    let Some(_instance) = tessera_win::instance::SingleInstance::acquire("Tessera.Shortcuts")?
-    else {
-        if let Some(window) = tessera_win::window::enumerate()
+    let Some(_instance) = platform::instance::SingleInstance::acquire("Tessera.Shortcuts")? else {
+        if let Some(window) = platform::window::enumerate()
             .into_iter()
             .find(|w| w.title() == shortcuts::TITLE)
         {
@@ -158,9 +164,8 @@ pub fn run_shortcuts(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Res
 /// Opens the settings window for `config_path`; if it is open already,
 /// brings it to the front.
 pub fn run_settings(config_path: PathBuf, layouts_path: PathBuf) -> anyhow::Result<()> {
-    let Some(_instance) = tessera_win::instance::SingleInstance::acquire("Tessera.Settings")?
-    else {
-        if let Some(window) = tessera_win::window::enumerate()
+    let Some(_instance) = platform::instance::SingleInstance::acquire("Tessera.Settings")? else {
+        if let Some(window) = platform::window::enumerate()
             .into_iter()
             .find(|w| w.title() == settings::TITLE)
         {

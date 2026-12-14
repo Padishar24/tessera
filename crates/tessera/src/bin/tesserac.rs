@@ -1,5 +1,12 @@
 //! `tesserac.exe` – command line for controlling and diagnosing the daemon.
 
+// The platform layer: `tessera-win` on Windows, `tessera-linux` on Linux. Both
+// have the same module API, so the code uses either one as `platform`.
+#[cfg(target_os = "linux")]
+extern crate tessera_linux as platform;
+#[cfg(windows)]
+extern crate tessera_win as platform;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -131,7 +138,7 @@ fn main() -> ExitCode {
         } => vdesk_probe(),
         Command::Desktop {
             command: DesktopCommand::New,
-        } => report(tessera_win::vdesk::create()),
+        } => report(platform::vdesk::create()),
         Command::Desktop {
             command: DesktopCommand::Remove { number },
         } => {
@@ -140,7 +147,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let fallback = if number == 1 { 1 } else { 0 };
-            report(tessera_win::vdesk::remove(number - 1, fallback))
+            report(platform::vdesk::remove(number - 1, fallback))
         }
         Command::Paths => {
             println!("Configuration: {}", paths::config_file().display());
@@ -156,7 +163,7 @@ fn subscribe(events: Vec<String>) -> ExitCode {
     use std::io::Write;
     let request = Request::Subscribe { events };
     let mut out = std::io::stdout().lock();
-    let result = tessera_win::pipe::subscribe(&request, Duration::from_secs(10), |line| {
+    let result = platform::pipe::subscribe(&request, Duration::from_secs(10), |line| {
         // Stop once nobody reads the output any more (e.g. a closed pipe).
         writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
     });
@@ -171,7 +178,7 @@ fn subscribe(events: Vec<String>) -> ExitCode {
 
 /// Sends a request to the daemon; errors have already been printed.
 fn send(request: &Request) -> Option<Response> {
-    tessera_win::pipe::call(request, Duration::from_secs(10))
+    platform::pipe::call(request, Duration::from_secs(10))
         .inspect_err(|e| eprintln!("{e}"))
         .ok()
 }
@@ -436,9 +443,9 @@ fn report(result: Result<(), String>) -> ExitCode {
 }
 
 fn vdesk_probe() -> ExitCode {
-    let build = tessera_win::vdesk::os_build().unwrap_or_else(|| "unknown".into());
+    let build = platform::vdesk::os_build().unwrap_or_else(|| "unknown".into());
     println!("Windows build: {build} (winvd requires at least 26100.2605)");
-    match tessera_win::vdesk::probe() {
+    match platform::vdesk::probe() {
         Ok(result) => {
             println!("{} virtual desktops:", result.desktops.len());
             for d in &result.desktops {

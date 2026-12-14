@@ -1,4 +1,14 @@
 fn main() {
+    // Resources (manifest, icon, version info) exist only for Windows programs.
+    // `TESSERA_NO_RESOURCES` skips them, so that the Windows target can be
+    // type-checked on another system (`cargo check --target ...-windows-msvc`),
+    // which has no resource compiler.
+    println!("cargo:rerun-if-env-changed=TESSERA_NO_RESOURCES");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var_os("TESSERA_NO_RESOURCES").is_some()
+    {
+        return;
+    }
     for file in [
         "tessera.rc",
         "tesserac.rc",
