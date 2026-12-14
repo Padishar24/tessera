@@ -170,12 +170,16 @@ fn handle(input: Input, after_message: &mut dyn FnMut()) -> anyhow::Result<()> {
                 m.begin_render();
                 m.finish_render()
             });
+            if !requests.is_empty() {
+                tracing::trace!(?requests, "render sequence");
+            }
             with_conn(|c| {
                 c.send(requests);
                 c.render_finish();
             });
         }
         input => {
+            tracing::trace!(?input, "from river");
             with_model(|m| m.apply(input));
             deliver_keys();
         }
@@ -193,6 +197,9 @@ fn finish_manage(after_message: &mut dyn FnMut()) -> anyhow::Result<()> {
         }
     }
     let requests = with_model(Model::finish_manage);
+    if !requests.is_empty() {
+        tracing::trace!(?requests, "manage sequence");
+    }
     with_conn(|c| {
         c.send(requests);
         c.manage_finish();
