@@ -1303,6 +1303,26 @@ impl Wm {
             }
             return;
         }
+        // Under Wayland a program may set or change its minimum size after
+        // the window was managed; the backend then reports this event, and
+        // asking it is a cheap look-up. (On Windows asking means a message to
+        // the program, and the size is known when the window is managed.)
+        if cfg!(not(windows)) {
+            let min_size = window
+                .min_size()
+                .map(|(width, height)| MinSize::new(width, height));
+            if tracked.min_size != min_size {
+                tracked.min_size = min_size;
+                tracing::debug!(hwnd = window.id(), ?min_size, "Minimum size changed");
+                if tracked.mode == Mode::Tiled
+                    && !tracked.minimized
+                    && let Some(key) = self.workspace_of(window)
+                {
+                    self.apply(&key);
+                    return;
+                }
+            }
+        }
         let Some(target) = self.drift_target_of(window) else {
             return;
         };

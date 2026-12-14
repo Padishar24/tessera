@@ -613,9 +613,20 @@ impl Model {
                 max_width,
                 max_height,
             } => {
-                if let Some(w) = self.windows.get_mut(&window) {
-                    w.min = (min_width.max(0), min_height.max(0));
-                    w.max = (max_width.max(0), max_height.max(0));
+                let Some(w) = self.windows.get_mut(&window) else {
+                    return;
+                };
+                let min = (min_width.max(0), min_height.max(0));
+                let changed = w.min != min;
+                w.min = min;
+                w.max = (max_width.max(0), max_height.max(0));
+                // Programs may set or change their minimum size after the
+                // window was announced (Qt apps once their layout is built):
+                // Tessera reads it again with this event, so that tiles are
+                // not made smaller than the window allows (and it covers its
+                // neighbors).
+                if changed && w.announced {
+                    self.event(WindowEvent::LocationChanged, window, true);
                 }
             }
             Input::Dimensions {
@@ -2043,6 +2054,32 @@ mod tests {
             m.rect(1),
             Rect::new(0, 0, 990 + 2 * BORDER, 790 + 2 * BORDER)
         );
+    }
+
+    #[test]
+    fn later_minimum_size_is_reported() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        m.take_events();
+        let hint = |min_width| Input::DimensionsHint {
+            window: 1,
+            min_width,
+            min_height: 600,
+            max_width: 0,
+            max_height: 0,
+        };
+        m.apply(hint(1145));
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            window_events(&m.take_events()),
+            [(WindowEvent::LocationChanged, 1)]
+        );
+        assert_eq!(m.min_size(1), Some((1145 + 2 * BORDER, 600 + 2 * BORDER)));
+        m.finish_manage();
+        // The same hint again is no news.
+        m.apply(hint(1145));
+        m.apply(Input::ManageStart);
+        assert_eq!(window_events(&m.take_events()), []);
     }
 
     #[test]
