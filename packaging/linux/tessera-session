@@ -7,7 +7,7 @@
 # as a window there: handy for trying things out without logging out.
 
 PREFIX=@PREFIX@
-export PATH="$PREFIX/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$PREFIX/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 export LD_LIBRARY_PATH="$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export XDG_CURRENT_DESKTOP=river
 export XDG_SESSION_DESKTOP=river
