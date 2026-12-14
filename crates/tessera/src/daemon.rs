@@ -18,7 +18,8 @@ use tessera_core::action::{Action, DEFAULT_KEY_MODE};
 use tessera_core::config::{AutoApply, LoadedConfig, Memory};
 use tessera_core::display::{Command, DisplayWatcher, RetryStep, SceneStep, Timer};
 use tessera_core::events::{self as change, Event as Change, Summary};
-use tessera_core::ipc::{Request, Response, SceneSummary};
+use tessera_core::geometry::Rect;
+use tessera_core::ipc::{MAX_SHORTCUT_SUSPENSION_SECS, Request, Response, SceneSummary, app_id};
 use tessera_core::keys::Modifiers;
 use tessera_core::placement::PlacementStore;
 use tessera_core::scene::Scenes;
@@ -52,6 +53,9 @@ const MONITOR_RETRY_TIMER: usize = 104;
 const TASKBAR_TIMER: usize = 105;
 const TASKBAR_DELAY_MS: u32 = 150;
 const DISPLAY_TIMER: usize = 106;
+/// Timer: switch the shortcuts on again once the time a window asked for
+/// with [`Request::SuspendShortcuts`] is up.
+const SUSPEND_TIMER: usize = 107;
 /// First lines of `scenes.toml`.
 const SCENES_HEADER: &str = "\
 # Tessera - saved scenes
@@ -100,6 +104,9 @@ struct Daemon {
     capturing: bool,
     /// The key mode whose keys count (`None`: those of `[keybindings]`).
     key_mode: Option<String>,
+    /// The shortcuts are off while the shortcuts window records a
+    /// combination ([`Request::SuspendShortcuts`]).
+    shortcuts_suspended: bool,
     tray: tray::Tray,
     /// When the monitors are read and the automatic scene is applied.
     displays: DisplayWatcher,
@@ -229,6 +236,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         saved_placement: String::new(),
         capturing: false,
         key_mode: None,
+        shortcuts_suspended: false,
         tray,
         displays: DisplayWatcher::default(),
         hub,
@@ -354,6 +362,7 @@ impl Daemon {
                 Event::Window(kind, window) => self.wm.on_window_event(kind, window),
                 Event::DisplayChanged | Event::WorkAreaChanged => self.on_displays_changing(),
                 Event::Timer(DISPLAY_TIMER) => self.on_monitors_changed(),
+                Event::Timer(SUSPEND_TIMER) => self.suspend_shortcuts(0),
                 Event::Timer(RELOAD_TIMER) => self.on_config_file_changed(),
                 Event::Timer(SAVE_TIMER) => self.save_placement(),
                 Event::Timer(HOOK_TIMER) => self.hotkeys.reinstall(),
@@ -453,7 +462,7 @@ impl Daemon {
             RetryStep::Read => self.refresh_monitors(),
             RetryStep::Wait(command) => self.run_display_command(command),
             RetryStep::GiveUp => {
-                tracing::warn!("Monitors still not identified, using GDI names");
+                tracing::warn!("Monitors still not identified, using their device names");
             }
         }
     }
@@ -475,7 +484,7 @@ impl Daemon {
             self.run_display_command(command);
         }
         if after.gave_up {
-            tracing::warn!("Monitors still not identified, using GDI names");
+            tracing::warn!("Monitors still not identified, using their device names");
         }
     }
 
@@ -729,6 +738,13 @@ impl Daemon {
             Request::DeleteScene { name } => self.delete_scene(&name).map(drop),
             // Taken care of on the IPC thread.
             Request::Subscribe { .. } => Err("subscribe on a connection of its own".into()),
+            Request::ShowOwnWindow { app_id, monitor } => {
+                self.show_own_window(&app_id, monitor.as_deref())
+            }
+            Request::SuspendShortcuts { seconds } => {
+                self.suspend_shortcuts(seconds);
+                Ok(())
+            }
             Request::ListScenes => {
                 return match self.scene_summaries() {
                     Ok(scenes) => Response::Scenes { scenes },
@@ -991,17 +1007,67 @@ The previous configuration remains active."
     }
 
     /// Gives the keyboard hook the shortcuts that count now: those of the
-    /// key mode, otherwise those of `[keybindings]`.
+    /// key mode, otherwise those of `[keybindings]`; none while they are
+    /// suspended.
     fn apply_bindings(&mut self) {
         let config = &self.wm.config;
         let mode = self
             .key_mode
             .as_deref()
             .and_then(|name| config.key_modes.get(name));
-        let bindings = mode.unwrap_or(&config.bindings);
+        let bindings: &[_] = if self.shortcuts_suspended {
+            &[]
+        } else {
+            mode.unwrap_or(&config.bindings)
+        };
         for error in self.hotkeys.set_bindings(bindings, mode.is_some()) {
             tracing::warn!("Shortcut {error}");
         }
+    }
+
+    /// [`Request::SuspendShortcuts`]: no shortcut counts for `seconds`
+    /// (at most [`MAX_SHORTCUT_SUSPENSION_SECS`]), or from now on again
+    /// with 0. A new request replaces the time limit of the previous one.
+    fn suspend_shortcuts(&mut self, seconds: u32) {
+        let seconds = seconds.min(MAX_SHORTCUT_SUSPENSION_SECS);
+        let suspend = seconds > 0;
+        if suspend {
+            self.timers.set(SUSPEND_TIMER, seconds * 1000);
+        } else {
+            self.timers.kill(SUSPEND_TIMER);
+        }
+        if suspend != self.shortcuts_suspended {
+            self.shortcuts_suspended = suspend;
+            tracing::info!(suspend, "Shortcuts suspended for recording");
+            self.apply_bindings();
+        }
+    }
+
+    /// [`Request::ShowOwnWindow`]: raises one of Tessera's own windows
+    /// and, with `monitor`, places it over that monitor's work area. Only
+    /// Tessera's windows (by their app ID), so that the request cannot be
+    /// used to shove arbitrary windows around.
+    fn show_own_window(&mut self, id: &str, monitor: Option<&str>) -> Result<(), String> {
+        if !app_id::ALL.contains(&id) {
+            return Err(format!("`{id}` is not a window of Tessera"));
+        }
+        let Some(window) = window::enumerate().into_iter().find(|w| w.class() == id) else {
+            return Err(format!("no window `{id}` (yet)"));
+        };
+        if let Some(monitor) = monitor {
+            let work_area = self
+                .wm
+                .snapshot()
+                .monitors
+                .into_iter()
+                .find(|m| m.id == monitor)
+                .map(|m| m.work_area)
+                .ok_or_else(|| format!("monitor `{monitor}` does not exist"))?;
+            position::set_rect(window, frame_around(work_area));
+            tracing::debug!(hwnd = window.id(), monitor, "Own window placed");
+        }
+        position::focus(window);
+        Ok(())
     }
 
     /// `key-mode <name>`: from now on only the keys of that mode count,
@@ -1026,6 +1092,26 @@ The previous configuration remains active."
         self.wm.set_key_mode(self.key_mode.as_deref());
         Ok(())
     }
+}
+
+/// The rectangle to give a window so that its content fills `area`
+/// exactly: river draws its border outside the content, and Tessera's
+/// rectangles include it (see `tessera_linux::river::model::BORDER`).
+#[cfg(target_os = "linux")]
+fn frame_around(area: Rect) -> Rect {
+    use platform::river::model::BORDER;
+    Rect::new(
+        area.x - BORDER,
+        area.y - BORDER,
+        area.width + 2 * BORDER,
+        area.height + 2 * BORDER,
+    )
+}
+
+/// Windows has no visible frame outside a window's rectangle.
+#[cfg(not(target_os = "linux"))]
+fn frame_around(area: Rect) -> Rect {
+    area
 }
 
 fn report_error(path: &Path, error: &anyhow::Error, consequence: &str) {
