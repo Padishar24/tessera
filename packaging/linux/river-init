@@ -15,11 +15,35 @@ dbus-update-activation-environment --systemd \
 command -v waybar >/dev/null && waybar &
 command -v mako >/dev/null && mako &
 
-# Tessera, last. When it ends ("Exit Tessera" in the launcher, `tesserac msg
-# quit`), the session ends with it: there is no log-out menu yet, and river
-# without a window manager is of no use. Ends only the river this script
-# belongs to (an ancestor), not other ones running nested.
-tessera
+# Tessera, last. When it quits ("Exit Tessera" in the launcher, `tesserac msg
+# quit`, SIGTERM), the session ends with it: there is no log-out menu yet,
+# and river without a window manager is of no use. When it ends otherwise (a
+# crash, or `pkill -HUP -x tessera` to restart it, e.g. after a new build),
+# it is started again and takes over the open windows, which stay open.
+restarts=0
+since=$(date +%s)
+while :; do
+    tessera
+    status=$?
+    [ "$status" -eq 0 ] && break
+    now=$(date +%s)
+    if [ $((now - since)) -gt 60 ]; then
+        restarts=0
+        since=$now
+    fi
+    restarts=$((restarts + 1))
+    if [ "$restarts" -gt 5 ]; then
+        # Crashing over and over: stop, but keep the apps (and their
+        # unsaved work) alive.
+        notify-send -u critical "Tessera keeps crashing" \
+            "See ~/.local/state/tessera/logs. To end the session: Ctrl+Alt+F3, log in, pkill -x river" 2>/dev/null
+        exit 1
+    fi
+    sleep 1
+done
+
+# Ends only the river this script belongs to (an ancestor), not other ones
+# running nested.
 pid=$PPID
 while [ "${pid:-1}" -gt 1 ]; do
     if [ "$(cat /proc/"$pid"/comm 2>/dev/null)" = river ]; then
