@@ -48,13 +48,13 @@ position; maximized windows are maximized again.
 
 Logs are written to `%LOCALAPPDATA%\Tessera\logs`.
 
-### Linux (river) — in development
+### Linux (river)
 
 On Linux, Tessera is the window manager of the [river](https://codeberg.org/river/river) Wayland
 compositor (0.5+, protocol `river-window-management-v1`): it decides where every window goes, so
 nothing needs to be corrected afterwards. Desktops like COSMIC or GNOME do not let other programs
 move windows, so Tessera runs as a login session of its own, "Tessera (river)", next to them.
-**The port is not finished yet**: see the status below.
+Most of Tessera works there; see the status below.
 
 On Pop!_OS / Ubuntu 24.04, whose libraries are too old for river, the script
 [`packaging/linux/build-river.sh`](packaging/linux/build-river.sh) builds river with what it needs
@@ -71,10 +71,14 @@ packaging/linux/build-river.sh --session        # login screen entry + ~/.config
 terminal inside another Wayland session it opens as a window there, handy for trying things out.
 river runs `~/.config/river/init`, which starts Tessera last (put `tessera` on your `PATH`, or
 change the path there); [`packaging/linux/river-init`](packaging/linux/river-init) is the
-example. Until Tessera's own task bar is ported, use [waybar](https://github.com/Alexays/Waybar)
-for a bar and the system tray. Ubuntu's `waybar` and `mako-notifier` packages enable systemd
-services that start them in every session, COSMIC's included; the river init starts them itself,
-so turn those off with `systemctl --user mask waybar.service mako.service`.
+example. Tessera's task bar works as on Windows (it reserves its strip through the layer shell,
+like other bars); for its tray icon, which has the menu with "Exit", a bar with a system tray such
+as [waybar](https://github.com/Alexays/Waybar) is needed. Quitting Tessera ends the session; if
+it crashes, the init file starts it again (`pkill -HUP -x tessera` restarts it on purpose, e.g.
+after a new build). Ubuntu's `waybar` and `mako-notifier` packages enable systemd services that
+start them in every session, COSMIC's included; the river init starts them itself, so turn those
+off with `systemctl --user mask waybar.service mako.service`. The power menu's "Lock" needs a
+screen locker (`swaylock`, `waylock` or `gtklock`).
 
 On Linux the configuration lives in `~/.config/tessera/`, the logs in
 `~/.local/state/tessera/logs`; `tesserac` talks to the daemon over
@@ -88,10 +92,14 @@ Windows without a title bar can be dragged with Super held (Super+drag moves, li
 title bar, so swapping and the zone key work the same; Super+right-drag resizes from the nearest
 edges).
 
-Status: builds and passes its tests on Linux; IPC, app list and launching, icons and the drawing
-of overlays, hints, tab bars and the launcher are done; the river backend (window management,
-monitors, key bindings) is being written. Not planned on Linux: Windows virtual desktops (Tessera's
-workspaces take their place), File Explorer tabs, Miracast screens.
+Status: zones, layouts, tiling, focus and moving, workspaces, rules, key bindings and key modes,
+dragging (with the zone overlay), the launcher, window hints, tab bars, the task bar with its menus
+and indicators (volume over PulseAudio/PipeWire, network over NetworkManager, media over MPRIS),
+the tray icon, the power menu (logind), the zone editor and the settings and shortcuts windows
+work under river. Not yet: window previews over the task bar, windows asking for attention.
+Not possible or not planned on Linux: Windows virtual desktops (Tessera's workspaces take their
+place; river 0.5 has no workspace protocol for bars), File Explorer tabs, Miracast screens,
+"Start with Windows" (river's init file starts Tessera).
 
 ## Usage
 
