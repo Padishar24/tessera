@@ -48,6 +48,43 @@ position; maximized windows are maximized again.
 
 Logs are written to `%LOCALAPPDATA%\Tessera\logs`.
 
+### Linux (river) — in development
+
+On Linux, Tessera is the window manager of the [river](https://codeberg.org/river/river) Wayland
+compositor (0.5+, protocol `river-window-management-v1`): it decides where every window goes, so
+nothing needs to be corrected afterwards. Desktops like COSMIC or GNOME do not let other programs
+move windows, so Tessera runs as a login session of its own, "Tessera (river)", next to them.
+**The port is not finished yet**: see the status below.
+
+On Pop!_OS / Ubuntu 24.04, whose libraries are too old for river, the script
+[`packaging/linux/build-river.sh`](packaging/linux/build-river.sh) builds river with what it needs
+into `~/.local/opt/river`, leaving the system untouched:
+
+```bash
+packaging/linux/build-river.sh --install-deps   # once: build packages (sudo apt)
+packaging/linux/build-river.sh                  # river v0.5.2, wlroots 0.20 and libraries
+cargo build --release                           # tessera and tesserac in target/release
+packaging/linux/build-river.sh --session        # login screen entry + ~/.config/river/init
+```
+
+`~/.local/opt/river/bin/tessera-session` starts river (with COSMIC's keyboard layout); run from a
+terminal inside another Wayland session it opens as a window there, handy for trying things out.
+river runs `~/.config/river/init`, which starts Tessera last (put `tessera` on your `PATH`, or
+change the path there); [`packaging/linux/river-init`](packaging/linux/river-init) is the
+example. Until Tessera's own task bar is ported, use [waybar](https://github.com/Alexays/Waybar)
+for a bar and the system tray.
+
+On Linux the configuration lives in `~/.config/tessera/`, the logs in
+`~/.local/state/tessera/logs`; `tesserac` talks to the daemon over
+`$XDG_RUNTIME_DIR/tessera/tessera.sock`. `win+` in key bindings is the Super key (`super+` is
+accepted as well). Rules that match `exe` or `class` match the Wayland app_id on Linux (Wayland
+does not tell other programs which process a window belongs to).
+
+Status: builds and passes its tests on Linux; IPC, app list and launching, icons and the drawing
+of overlays, hints, tab bars and the launcher are done; the river backend (window management,
+monitors, key bindings) is being written. Not planned on Linux: Windows virtual desktops (Tessera's
+workspaces take their place), File Explorer tabs, Miracast screens.
+
 ## Usage
 
 | Shortcut (default) | Effect |
@@ -854,8 +891,15 @@ wait for it, is disconnected; up to 16 can be subscribed at the same time.
 |---|---|
 | `tessera-core` | Platform-independent logic: configuration, layouts, tiling tree, navigation, state, covered by unit tests (`cargo test`) |
 | `tessera-win` | Win32: events, windows, monitors, positioning, keyboard hook, overlays (Direct2D), virtual desktops |
+| `tessera-linux` | Linux: the same module API as `tessera-win`, as the window manager client of the river compositor; software rendering (tiny-skia, cosmic-text) of Tessera's own surfaces |
 | `tessera-editor` | Zone editor (eframe/egui with glow) |
 | `tessera` | Daemon `tessera.exe` and command line `tesserac.exe` |
+
+The daemon and the editor use `tessera-win` on Windows and `tessera-linux` on Linux under the
+name `platform` (see the `extern crate` lines at their crate roots); the compiler checks that both
+offer the same API. To type-check the Windows code on Linux:
+`rustup target add x86_64-pc-windows-msvc` and
+`TESSERA_NO_RESOURCES=1 cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets`.
 
 ## Releasing
 
