@@ -1,0 +1,32 @@
+#!/bin/sh
+# Starts the session "Tessera (river)": river, which runs ~/.config/river/init,
+# which starts Tessera as its window manager. Installed by build-river.sh,
+# which puts the prefix of the river build in place of @PREFIX@.
+#
+# Started from a terminal inside another Wayland session (COSMIC), river opens
+# as a window there: handy for trying things out without logging out.
+
+PREFIX=@PREFIX@
+export PATH="$PREFIX/bin:$HOME/.cargo/bin:$PATH"
+export LD_LIBRARY_PATH="$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export XDG_CURRENT_DESKTOP=river
+export XDG_SESSION_DESKTOP=river
+export XDG_SESSION_TYPE=wayland
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM="wayland;xcb"
+export SDL_VIDEODRIVER=wayland
+export _JAVA_AWT_WM_NONREPARENTING=1
+
+# The keyboard layout of COSMIC, so that both sessions type the same.
+cosmic_xkb="${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/com.system76.CosmicComp/v1/xkb_config"
+if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && [ -r "$cosmic_xkb" ]; then
+    field() { sed -n "s/^ *$1: *\(Some(\)\{0,1\}\"\([^\"]*\)\".*/\2/p" "$cosmic_xkb"; }
+    layout=$(field layout)
+    variant=$(field variant)
+    options=$(field options)
+    [ -n "$layout" ] && export XKB_DEFAULT_LAYOUT="$layout"
+    [ -n "$variant" ] && export XKB_DEFAULT_VARIANT="$variant"
+    [ -n "$options" ] && export XKB_DEFAULT_OPTIONS="$options"
+fi
+
+exec "$PREFIX/bin/river" "$@"
