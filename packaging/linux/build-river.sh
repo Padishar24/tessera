@@ -2,7 +2,7 @@
 # Builds the river Wayland compositor, which Tessera runs in as its window
 # manager, together with the libraries it needs in newer versions than
 # Ubuntu 24.04 / Pop!_OS 24.04 ship (wlroots 0.20, pixman, libxkbcommon,
-# libdisplay-info) - all into one prefix, so that the system's own
+# libdisplay-info, libinput) - all into one prefix, so that the system's own
 # libraries stay untouched. Then installs `tessera-session`, the program
 # the login screen starts for the session "Tessera (river)".
 #
@@ -25,6 +25,8 @@ PIXMAN_TAG=pixman-0.46.4
 # 1.12.4: newer releases need meson >= 1.4, Ubuntu 24.04 has 1.3.
 XKBCOMMON_TAG=xkbcommon-1.12.4
 DISPLAY_INFO_TAG=0.3.0
+# river 0.5 uses libinput 1.28 API (three-finger drag); 24.04 has 1.25.
+LIBINPUT_TAG=1.29.2
 ZIG_VERSION=0.17.1
 ZIG_SHA256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 
@@ -32,6 +34,7 @@ APT_PACKAGES=(
     build-essential git curl xz-utils pkg-config meson ninja-build cmake bison scdoc
     hwdata xkb-data xwayland
     libwayland-dev wayland-protocols libdrm-dev libinput-dev libevdev-dev libseat-dev
+    libmtdev-dev libwacom-dev
     libudev-dev libgbm-dev libegl-dev libgles-dev libvulkan-dev glslang-tools
     libxcb1-dev libxcb-composite0-dev libxcb-icccm4-dev libxcb-res0-dev
     libxcb-ewmh-dev libxcb-render0-dev libxcb-xfixes0-dev
@@ -108,6 +111,9 @@ build() {
     meson_build libxkbcommon -Denable-docs=false -Denable-tools=false -Denable-x11=false \
         -Denable-wayland=false -Denable-xkbregistry=false \
         -Dxkb-config-root=/usr/share/X11/xkb -Dx-locale-root=/usr/share/X11/locale
+
+    fetch https://gitlab.freedesktop.org/libinput/libinput.git "$LIBINPUT_TAG" libinput
+    meson_build libinput -Ddebug-gui=false -Dtests=false -Ddocumentation=false
 
     fetch https://gitlab.freedesktop.org/wlroots/wlroots.git "$WLROOTS_TAG" wlroots
     meson_build wlroots -Dexamples=false -Dxwayland=enabled -Dbackends=drm,libinput \
