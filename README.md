@@ -86,7 +86,10 @@ if it crashes, the init file starts it again (`pkill -HUP -x tessera` restarts i
 after a new build). Ubuntu's `mako-notifier` package (notifications) enables a systemd service that
 starts it in every session, COSMIC's included; the river init starts it itself, so turn that off
 with `systemctl --user mask mako.service` (the same goes for `waybar.service` if you use waybar).
-The power menu's "Lock" needs a screen locker (`swaylock`, `waylock` or `gtklock`).
+The power menu's "Lock" needs a screen locker (`swaylock`, `waylock` or `gtklock`). river has no
+settings for the screen arrangement; the init file starts [kanshi](https://sr.ht/~emersion/kanshi/)
+if it is installed, with profiles in `~/.config/kanshi/config`. Tessera's main screen is the one at
+position 0,0.
 
 On Linux the configuration lives in `~/.config/tessera/`, the logs in
 `~/.local/state/tessera/logs`; `tesserac` talks to the daemon over

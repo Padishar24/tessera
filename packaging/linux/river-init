@@ -16,6 +16,12 @@ dbus-update-activation-environment --systemd \
 # true`) has the system tray; with it off, start a bar with a tray here.
 command -v mako >/dev/null && mako &
 
+# Screen arrangement (optional: `sudo apt install kanshi`, profiles in
+# ~/.config/kanshi/config). river has no settings of its own for this. kanshi
+# applies a profile at start and whenever a screen is plugged in or out.
+# Tessera's main screen is the one at position 0,0.
+command -v kanshi >/dev/null && kanshi &
+
 # Tessera, last. When it quits ("Exit" in its tray menu, "Sign out" in the
 # power menu of its task bar, `tesserac msg quit`, SIGTERM), the session ends
 # with it: river without a window manager is of no use. When it ends otherwise (a
