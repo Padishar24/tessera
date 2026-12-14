@@ -151,7 +151,8 @@ impl Modules {
         self.custom_stops.clear();
         for child in self.children.drain(..) {
             if let Some(mut child) = child.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                let _ = child.kill();
+                // With what it started: a watch module runs under `sh -c`.
+                stop(&mut child);
             }
         }
         self.volume = None;
@@ -428,7 +429,7 @@ fn run_module(
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .take()
                             {
-                                let _ = child.kill();
+                                self::stop(&mut child);
                                 let _ = child.wait();
                             }
                             return;
@@ -447,7 +448,7 @@ fn run_module(
                             .unwrap_or_else(PoisonError::into_inner)
                             .take()
                         {
-                            let _ = child.kill();
+                            self::stop(&mut child);
                             let _ = child.wait();
                         }
                     } else {
