@@ -2,7 +2,14 @@
 //!
 //! Keys are stored as Windows virtual-key codes (plain numbers, hence
 //! platform-independent here). Single special characters like `^` depend on the
-//! keyboard layout and are only resolved by the platform layer.
+//! keyboard layout and are only resolved by the platform layer (on Linux the
+//! keysym table of `tessera-linux` translates both into xkb keysyms).
+//!
+//! The Windows key is written `win`. Parsing also accepts `super` and `meta`,
+//! the names Linux uses for the same key (`Mod4`), case-insensitively like
+//! everything else. Writing ([`fmt::Display`]) always says `win`, so a
+//! `config.toml` stays the same on both systems and `"super+alt+h"` and
+//! `"win+alt+h"` are one binding, not two.
 
 use std::fmt;
 use std::str::FromStr;
@@ -214,6 +221,7 @@ fn parse_combo(s: &str, needs_modifier: bool) -> Result<KeyCombo, KeyParseError>
 
     for part in parts.into_iter().filter(|p| !p.is_empty()) {
         let modifier = match part {
+            // `super` and `meta`: the Linux names of the Windows key.
             "win" | "super" | "meta" => Some(Modifiers::WIN),
             "ctrl" | "control" => Some(Modifiers::CTRL),
             "alt" => Some(Modifiers::ALT),
@@ -422,6 +430,31 @@ mod tests {
     fn parses_modifiers_in_any_order() {
         assert_eq!(combo("alt+win+h"), combo("WIN + ALT + H"));
         assert_eq!(combo("super+alt+h").to_string(), "win+alt+h");
+    }
+
+    /// `super` (and `meta`) name the Windows key, as on Linux; written back
+    /// it is always `win`, so config files read the same on both systems.
+    #[test]
+    fn super_is_an_alias_of_win() {
+        assert_eq!(combo("super+alt+h"), combo("win+alt+h"));
+        assert_eq!(combo("SUPER+Alt+H"), combo("win+alt+h"));
+        assert_eq!(combo("Super + Shift + 1").to_string(), "win+shift+1");
+        assert_eq!(combo("meta+ctrl+left").to_string(), "win+ctrl+left");
+        assert_eq!(combo("super+alt+h").display_name(), "Win+Alt+H");
+        assert_eq!(
+            KeyCombo::parse_in_mode("super+h").unwrap().mods,
+            Modifiers::WIN
+        );
+        // One key under two names is still one modifier given twice.
+        assert_eq!(
+            "win+super+h".parse::<KeyCombo>(),
+            Err(KeyParseError::DuplicateModifier("super".into()))
+        );
+        // The combinations Windows reserves stay reserved under the alias.
+        assert!(matches!(
+            "super+l".parse::<KeyCombo>(),
+            Err(KeyParseError::Reserved(_))
+        ));
     }
 
     #[test]
