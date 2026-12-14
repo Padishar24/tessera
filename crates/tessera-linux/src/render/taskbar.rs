@@ -126,9 +126,34 @@ fn measure(bar: &Bar) -> Widths {
 
 /// Where the parts of `bar` go (in its coordinates), with its texts
 /// measured at its DPI.
+#[cfg(test)]
 pub(crate) fn layout(bar: &Bar) -> Regions {
+    layout_with_tray(bar, 0).0
+}
+
+/// [`layout`] with room for a tray of `tray_width` pixels, and where the
+/// tray goes (`None`: no tray, or no room for it).
+pub(crate) fn layout_with_tray(bar: &Bar, tray_width: i32) -> (Regions, Option<Rect>) {
     let w = measure(bar);
-    bar.regions(w.clock, &w.status, w.desktop_label, &w.spaces)
+    if tray_width <= 0 {
+        // The layout of Windows, where the bar has no tray.
+        return (
+            bar.regions(w.clock, &w.status, w.desktop_label, &w.spaces),
+            None,
+        );
+    }
+    bar.regions_with_tray(w.clock, &w.status, w.desktop_label, &w.spaces, tray_width)
+}
+
+/// An icon of the tray (see `taskbar::tray`) as [`draw_bar`] draws it.
+pub(crate) struct TrayIcon {
+    /// Its slot, in the coordinates of the bar being drawn.
+    pub(crate) rect: Rect,
+    /// Its picture at [`icon_size`]; `None` draws a placeholder, so the
+    /// item can still be clicked.
+    pub(crate) icon: Option<Pixmap>,
+    /// Under the pointer.
+    pub(crate) hovered: bool,
 }
 
 /// `bar` and its `regions` at `scale`, drawn with `dpi`: what
@@ -161,11 +186,13 @@ pub(crate) fn scaled(bar: &Bar, regions: &Regions, scale: f64, dpi: u32) -> (Bar
     (bar, regions)
 }
 
-/// Draws the bar; the pixmap covers `bar.rect`. `icons` gives the icon of
-/// a window at the size asked for ([`icon_size`]), or `None`.
+/// Draws the bar with the icons of its `tray`; the pixmap covers
+/// `bar.rect`. `icons` gives the icon of a window at the size asked for
+/// ([`icon_size`]), or `None`.
 pub(crate) fn draw_bar(
     bar: &Bar,
     regions: &Regions,
+    tray: &[TrayIcon],
     mut icons: impl FnMut(Window) -> Option<Pixmap>,
 ) -> Pixmap {
     let scale = bar.dpi as f32 / 96.0;
@@ -365,6 +392,10 @@ pub(crate) fn draw_bar(
         p.text(&bar.clock, rect, &f.centered, WHITE, 0.95);
     }
 
+    for icon in tray {
+        draw_tray_icon(&mut p, icon, icon_size, radius, scale);
+    }
+
     let status_padding = status_padding(bar.dpi);
     for ((indicator, _), rect) in bar.status.iter().zip(&regions.indicators) {
         let Some(rect) = *rect else {
@@ -435,6 +466,33 @@ pub(crate) fn draw_bar(
         );
     }
     p.finish()
+}
+
+/// An icon of the tray, centered in its slot at `size` pixels and keeping
+/// its proportions; highlighted like a window's entry while the pointer is
+/// on it.
+fn draw_tray_icon(p: &mut Canvas, icon: &TrayIcon, size: i32, radius: f32, scale: f32) {
+    let r = icon.rect;
+    if icon.hovered {
+        p.fill(r, WHITE, 0.12, radius);
+    }
+    let (cx, cy) = r.center();
+    match &icon.icon {
+        Some(image) => {
+            let (w, h) = (image.width() as f32, image.height() as f32);
+            let fit = size as f32 / w.max(h);
+            let (w, h) = (
+                ((w * fit).round() as i32).max(1),
+                ((h * fit).round() as i32).max(1),
+            );
+            p.image(image, Rect::new(cx - w / 2, cy - h / 2, w, h), 1.0);
+        }
+        // A dim square where the picture would be.
+        None => {
+            let square = Rect::new(cx - size / 2, cy - size / 2, size, size);
+            p.stroke(square, WHITE, 0.5, (1.2 * scale).max(1.0), 3.0 * scale);
+        }
+    }
 }
 
 /// Size in pixels the window icons are drawn at, for a DPI.
@@ -654,7 +712,7 @@ mod tests {
         let task = regions.tasks[0];
         assert!(task.x > regions.desktops[1].right() && task.right() <= cpu.x);
 
-        let pixmap = draw_bar(&bar, &regions, |_| None);
+        let pixmap = draw_bar(&bar, &regions, &[], |_| None);
         assert_eq!((pixmap.width(), pixmap.height()), (800, 30));
         // The current desktop and the focused window on the highlight.
         let (c, _) = color_at(&pixmap, 6, 15).unwrap();
@@ -673,8 +731,43 @@ mod tests {
         let (big, big_regions) = scaled(&bar, &regions, 2.0, 192);
         assert_eq!(big.rect, Rect::new(0, 0, 1600, 60));
         assert_eq!(big_regions.desktops[0], Rect::new(8, 6, 48, 48));
-        let pixmap = draw_bar(&big, &big_regions, |_| None);
+        let pixmap = draw_bar(&big, &big_regions, &[], |_| None);
         assert_eq!((pixmap.width(), pixmap.height()), (1600, 60));
+    }
+
+    #[test]
+    fn tray_icons_sit_in_their_slots() {
+        let bar = bar();
+        let (regions, area) = layout_with_tray(&bar, 50);
+        let area = area.unwrap();
+        assert!(area.right() <= regions.indicators[0].unwrap().x);
+        assert!(regions.tasks[0].right() < area.x);
+        let mut red = Pixmap::new(32, 16).unwrap();
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let slot = |x| Rect::new(area.x + x, area.y, 24, 24);
+        let tray = [
+            TrayIcon {
+                rect: slot(0),
+                icon: Some(red),
+                hovered: true,
+            },
+            TrayIcon {
+                rect: slot(26),
+                icon: None,
+                hovered: false,
+            },
+        ];
+        let pixmap = draw_bar(&bar, &regions, &tray, |_| None);
+        let (cx, cy) = slot(0).center();
+        // Wider than high: 16 × 8 in the middle of the slot.
+        let (c, _) = color_at(&pixmap, cx as u32, cy as u32).unwrap();
+        assert!(c.r > 200 && c.g < 40, "{c:?}");
+        let (c, _) = color_at(&pixmap, cx as u32, (cy - 6) as u32).unwrap();
+        assert!(c.r < 120, "{c:?}");
+        // The highlight around it, brighter than the bar.
+        let (lit, _) = color_at(&pixmap, (slot(0).x + 2) as u32, (cy - 9) as u32).unwrap();
+        let (plain, _) = color_at(&pixmap, (slot(26).x + 1) as u32, (cy - 11) as u32).unwrap();
+        assert!(lit.r > plain.r + 10, "{lit:?} {plain:?}");
     }
 
     #[test]

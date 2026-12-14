@@ -109,6 +109,19 @@ pub(crate) fn load_with(themes: &Themes, name: &str, size: u32) -> Option<Icon> 
     icon
 }
 
+/// The image in `file` (PNG or SVG) at most `size` pixels wide and high,
+/// for icons that come as files instead of theme names: those in the icon
+/// folder of a tray item (`IconThemePath`, see `systray`).
+pub(crate) fn load_file(file: &Path, size: u32) -> Option<Icon> {
+    decode(file, size.clamp(1, MAX_SIZE))
+}
+
+/// `icon` made to fit `size` × `size` pixels (see [`downscale`]), for the
+/// pictures tray items send themselves.
+pub(crate) fn fit(icon: Icon, size: u32) -> Icon {
+    downscale(icon, size.clamp(1, MAX_SIZE))
+}
+
 /// The image in `file` at most `size` pixels wide and high: an SVG is
 /// rendered at that size, a larger PNG scaled down to it (a smaller one is
 /// left as it is: the drawing scales it up).

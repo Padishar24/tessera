@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{EventfdFlags, eventfd};
 
 use crate::events::{self, Event};
-use crate::river;
+use crate::{river, taskbar};
 
 #[derive(Default)]
 struct State {
@@ -72,7 +72,10 @@ fn wake_fd() -> Option<&'static OwnedFd> {
     .as_ref()
 }
 
-fn interrupt() {
+/// Interrupts the loop's `poll` from any thread without waking the daemon:
+/// the loop then looks at what is due again (timers, the tray of the task
+/// bar, see `taskbar::tray_due`).
+pub(crate) fn interrupt() {
     if let Some(fd) = wake_fd() {
         // Fails only if the counter is about to overflow, i.e. a wake-up is
         // pending anyway.
@@ -268,11 +271,12 @@ pub fn run(mut after_message: impl FnMut()) -> i32 {
         }
 
         let (_, timeout) = due_timers();
-        // A key held in the launcher repeats on time.
-        let timeout = match (timeout, river::repeat_timeout()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        // A key held in the launcher repeats on time, the tooltip of a
+        // tray icon shows on time.
+        let timeout = [timeout, river::repeat_timeout(), taskbar::tray_timeout()]
+            .into_iter()
+            .flatten()
+            .min();
         let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(2);
         if let Some(fd) = wake_fd() {
             fds.push(fd.as_fd());
@@ -313,7 +317,13 @@ pub fn run(mut after_message: impl FnMut()) -> i32 {
         for id in due {
             events::push(Event::Timer(id));
         }
-        if woken || timers || events::has_pending() {
+        // The tray of the task bar changed or was clicked (see
+        // `taskbar::tray_step`): handled first, like input of the bar.
+        let tray = taskbar::tray_due();
+        if woken || timers || tray || events::has_pending() {
+            if tray {
+                taskbar::tray_step();
+            }
             after_message();
             if let Err(e) = river::commit() {
                 tracing::error!("{e:#}");

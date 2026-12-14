@@ -513,6 +513,26 @@ impl Bar {
         label_width: i32,
         space_widths: &[i32],
     ) -> Regions {
+        self.regions_with_tray(clock_width, status_widths, label_width, space_widths, 0)
+            .0
+    }
+
+    /// [`Bar::regions`] with room for a tray of `tray_width` pixels: the
+    /// icons of other programs (StatusNotifierItems), which only Linux
+    /// shows in Tessera's bar. Like the notification area of Windows they
+    /// sit left of the clock and the indicators at its side, and the tasks
+    /// end before them; the tray is left out (`None`) if it does not fit.
+    ///
+    /// With a `tray_width` of 0 (Windows always, through
+    /// [`Bar::regions`]) nothing changes and the tray is `None`.
+    pub(crate) fn regions_with_tray(
+        &self,
+        clock_width: i32,
+        status_widths: &[i32],
+        label_width: i32,
+        space_widths: &[i32],
+        tray_width: i32,
+    ) -> (Regions, Option<Rect>) {
         let px = |v: u32| scale_px(v, self.dpi);
         let r = self.rect;
         let inset = px(3);
@@ -614,6 +634,12 @@ impl Bar {
         }
         if right < end {
             right -= gap;
+        }
+        let mut tray = None;
+        if tray_width > 0 && right - tray_width >= left {
+            let rect = Rect::new(right - tray_width, top, tray_width, height);
+            tray = Some(rect);
+            right = rect.x - gap;
         }
 
         // The buttons of the groups of each zone at the start of its
@@ -720,7 +746,7 @@ impl Bar {
             }
         }
 
-        Regions {
+        let regions = Regions {
             desktops,
             desktop_label,
             spaces,
@@ -730,7 +756,8 @@ impl Bar {
             indicators,
             power,
             room: Rect::new(left, top, (right - left).max(0), height),
-        }
+        };
+        (regions, tray)
     }
 }
 
@@ -1271,6 +1298,35 @@ mod layout_tests {
         // Nothing to drop a window on.
         assert_eq!(r.spot(&b, at[1].x + 2), None);
         assert_eq!(r.spot(&b, power.x + 2), None);
+    }
+
+    #[test]
+    fn the_tray_sits_left_of_the_indicators_and_the_tasks_end_before_it() {
+        let b = with_status(
+            bar(2, vec![segment(1008, 2192, vec![task(1, true)])]),
+            BarPosition::Right,
+        );
+        // Without a tray exactly the layout of `regions`.
+        let plain = b.regions(60, &[50, 60, 60], 0, &[]);
+        assert_eq!(
+            b.regions_with_tray(60, &[50, 60, 60], 0, &[], 0),
+            (plain.clone(), None)
+        );
+        let (r, tray) = b.regions_with_tray(60, &[50, 60, 60], 0, &[], 100);
+        let tray = tray.unwrap();
+        let first = r.indicators[0].unwrap();
+        assert_eq!(tray, Rect::new(first.x - 4 - 100, 3, 100, 24));
+        // Everything right of it stays; the stretched stack ends before it.
+        assert_eq!((r.clock, r.power), (plain.clock, plain.power));
+        assert_eq!(r.indicators, plain.indicators);
+        assert_eq!(r.room.right(), tray.x - 4);
+        assert_eq!(r.tasks[0].right(), r.room.right());
+        // The tray is nobody's hit or drop target.
+        assert_eq!(r.hit(&b, tray.x + 5), None);
+        assert_eq!(r.spot(&b, tray.x + 5), None);
+        // Too wide: left out, the rest as without it.
+        let (r, tray) = b.regions_with_tray(60, &[50, 60, 60], 0, &[], 5000);
+        assert_eq!((r, tray), (plain, None));
     }
 
     #[test]

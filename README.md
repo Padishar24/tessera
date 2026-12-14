@@ -72,11 +72,19 @@ terminal inside another Wayland session it opens as a window there, handy for tr
 river runs `~/.config/river/init`, which starts Tessera last (put `tessera` on your `PATH`, or
 change the path there); [`packaging/linux/river-init`](packaging/linux/river-init) is the
 example. Tessera's task bar works as on Windows (it reserves its strip through the layer shell,
-like other bars); for its tray icon, which has the menu with "Exit", a bar with a system tray such
-as [waybar](https://github.com/Alexays/Waybar) is needed (Tessera's bar has no tray area);
-[`packaging/linux/waybar/`](packaging/linux/waybar) is a waybar configuration with only the tray,
-as a thin bar at the bottom (copy it to `~/.config/waybar/`). The task bar is off by default, as on
-Windows: `enabled = true` under `[taskbar]`. Quitting Tessera ends the session; if
+like other bars). The task bar is off by default, as on Windows: `enabled = true` under
+`[taskbar]`. On Linux it also has the system tray, left of the indicators and the clock where the
+notification area sits on Windows: the tray icons of all apps (StatusNotifierItems: Qt, Electron
+and libappindicator apps, Tessera's own icon with the menu that has "Exit"). A left click
+activates an app (or opens its menu if the app is only a menu), the right button opens its menu
+in the colours of the bar, the middle button and the wheel go to the app as well. Tessera serves
+the `org.kde.StatusNotifierWatcher` on the session bus while its bar is shown; if another program
+has it (waybar started first), Tessera shows the icons as one more host and takes over when that
+program quits. So waybar is no longer needed with the task bar on. Without the task bar, or for
+those who prefer it, a bar with a system tray such as [waybar](https://github.com/Alexays/Waybar)
+still shows the icons: [`packaging/linux/waybar/`](packaging/linux/waybar) is a waybar
+configuration with only the tray, as a thin bar at the bottom (copy it to `~/.config/waybar/`);
+the river init file starts waybar if it is installed. Quitting Tessera ends the session; if
 it crashes, the init file starts it again (`pkill -HUP -x tessera` restarts it on purpose, e.g.
 after a new build). Ubuntu's `waybar` and `mako-notifier` packages enable systemd services that
 start them in every session, COSMIC's included; the river init starts them itself, so turn those
@@ -97,8 +105,8 @@ edges).
 
 Status: zones, layouts, tiling, focus and moving, workspaces, rules, key bindings and key modes,
 dragging (with the zone overlay), the launcher, window hints, tab bars, the task bar with its menus
-and indicators (volume over PulseAudio/PipeWire, network over NetworkManager, media over MPRIS),
-the tray icon, the power menu (logind), the zone editor and the settings and shortcuts windows
+and indicators (volume over PulseAudio/PipeWire, network over NetworkManager, media over MPRIS)
+and its system tray, the tray icon, the power menu (logind), the zone editor and the settings and shortcuts windows
 work under river. Not yet: window previews over the task bar, windows asking for attention.
 Not possible or not planned on Linux: Windows virtual desktops (Tessera's workspaces take their
 place; river 0.5 has no workspace protocol for bars), File Explorer tabs, Miracast screens,

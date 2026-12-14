@@ -35,6 +35,7 @@ pub mod render;
 pub mod river;
 pub mod sensors;
 pub mod shell;
+mod systray;
 pub mod tabbar;
 pub mod taskbar;
 pub mod tooltip;

@@ -6,12 +6,17 @@
 //! entry hands its id to the handler of [`set_handler`] (which posts it to
 //! the main thread), like `tray-icon`'s menu events on Windows.
 //!
-//! In the river session the tray host is waybar, started by
-//! `~/.config/river/init` right before Tessera: it may register its
-//! StatusNotifierWatcher only after Tessera started. So a missing watcher
-//! is no error: the item waits on the bus and registers once a watcher
-//! appears (and again when waybar is restarted). Without a session bus at
-//! all there is no tray icon, only a warning in the log; Tessera runs on.
+//! In the river session the tray host is Tessera's own task bar (see
+//! `tessera-linux`'s `systray`), which serves the StatusNotifierWatcher
+//! only once the bar is docked, after the item was made; or waybar, started
+//! by `~/.config/river/init` right before Tessera, which may register its
+//! watcher only after Tessera started. So a missing watcher is no error:
+//! the item waits on the bus and registers once a watcher appears (and
+//! again when the watcher changes). The bar shows this item through the
+//! same D-Bus calls as any other: its menu runs on `ksni`'s thread, which
+//! never waits for the main thread, so the bar's blocking menu calls from
+//! the main thread cannot deadlock with it. Without a session bus at all
+//! there is no tray icon, only a warning in the log; Tessera runs on.
 
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 

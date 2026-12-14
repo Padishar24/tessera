@@ -10,10 +10,11 @@
 dbus-update-activation-environment --systemd \
     WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null
 
-# A bar with the system tray until Tessera's own task bar is ported, and a
-# notification daemon (both optional: `sudo apt install waybar mako-notifier`;
-# then `systemctl --user mask waybar.service mako.service`, or the packages'
-# services start them in other sessions like COSMIC's, too).
+# A bar with the system tray for when Tessera's task bar is off (with it on,
+# the tray is in Tessera's bar and waybar only shows the icons once more),
+# and a notification daemon (both optional: `sudo apt install waybar
+# mako-notifier`; then `systemctl --user mask waybar.service mako.service`,
+# or the packages' services start them in other sessions like COSMIC's, too).
 command -v waybar >/dev/null && waybar &
 command -v mako >/dev/null && mako &
 
