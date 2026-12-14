@@ -29,6 +29,7 @@ pub mod position;
 pub mod power;
 pub mod preview;
 pub mod recorder;
+pub mod render;
 pub mod sensors;
 pub mod shell;
 pub mod tabbar;
