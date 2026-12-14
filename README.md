@@ -678,9 +678,9 @@ media, your modules (in the order of the file), network, volume, battery, CPU, R
 Starting a program costs time on every run, and some security software checks every start;
 for readings that change often, prefer a `watch` script that keeps running over a short
 `interval`. A script can also follow Tessera itself through the [events](#events) on the
-pipe. [`examples/claude-code`](examples/claude-code) has a complete one: with Claude Code's
-hooks it shows whether your Claude Code sessions, on Windows or in WSL, are working,
-waiting for you or done.
+pipe. [`examples/claude-code`](examples/claude-code) has a complete watch module: with Claude
+Code's hooks it shows whether your Claude Code sessions, on Windows, in WSL or on Linux, are
+working, waiting for you or idle, and how much of your plan's usage limits you have used.
 
 **Drag and drop.** Windows can be moved by dragging their entry along the task bar, also onto
 the task bar of another monitor. The zones appear and show where the window would land:
