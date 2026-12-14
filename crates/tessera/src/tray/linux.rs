@@ -16,11 +16,11 @@
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
+use ksni::menu::{StandardItem, SubMenu};
 
 use super::{
-    AUTOSTART, OPEN_CONFIG, OPEN_EDITOR, OPEN_LOGS, OPEN_SETTINGS, OPEN_SHORTCUTS, QUIT,
-    RELOAD_CONFIG, SAVE_SCENE, SCENE_PREFIX,
+    OPEN_CONFIG, OPEN_EDITOR, OPEN_LOGS, OPEN_SETTINGS, OPEN_SHORTCUTS, QUIT, RELOAD_CONFIG,
+    SAVE_SCENE, SCENE_PREFIX,
 };
 
 /// Sizes of the icon offered to the hosts; each picks the one closest to
@@ -42,11 +42,11 @@ pub struct Tray {
 
 /// Creates the tray icon. Never fails: without a D-Bus session bus there is
 /// just no icon (logged).
-pub fn create(autostart: bool) -> anyhow::Result<Tray> {
-    let item = Item {
-        autostart,
-        scenes: Vec::new(),
-    };
+///
+/// There is no autostart check box on Linux (see [`Tray::set_autostart`]),
+/// so `_autostart` is not shown.
+pub fn create(_autostart: bool) -> anyhow::Result<Tray> {
+    let item = Item { scenes: Vec::new() };
     let handle = match item.assume_sni_available(true).spawn() {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -78,10 +78,11 @@ fn dispatch(id: &str) {
 }
 
 impl Tray {
-    /// Checks or unchecks the autostart entry.
-    pub fn set_autostart(&self, enabled: bool) {
-        self.update(|item| item.autostart = enabled);
-    }
+    /// Does nothing: the menu has no "Start with Windows" counterpart on
+    /// Linux. river's init file starts Tessera (see
+    /// `packaging/linux/river-init`), and an XDG autostart entry would also
+    /// start it in other desktops' sessions (COSMIC), where it cannot run.
+    pub fn set_autostart(&self, _enabled: bool) {}
 
     /// Rebuilds the "Scenes" submenu: one entry per scene (name, whether it
     /// is applied automatically), then the entry that saves the current
@@ -111,7 +112,6 @@ impl Drop for Tray {
 
 /// What the menu shows; the rest of it is fixed.
 struct Item {
-    autostart: bool,
     /// Name and whether it is applied automatically.
     scenes: Vec<(String, bool)>,
 }
@@ -126,11 +126,6 @@ enum Entry {
     Action {
         id: String,
         label: String,
-    },
-    Check {
-        id: String,
-        label: String,
-        checked: bool,
     },
     Submenu {
         label: String,
@@ -148,7 +143,8 @@ impl Entry {
 }
 
 /// The menu, in the order of the Windows one.
-fn layout(autostart: bool, scenes: &[(String, bool)]) -> Vec<Entry> {
+/// Without the autostart check box (see [`Tray::set_autostart`]).
+fn layout(scenes: &[(String, bool)]) -> Vec<Entry> {
     vec![
         Entry::Label(concat!("Tessera ", env!("CARGO_PKG_VERSION")).to_owned()),
         Entry::Separator,
@@ -163,12 +159,6 @@ fn layout(autostart: bool, scenes: &[(String, bool)]) -> Vec<Entry> {
         Entry::action(OPEN_EDITOR, "Open zone editor"),
         Entry::action(OPEN_SHORTCUTS, "Keyboard shortcuts"),
         Entry::action(OPEN_LOGS, "Open log folder"),
-        Entry::Separator,
-        Entry::Check {
-            id: AUTOSTART.to_owned(),
-            label: "Start with the session".to_owned(),
-            checked: autostart,
-        },
         Entry::Separator,
         // In the river session, Tessera quitting ends the session (see
         // `packaging/linux/river-init`): this is also its way out.
@@ -214,15 +204,6 @@ fn to_ksni(entry: Entry) -> ksni::MenuItem<Item> {
         Entry::Separator => ksni::MenuItem::Separator,
         Entry::Action { id, label } => StandardItem {
             label: menu_label(&label),
-            activate: Box::new(move |_: &mut Item| dispatch(&id)),
-            ..Default::default()
-        }
-        .into(),
-        // Not checked here: the daemon switches autostart and then sets the
-        // check mark to what it really is.
-        Entry::Check { id, label, checked } => CheckmarkItem {
-            label: menu_label(&label),
-            checked,
             activate: Box::new(move |_: &mut Item| dispatch(&id)),
             ..Default::default()
         }
@@ -282,10 +263,7 @@ impl ksni::Tray for Item {
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        layout(self.autostart, &self.scenes)
-            .into_iter()
-            .map(to_ksni)
-            .collect()
+        layout(&self.scenes).into_iter().map(to_ksni).collect()
     }
 
     fn watcher_online(&self) {
@@ -314,7 +292,7 @@ mod tests {
         entries
             .iter()
             .filter_map(|e| match e {
-                Entry::Action { id, .. } | Entry::Check { id, .. } => Some(id.as_str()),
+                Entry::Action { id, .. } => Some(id.as_str()),
                 _ => None,
             })
             .collect()
@@ -322,7 +300,7 @@ mod tests {
 
     #[test]
     fn menu_has_the_windows_entries_in_order() {
-        let menu = layout(true, &[]);
+        let menu = layout(&[]);
         assert_eq!(
             ids(&menu),
             [
@@ -332,29 +310,11 @@ mod tests {
                 OPEN_EDITOR,
                 OPEN_SHORTCUTS,
                 OPEN_LOGS,
-                AUTOSTART,
                 QUIT
             ]
         );
         assert!(matches!(&menu[0], Entry::Label(l) if l.starts_with("Tessera ")));
-        assert!(menu.contains(&Entry::Check {
-            id: AUTOSTART.into(),
-            label: "Start with the session".into(),
-            checked: true,
-        }));
         assert!(matches!(menu.last(), Some(Entry::Action { label, .. }) if label == "Exit"));
-    }
-
-    #[test]
-    fn autostart_check_follows_the_state() {
-        let checked = |menu: Vec<Entry>| {
-            menu.into_iter().find_map(|e| match e {
-                Entry::Check { checked, .. } => Some(checked),
-                _ => None,
-            })
-        };
-        assert_eq!(checked(layout(false, &[])), Some(false));
-        assert_eq!(checked(layout(true, &[])), Some(true));
     }
 
     #[test]
@@ -400,10 +360,7 @@ mod tests {
         set_handler(Some(move |id| {
             let _ = tx.lock().unwrap().send(id);
         }));
-        let mut item = Item {
-            autostart: false,
-            scenes: Vec::new(),
-        };
+        let mut item = Item { scenes: Vec::new() };
         let quit = to_ksni(Entry::action(QUIT, "Exit"));
         let ksni::MenuItem::Standard(quit) = quit else {
             panic!("a standard item");

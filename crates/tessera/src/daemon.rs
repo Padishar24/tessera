@@ -173,7 +173,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         tracing::warn!("The shell reports no windows asking for attention");
     }
     if !window.watch_power() {
-        tracing::warn!("Windows reports no waking up from standby");
+        tracing::warn!("The system reports no waking up from standby");
     }
     let waker = window.waker();
     let (tx, app_events) = mpsc::channel();
