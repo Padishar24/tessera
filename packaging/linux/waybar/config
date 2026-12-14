@@ -1,0 +1,15 @@
+// Only the system tray (Tessera's own icon and other apps' icons), as a thin
+// bar at the bottom: Tessera's task bar at the top has everything else.
+{
+    "layer": "top",
+    "position": "bottom",
+    "height": 24,
+    "spacing": 0,
+    "modules-left": [],
+    "modules-center": [],
+    "modules-right": ["tray"],
+    "tray": {
+        "icon-size": 16,
+        "spacing": 10
+    }
+}

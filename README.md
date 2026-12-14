@@ -73,7 +73,10 @@ river runs `~/.config/river/init`, which starts Tessera last (put `tessera` on y
 change the path there); [`packaging/linux/river-init`](packaging/linux/river-init) is the
 example. Tessera's task bar works as on Windows (it reserves its strip through the layer shell,
 like other bars); for its tray icon, which has the menu with "Exit", a bar with a system tray such
-as [waybar](https://github.com/Alexays/Waybar) is needed. Quitting Tessera ends the session; if
+as [waybar](https://github.com/Alexays/Waybar) is needed (Tessera's bar has no tray area);
+[`packaging/linux/waybar/`](packaging/linux/waybar) is a waybar configuration with only the tray,
+as a thin bar at the bottom (copy it to `~/.config/waybar/`). The task bar is off by default, as on
+Windows: `enabled = true` under `[taskbar]`. Quitting Tessera ends the session; if
 it crashes, the init file starts it again (`pkill -HUP -x tessera` restarts it on purpose, e.g.
 after a new build). Ubuntu's `waybar` and `mako-notifier` packages enable systemd services that
 start them in every session, COSMIC's included; the river init starts them itself, so turn those
