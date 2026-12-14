@@ -1,4 +1,5 @@
-//! Logging to daily files under `%LOCALAPPDATA%\Tessera\logs`.
+//! Logging to daily files under `%LOCALAPPDATA%\Tessera\logs` on Windows,
+//! `~/.local/state/tessera/logs` on Linux (see [`crate::paths::log_dir`]).
 
 use std::backtrace::Backtrace;
 

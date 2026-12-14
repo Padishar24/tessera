@@ -61,7 +61,14 @@ enum Command {
     },
     /// Check a configuration file and list its shortcuts.
     CheckConfig {
-        /// File to check (default: %APPDATA%\Tessera\config.toml).
+        #[cfg_attr(
+            windows,
+            doc = r"File to check (default: %APPDATA%\Tessera\config.toml)."
+        )]
+        #[cfg_attr(
+            not(windows),
+            doc = "File to check (default: ~/.config/tessera/config.toml)."
+        )]
         path: Option<PathBuf>,
     },
     /// Save, apply, list or delete scenes (arrangements of all monitors).

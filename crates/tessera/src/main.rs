@@ -18,11 +18,22 @@ use platform::shell::{self, MessageKind};
 use tessera::{daemon, logging, paths};
 use tessera_core::config::LoadedConfig;
 
-/// Tessera – zones and auto-tiling for Windows.
+#[cfg_attr(windows, doc = "Tessera – zones and auto-tiling for Windows.")]
+#[cfg_attr(
+    not(windows),
+    doc = "Tessera – zones and auto-tiling, window manager of the river compositor."
+)]
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Alternative configuration file instead of %APPDATA%\Tessera\config.toml.
+    #[cfg_attr(
+        windows,
+        doc = r"Alternative configuration file instead of %APPDATA%\Tessera\config.toml."
+    )]
+    #[cfg_attr(
+        not(windows),
+        doc = "Alternative configuration file instead of ~/.config/tessera/config.toml."
+    )]
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Log level (error, warn, info, debug, trace); TESSERA_LOG takes precedence.
@@ -52,6 +63,8 @@ enum Command {
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,
+        // Started from a terminal (as on Linux), help and errors go there.
+        Err(e) if cfg!(not(windows)) => e.exit(),
         Err(e) => {
             // Without a console, help and error texts end up in a message box.
             let kind = if e.use_stderr() {
