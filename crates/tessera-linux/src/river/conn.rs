@@ -37,6 +37,7 @@ use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
@@ -97,6 +98,9 @@ struct SeatObjects {
     seat: RiverSeatV1,
     xkb: Option<RiverXkbBindingsSeatV1>,
     layer: Option<RiverLayerShellSeatV1>,
+    /// The name of its `wl_seat` global (`river_seat_v1.wl_seat`), which
+    /// leads to the seat's `wl_pointer` for the cursor shape.
+    wl_seat: Option<u32>,
 }
 
 /// What the event handlers see.
@@ -107,7 +111,7 @@ struct State {
     windows: HashMap<u32, WindowObjects>,
     outputs: HashMap<u32, OutputObjects>,
     seats: HashMap<u32, SeatObjects>,
-    bindings: HashMap<BindingId, RiverXkbBindingV1>,
+    bindings: HashMap<BindingId, input::BindingObject>,
     /// `wl_output` global name → what it reported so far.
     wl_outputs: HashMap<u32, (WlOutput, WlOutputInfo)>,
     /// wlr-output-management heads collected until the manager's `done`.
@@ -120,6 +124,7 @@ struct State {
     shm: Option<WlShm>,
     viewporter: Option<WpViewporter>,
     data_control: Option<ZwlrDataControlManagerV1>,
+    cursor_shape: Option<WpCursorShapeManagerV1>,
     surfaces: HashMap<u32, surfaces::SurfaceObjects>,
     /// `wl_seat` global name → its devices.
     wl_seats: HashMap<u32, input::SeatInput>,
@@ -200,6 +205,10 @@ impl Conn {
             .bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ())
             .inspect_err(|_| tracing::info!("No data control: the clipboard is read with wl-paste"))
             .ok();
+        let cursor_shape = globals
+            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, ())
+            .inspect_err(|_| tracing::info!("No cursor shapes: river picks the pointer's image"))
+            .ok();
         let mut wl_outputs = HashMap::new();
         let mut seat_globals = Vec::new();
         for global in globals.contents().clone_list() {
@@ -231,6 +240,7 @@ impl Conn {
             shm,
             viewporter,
             data_control,
+            cursor_shape,
             surfaces: HashMap::new(),
             wl_seats: HashMap::new(),
             keyboards: HashMap::new(),
@@ -391,25 +401,32 @@ impl Conn {
                     xkb.modifiers_watch(river_seat_v1::Modifiers::from_bits_truncate(modifiers));
                 }
             }
-            Request::CreateBinding {
-                binding,
-                seat,
-                keysym,
-                modifiers,
-            } => {
-                if let (Some(xkb), Some(seat)) = (&s.xkb, s.seats.get(&seat)) {
-                    let object = xkb.get_xkb_binding(
-                        &seat.seat,
-                        keysym,
-                        river_seat_v1::Modifiers::from_bits_truncate(modifiers),
-                        &self.qh,
-                        binding,
-                    );
-                    if let Some(old) = s.bindings.insert(binding, object) {
-                        old.destroy();
+            Request::EnsureNextKeyEaten(seat) | Request::CancelEnsureNextKeyEaten(seat) => {
+                if let Some(xkb) = s.seats.get(&seat).and_then(|s| s.xkb.as_ref())
+                    && xkb.version() >= river_xkb_bindings_seat_v1::REQ_ENSURE_NEXT_KEY_EATEN_SINCE
+                {
+                    if matches!(request, Request::EnsureNextKeyEaten(_)) {
+                        xkb.ensure_next_key_eaten();
+                    } else {
+                        xkb.cancel_ensure_next_key_eaten();
                     }
                 }
             }
+            Request::CursorShape { seat, shape } => {
+                // Only from version 4 on does river show the window
+                // manager's shape while no client has the pointer.
+                if let Some(name) = s.seats.get(&seat).and_then(|s| s.wl_seat)
+                    && s.wm.version() >= 4
+                {
+                    s.set_cursor_shape(name, shape);
+                }
+            }
+            Request::CreateBinding {
+                binding,
+                seat,
+                trigger,
+                modifiers,
+            } => s.create_binding(binding, seat, trigger, modifiers, &self.qh),
             Request::EnableBinding(id) => {
                 if let Some(b) = s.bindings.get(&id) {
                     b.enable();
@@ -727,7 +744,15 @@ impl Dispatch<RiverWindowManagerV1, ()> for State {
                     .filter(|x| x.version() >= 2)
                     .map(|x| x.get_seat(&seat, qh, id));
                 let layer = state.layer.as_ref().map(|l| l.get_seat(&seat, qh, id));
-                state.seats.insert(id, SeatObjects { seat, xkb, layer });
+                state.seats.insert(
+                    id,
+                    SeatObjects {
+                        seat,
+                        xkb,
+                        layer,
+                        wl_seat: None,
+                    },
+                );
                 Input::NewSeat(id)
             }
         };
@@ -884,6 +909,17 @@ impl Dispatch<RiverSeatV1, u32> for State {
                 Some(window) => Input::WindowInteraction { seat, window },
                 None => return,
             },
+            E::PointerEnter { window } => match id_of(&window) {
+                Some(window) => Input::PointerEnter { seat, window },
+                None => return,
+            },
+            E::PointerLeave => Input::PointerLeave(seat),
+            E::WlSeat { name } => {
+                if let Some(objects) = state.seats.get_mut(&seat) {
+                    objects.wl_seat = Some(name);
+                }
+                return;
+            }
             E::OpDelta { dx, dy } => Input::OpDelta { seat, dx, dy },
             E::OpRelease => Input::OpRelease(seat),
             E::PointerPosition { x, y } => Input::PointerPosition { seat, x, y },
@@ -902,11 +938,16 @@ impl Dispatch<RiverXkbBindingsSeatV1, u32> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let river_xkb_bindings_seat_v1::Event::ModifiersUpdate { new, .. } = event {
-            state.inputs.push(Input::ModifiersChanged {
-                seat,
-                modifiers: bits(new, river_seat_v1::Modifiers::bits),
-            });
+        match event {
+            river_xkb_bindings_seat_v1::Event::ModifiersUpdate { new, .. } => {
+                state.inputs.push(Input::ModifiersChanged {
+                    seat,
+                    modifiers: bits(new, river_seat_v1::Modifiers::bits),
+                });
+            }
+            river_xkb_bindings_seat_v1::Event::AteUnboundKey => {
+                state.inputs.push(Input::AteUnboundKey(seat));
+            }
         }
     }
 }

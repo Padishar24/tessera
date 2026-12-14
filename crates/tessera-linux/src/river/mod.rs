@@ -26,6 +26,16 @@
 //! has announced a seat. [`on_key`] installs the handler that hears presses
 //! and releases, on the main thread, right before the manage sequence river
 //! starts for them, so the daemon's reaction lands in that same sequence.
+//! [`set_eat_keys`] lets river eat the keys no binding matches (key modes,
+//! capturing).
+//!
+//! # Pointer bindings
+//!
+//! Super+drag (move) and Super+right-drag (resize) are the model's own
+//! pointer bindings (see `model::POINTER_BINDINGS`): a press over a window
+//! starts the same interactive operation a title bar drag asks for, so the
+//! daemon hears the usual `MoveSizeStart` … `MoveSizeEnd`. Nothing to do
+//! here.
 //!
 //! # Tessera's surfaces
 //!
@@ -57,6 +67,8 @@ use model::{Input, Model};
 use surface::{Handler, SurfaceEvent};
 
 pub use model::BindingId;
+pub use model::EatKeys;
+pub use model::KeyEvent;
 pub use model::modifiers;
 
 /// How often the daemon may react to its own reactions within one manage
@@ -75,14 +87,7 @@ struct Repeating {
     interval: Duration,
 }
 
-/// A key binding was pressed or released.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyState {
-    Pressed,
-    Released,
-}
-
-type KeyHandler = Box<dyn FnMut(BindingId, KeyState)>;
+type KeyHandler = Box<dyn FnMut(KeyEvent)>;
 
 thread_local! {
     static MODEL: RefCell<Model> = RefCell::new(Model::default());
@@ -238,7 +243,8 @@ fn finish_manage(after_message: &mut dyn FnMut()) -> anyhow::Result<()> {
     .unwrap_or(Ok(()))
 }
 
-/// Hands key binding presses and releases to the handler of [`on_key`].
+/// Hands key binding presses and releases (and eaten keys) to the handler
+/// of [`on_key`].
 fn deliver_keys() {
     let keys = with_model(Model::take_keys);
     if keys.is_empty() {
@@ -248,13 +254,8 @@ fn deliver_keys() {
     let Some(mut handler) = KEY_HANDLER.take() else {
         return;
     };
-    for (id, pressed) in keys {
-        let state = if pressed {
-            KeyState::Pressed
-        } else {
-            KeyState::Released
-        };
-        handler(id, state);
+    for key in keys {
+        handler(key);
     }
     KEY_HANDLER.with_borrow_mut(|h| {
         if h.is_none() {
@@ -424,9 +425,15 @@ pub fn set_key_enabled(id: BindingId, enabled: bool) {
     with_model(|m| m.set_binding_enabled(id, enabled));
 }
 
+/// Which key presses that match no binding river eats (see
+/// [`Model::set_eat_keys`]).
+pub fn set_eat_keys(eat: EatKeys) {
+    with_model(|m| m.set_eat_keys(eat));
+}
+
 /// Installs the handler for key binding presses and releases (replacing an
 /// earlier one). It runs on the main thread.
-pub fn on_key(handler: impl FnMut(BindingId, KeyState) + 'static) {
+pub fn on_key(handler: impl FnMut(KeyEvent) + 'static) {
     KEY_HANDLER.set(Some(Box::new(handler)));
 }
 
