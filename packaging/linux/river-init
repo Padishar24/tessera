@@ -15,5 +15,16 @@ dbus-update-activation-environment --systemd \
 command -v waybar >/dev/null && waybar &
 command -v mako >/dev/null && mako &
 
-# Tessera: from the build tree while developing, else from PATH.
-exec tessera
+# Tessera, last. When it ends ("Exit Tessera" in the launcher, `tesserac msg
+# quit`), the session ends with it: there is no log-out menu yet, and river
+# without a window manager is of no use. Ends only the river this script
+# belongs to (an ancestor), not other ones running nested.
+tessera
+pid=$PPID
+while [ "${pid:-1}" -gt 1 ]; do
+    if [ "$(cat /proc/"$pid"/comm 2>/dev/null)" = river ]; then
+        kill -TERM "$pid"
+        break
+    fi
+    pid=$(awk '/^PPid:/ { print $2 }' /proc/"$pid"/status 2>/dev/null)
+done
