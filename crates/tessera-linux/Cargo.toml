@@ -47,6 +47,14 @@ wayland-scanner = "0.31"
 kbvm = { version = "0.2", default-features = false }
 # SIGTERM/SIGINT end the message loop cleanly (the state is saved).
 signal-hook = "0.4"
+# D-Bus for the task bar's sensors and the power menu: NetworkManager and
+# logind on the system bus, MPRIS media players on the session bus. Pure
+# Rust; its blocking API on the sensors' own threads.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# The volume: PulseAudio's native protocol (spoken by pipewire-pulse too)
+# over one Unix socket kept open, instead of starting `wpctl`/`pactl` for
+# every reading. Only its synchronous protocol layer is used.
+pulseaudio = "0.3"
 
 [lints]
 workspace = true

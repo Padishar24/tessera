@@ -9,6 +9,9 @@ use anyhow::Context as _;
 
 use crate::apps::{self, DesktopEntry, ExecContext, keyfile};
 
+/// Prefix of the Windows shell's app folder (see [`open`]).
+const APPS_FOLDER: &str = "shell:AppsFolder\\";
+
 /// Opens a file or folder with its default program.
 pub fn open_path(path: &Path) -> anyhow::Result<()> {
     spawn(Command::new("xdg-open").arg(path))
@@ -18,9 +21,19 @@ pub fn open_path(path: &Path) -> anyhow::Result<()> {
 /// An app's [`launch_target`](crate::apps::App::launch_target)
 /// (`desktop:<id>`) and the path of a `.desktop` file start that app, as a
 /// shortcut does on Windows.
+///
+/// `shell:AppsFolder\<app>`, which the daemon uses on Windows to open the
+/// media player by its app id, starts the app with that desktop entry name
+/// here (the media module gives MPRIS's `DesktopEntry`, e.g. `firefox`).
 pub fn open(target: &str) -> anyhow::Result<()> {
     if let Some(id) = target.strip_prefix(apps::LAUNCH_SCHEME) {
         let file = apps::entry_file(id).with_context(|| format!("there is no app {id}"))?;
+        return launch(&file);
+    }
+    if let Some(name) = target.strip_prefix(APPS_FOLDER) {
+        let file = apps::entry_file(name)
+            .or_else(|| apps::entry_file(&format!("{name}.desktop")))
+            .with_context(|| format!("there is no app {name}"))?;
         return launch(&file);
     }
     let path = Path::new(target);

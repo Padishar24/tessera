@@ -32,6 +32,10 @@ tessera-win.workspace = true
 tray-icon.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The tray icon: a StatusNotifierItem over D-Bus (pure Rust, zbus), shown by
+# waybar's tray and other StatusNotifierHosts. async-io instead of tokio:
+# zbus already runs on it (see tessera-linux), so no second runtime.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 tessera-linux.workspace = true
 
 [build-dependencies]
