@@ -64,7 +64,7 @@ into `~/.local/opt/river`, leaving the system untouched:
 packaging/linux/build-river.sh --install-deps   # once: build packages (sudo apt)
 packaging/linux/build-river.sh                  # river v0.5.2, wlroots 0.20 and libraries
 cargo build --release                           # tessera and tesserac in target/release
-packaging/linux/build-river.sh --session        # login screen entry + ~/.config/river/init
+packaging/linux/build-river.sh --session        # login screen entry, river init, portal config
 ```
 
 `~/.local/opt/river/bin/tessera-session` starts river (with COSMIC's keyboard layout); run from a
@@ -90,6 +90,13 @@ The power menu's "Lock" needs a screen locker (`swaylock`, `waylock` or `gtklock
 settings for the screen arrangement; the init file starts [kanshi](https://sr.ht/~emersion/kanshi/)
 if it is installed, with profiles in `~/.config/kanshi/config`. Tessera's main screen is the one at
 position 0,0.
+
+Apps look as in COSMIC: the init file uses COSMIC's settings (GTK theme, icons, font, dark mode,
+cursor; `DCONF_PROFILE`), and `--session` also installs
+[`river-portals.conf`](packaging/linux/river-portals.conf), without which Flatpak apps get no
+portal for dark mode and file choosers in river. X11 apps (XWayland, e.g. Bambu Studio) need an
+XSETTINGS daemon for theme and font, which COSMIC's compositor has built in: with
+`sudo apt install xsettingsd`, the init file starts it with COSMIC's settings.
 
 On Linux the configuration lives in `~/.config/tessera/`, the logs in
 `~/.local/state/tessera/logs`; `tesserac` talks to the daemon over

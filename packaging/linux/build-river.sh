@@ -71,6 +71,14 @@ DESKTOP
     else
         echo "$init exists, left as it is (example: packaging/linux/river-init)."
     fi
+    local portals="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/river-portals.conf"
+    if [[ ! -e "$portals" ]]; then
+        say "Installing $portals"
+        mkdir -p "$(dirname "$portals")"
+        install -m 0644 "$(dirname "$0")/river-portals.conf" "$portals"
+    else
+        echo "$portals exists, left as it is (example: packaging/linux/river-portals.conf)."
+    fi
 }
 
 # Clones (or reuses) a repository at a tag.

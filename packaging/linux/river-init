@@ -5,10 +5,60 @@
 # Example installed by packaging/linux/build-river.sh --session; change it to
 # your liking.
 
+# The look of COSMIC: its settings (GTK theme, icons, font, dark mode, cursor)
+# are in a dconf database of their own, which cosmic-settings-daemon keeps up
+# to date; without it, apps here would read older ones or none.
+cosmic_profile=/usr/share/dconf/profile/cosmic
+[ -r "$cosmic_profile" ] && export DCONF_PROFILE="$cosmic_profile"
+iface() { gsettings get org.gnome.desktop.interface "$1" 2>/dev/null | tr -d "'"; }
+
+# The cursor, for Wayland and X11 apps alike; only a theme that is installed.
+cursor=$(iface cursor-theme)
+for dir in "$HOME/.local/share/icons" "$HOME/.icons" /usr/share/icons; do
+    if [ -n "$cursor" ] && [ -d "$dir/$cursor/cursors" ]; then
+        export XCURSOR_THEME="$cursor"
+        break
+    fi
+done
+size=$(iface cursor-size)
+export XCURSOR_SIZE="${size:-24}"
+
 # Let D-Bus activated and systemd user services (portals, notifications)
-# find this session.
+# find this session, with the same look.
 dbus-update-activation-environment --systemd \
-    WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null
+    WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
+    DCONF_PROFILE XCURSOR_THEME XCURSOR_SIZE 2>/dev/null
+
+# X11 apps (XWayland, e.g. Bambu Studio) take theme, font and cursor from an
+# XSETTINGS daemon, which COSMIC's compositor has built in and river does not
+# (optional: `sudo apt install xsettingsd`). Its settings come from the ones
+# above at each start, unless ~/.config/xsettingsd/xsettingsd.conf exists.
+if command -v xsettingsd >/dev/null; then
+    conf="${XDG_CONFIG_HOME:-$HOME/.config}/xsettingsd/xsettingsd.conf"
+    if [ ! -e "$conf" ]; then
+        conf="${XDG_RUNTIME_DIR:-/tmp}/xsettingsd-river.conf"
+        case $(iface font-antialiasing) in
+            none) antialias=0 rgba=none ;;
+            grayscale) antialias=1 rgba=none ;;
+            *) antialias=1 rgba=$(iface font-rgba-order) ;;
+        esac
+        hinting=$(iface font-hinting)
+        scale=$(iface text-scaling-factor)
+        {
+            echo "Net/ThemeName \"$(iface gtk-theme)\""
+            echo "Net/IconThemeName \"$(iface icon-theme)\""
+            echo "Gtk/FontName \"$(iface font-name)\""
+            echo "Gtk/CursorThemeName \"${XCURSOR_THEME:-default}\""
+            echo "Gtk/CursorThemeSize $XCURSOR_SIZE"
+            echo "Xft/Antialias $antialias"
+            echo "Xft/RGBA \"${rgba:-rgb}\""
+            echo "Xft/Hinting $([ "$hinting" = none ] && echo 0 || echo 1)"
+            echo "Xft/HintStyle \"hint${hinting:-slight}\""
+            echo "Xft/DPI $(awk -v s="${scale:-1}" 'BEGIN { printf "%d", 96 * 1024 * s }')"
+        } >"$conf"
+    fi
+    xsettingsd -c "$conf" >/dev/null 2>&1 &
+fi
 
 # A notification daemon (optional: `sudo apt install mako-notifier`; then
 # `systemctl --user mask mako.service`, or the package's service starts it in
