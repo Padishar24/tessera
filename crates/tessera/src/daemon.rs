@@ -462,7 +462,7 @@ impl Daemon {
             RetryStep::Read => self.refresh_monitors(),
             RetryStep::Wait(command) => self.run_display_command(command),
             RetryStep::GiveUp => {
-                tracing::warn!("Monitors still not identified, using GDI names");
+                tracing::warn!("Monitors still not identified, using their device names");
             }
         }
     }
@@ -484,7 +484,7 @@ impl Daemon {
             self.run_display_command(command);
         }
         if after.gave_up {
-            tracing::warn!("Monitors still not identified, using GDI names");
+            tracing::warn!("Monitors still not identified, using their device names");
         }
     }
 
