@@ -1,0 +1,19 @@
+#!/bin/sh
+# ~/.config/river/init: river runs this when it starts. It starts the programs
+# of the session and, last, Tessera as river's window manager.
+#
+# Example installed by packaging/linux/build-river.sh --session; change it to
+# your liking.
+
+# Let D-Bus activated and systemd user services (portals, notifications)
+# find this session.
+dbus-update-activation-environment --systemd \
+    WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null
+
+# A bar with the system tray until Tessera's own task bar is ported, and a
+# notification daemon (both optional: `sudo apt install waybar mako-notifier`).
+command -v waybar >/dev/null && waybar &
+command -v mako >/dev/null && mako &
+
+# Tessera: from the build tree while developing, else from PATH.
+exec tessera

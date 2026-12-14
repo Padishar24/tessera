@@ -1,7 +1,13 @@
-//! Opening files and links, running programs, telling the user something.
+//! Opening files and links, running programs and apps, telling the user
+//! something.
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+use anyhow::Context as _;
+
+use crate::apps::{self, DesktopEntry, ExecContext, keyfile};
 
 /// Opens a file or folder with its default program.
 pub fn open_path(path: &Path) -> anyhow::Result<()> {
@@ -9,8 +15,56 @@ pub fn open_path(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Opens a file, folder or link (`https://…`) with its default program.
+/// An app's [`launch_target`](crate::apps::App::launch_target)
+/// (`desktop:<id>`) and the path of a `.desktop` file start that app, as a
+/// shortcut does on Windows.
 pub fn open(target: &str) -> anyhow::Result<()> {
+    if let Some(id) = target.strip_prefix(apps::LAUNCH_SCHEME) {
+        let file = apps::entry_file(id).with_context(|| format!("there is no app {id}"))?;
+        return launch(&file);
+    }
+    let path = Path::new(target);
+    if path.extension().is_some_and(|e| e == "desktop") && path.is_file() {
+        return launch(path);
+    }
     spawn(Command::new("xdg-open").arg(target))
+}
+
+/// Starts the app of the desktop entry in `file`: its `Exec` line (see
+/// [`apps::command_line`]), in a terminal if it has `Terminal=true`, in its
+/// `Path` if it names one.
+fn launch(file: &Path) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(file)
+        .with_context(|| format!("{} is not readable", file.display()))?;
+    let entry = DesktopEntry::parse(&text, &keyfile::current_locales())
+        .with_context(|| format!("{} is no app", file.display()))?;
+    let exec = entry
+        .exec
+        .as_deref()
+        .with_context(|| format!("{} has no command line", file.display()))?;
+    let context = ExecContext {
+        icon: entry.icon.as_deref(),
+        name: &entry.name,
+        file: file.to_str(),
+    };
+    let mut argv = apps::command_line(exec, &context)?;
+    if entry.terminal {
+        let variable = std::env::var("TERMINAL").ok();
+        let mut terminal = apps::terminal(variable.as_deref(), |program| {
+            apps::find_program(program).is_some()
+        })
+        .context("no terminal found to run it in (set $TERMINAL)")?;
+        terminal.append(&mut argv);
+        argv = terminal;
+    }
+    let (program, arguments) = argv.split_first().context("nothing to run")?;
+    let mut command = Command::new(program);
+    command.args(arguments);
+    if let Some(dir) = entry.path.as_deref().filter(|d| Path::new(d).is_dir()) {
+        command.current_dir(dir);
+    }
+    tracing::debug!(?argv, "Starting {}", file.display());
+    spawn(&mut command).with_context(|| format!("{program} could not be started"))
 }
 
 /// Runs a program with parameters as one command line for the shell, like
@@ -24,14 +78,27 @@ pub fn run(program: &str, parameters: &str) -> anyhow::Result<()> {
     spawn(Command::new("sh").arg("-c").arg(line))
 }
 
-/// Starts a program detached from Tessera: no inherited output, and it does
-/// not end with Tessera.
+/// Starts a program detached from Tessera: no inherited input or output,
+/// and in a process group of its own, so that a signal to Tessera's group
+/// (Ctrl+C in the terminal it was started from) does not end it too.
 fn spawn(command: &mut Command) -> anyhow::Result<()> {
-    command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()?;
+    // Waited for, so that it does not stay a zombie once it ends. A thread
+    // that sleeps in `wait` costs next to nothing.
+    let waiting = std::thread::Builder::new()
+        .name("child".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(e) = waiting {
+        tracing::debug!("Not waiting for a started program: {e}");
+    }
     Ok(())
 }
 
