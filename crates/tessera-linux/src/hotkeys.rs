@@ -2,10 +2,11 @@
 //!
 //! Every shortcut becomes one binding per keysym of its key (see
 //! [`keysym::keysyms_for`]) with the river modifier mask of its modifiers.
-//! river compares a binding's mask with *all* modifiers of the keyboard,
-//! locked ones included, so a shortcut is bound once more for Caps Lock,
-//! NumLock and both on: otherwise `Win+H` would stop working whenever NumLock
-//! is on.
+//! river compares that mask exactly with the modifiers that are *held or
+//! latched*; locked ones (Caps Lock, NumLock) are not part of it: river
+//! takes them from wlroots' `wlr_keyboard_get_modifiers`, which leaves the
+//! locked mask out (wlroots 0.20 `types/wlr_keyboard.c`). So one binding per
+//! keysym is enough, and `Win+H` works with NumLock or Caps Lock on.
 //!
 //! Capturing for the window hints binds the letters (plain, with Shift and
 //! with Ctrl), Escape and Backspace; these bindings exist all the time and
@@ -18,8 +19,12 @@
 //! the callback of [`Hotkeys::start`] runs there and passes the event on to
 //! the daemon like the Windows hook does from its thread.
 //!
-//! Not yet like Windows: a key mode does not swallow the plain keys it does
-//! not bind (river's `ensure_next_key_eaten` could do that).
+//! # Key modes
+//!
+//! As on Windows, a key mode swallows the keys without Super, Ctrl or Alt
+//! that it does not bind, so that they do not type into the window, and a
+//! capture swallows every key. river does that with
+//! `ensure_next_key_eaten` (see [`river::set_eat_keys`]).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -29,20 +34,11 @@ use tessera_core::action::Action;
 use tessera_core::keys::{Key, KeyCombo, Modifiers};
 
 use crate::keysym::{self, modifier, sym};
-use crate::river::{self, BindingId, KeyState};
+use crate::river::{self, BindingId, EatKeys, KeyEvent};
 
 /// A capture ends by itself after this time, even if the daemon does not
 /// end it (hangs, misses the end).
 const CAPTURE_TIME: Duration = Duration::from_secs(10);
-
-/// The locked modifiers a binding is repeated for: none, Caps Lock, NumLock
-/// and both.
-const LOCKS: [u32; 4] = [
-    0,
-    modifier::CAPS_LOCK,
-    modifier::MOD2,
-    modifier::CAPS_LOCK | modifier::MOD2,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEvent {
@@ -60,6 +56,8 @@ struct State {
     capture_keys: HashMap<BindingId, (u32, u32)>,
     /// Until when a capture runs.
     capture_until: Option<Instant>,
+    /// The shortcuts are those of a key mode.
+    in_mode: bool,
 }
 
 thread_local! {
@@ -77,17 +75,16 @@ impl Hotkeys {
             .flat_map(|k| [(k, 0), (k, modifier::SHIFT), (k, modifier::CTRL)]);
         let others = [(sym::ESCAPE, 0), (sym::BACKSPACE, 0)];
         for (keysym, mask) in letters.chain(others) {
-            for lock in LOCKS {
-                let id = river::bind_key(keysym, mask | lock);
-                river::set_key_enabled(id, false);
-                capture_keys.insert(id, (keysym, mask));
-            }
+            let id = river::bind_key(keysym, mask);
+            river::set_key_enabled(id, false);
+            capture_keys.insert(id, (keysym, mask));
         }
         STATE.set(Some(State {
             on_event: Box::new(on_event),
             actions: HashMap::new(),
             capture_keys,
             capture_until: None,
+            in_mode: false,
         }));
         river::on_key(on_key);
         Ok(Self(()))
@@ -107,9 +104,10 @@ impl Hotkeys {
         });
     }
 
-    /// Replaces all shortcuts (`in_mode`: those of a key mode). Returns
-    /// messages for combinations that cannot be bound.
-    pub fn set_bindings(&self, bindings: &[(KeyCombo, Action)], _in_mode: bool) -> Vec<String> {
+    /// Replaces all shortcuts (`in_mode`: those of a key mode, which also
+    /// swallows the plain keys it does not bind). Returns messages for
+    /// combinations that cannot be bound.
+    pub fn set_bindings(&self, bindings: &[(KeyCombo, Action)], in_mode: bool) -> Vec<String> {
         let mut errors = Vec::new();
         STATE.with_borrow_mut(|state| {
             let Some(state) = state else {
@@ -118,6 +116,8 @@ impl Hotkeys {
             for (id, _) in state.actions.drain() {
                 river::unbind_key(id);
             }
+            state.in_mode = in_mode;
+            update_eat(state);
             let enabled = state.capture_until.is_none();
             for (combo, action) in bindings {
                 let keysyms = keysym::keysyms_for(combo.key);
@@ -127,13 +127,11 @@ impl Hotkeys {
                 }
                 let mask = keysym::river_modifiers(combo.mods);
                 for keysym in keysyms {
-                    for lock in LOCKS {
-                        let id = river::bind_key(keysym, mask | lock);
-                        if !enabled {
-                            river::set_key_enabled(id, false);
-                        }
-                        state.actions.insert(id, *action);
+                    let id = river::bind_key(keysym, mask);
+                    if !enabled {
+                        river::set_key_enabled(id, false);
                     }
+                    state.actions.insert(id, *action);
                 }
             }
         });
@@ -143,7 +141,8 @@ impl Hotkeys {
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
-        river::on_key(|_, _| {});
+        river::on_key(|_| {});
+        river::set_eat_keys(EatKeys::Never);
         if let Some(state) = STATE.take() {
             for id in state
                 .actions
@@ -167,17 +166,43 @@ fn set_capture(state: &mut State, capture: bool) {
         for &id in state.actions.keys() {
             river::set_key_enabled(id, !capture);
         }
+        update_eat(state);
     }
 }
 
-/// A binding was pressed: a capture key or a shortcut.
-fn on_key(id: BindingId, key_state: KeyState) {
-    if key_state != KeyState::Pressed {
-        return;
-    }
+/// Tells river which unbound keys to eat: all while capturing (on Windows
+/// the hook swallows every key then), the plain ones in a key mode.
+fn update_eat(state: &State) {
+    river::set_eat_keys(if state.capture_until.is_some() {
+        EatKeys::All
+    } else if state.in_mode {
+        EatKeys::Plain
+    } else {
+        EatKeys::Never
+    });
+}
+
+/// A binding was pressed (a capture key or a shortcut), or river ate an
+/// unbound key.
+fn on_key(key: KeyEvent) {
     STATE.with_borrow_mut(|state| {
         let Some(state) = state else {
             return;
+        };
+        let id = match key {
+            KeyEvent::Pressed(id) => id,
+            KeyEvent::Released(_) => return,
+            KeyEvent::Eaten => {
+                // A capture that ran out stops eating keys with the next
+                // one, even if the daemon never ended it.
+                if state
+                    .capture_until
+                    .is_some_and(|until| Instant::now() > until)
+                {
+                    set_capture(state, false);
+                }
+                return;
+            }
         };
         if let Some(&(keysym, mask)) = state.capture_keys.get(&id) {
             if state

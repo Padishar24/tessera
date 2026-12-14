@@ -122,9 +122,11 @@ fn run(x: i32, y: i32, items: &[Item], style: &Style) -> anyhow::Result<Option<u
     // The entry the submenu timer runs for, and when it fires.
     let mut timer: Option<((usize, usize), Instant)> = None;
     let mut focused = false;
+    tracing::debug!(x, y, entries = items.len(), "Menu opened");
     river::run_modal(|| {
         let events: Vec<_> = queue.borrow_mut().drain(..).collect();
         for (source, event) in events {
+            tracing::debug!(?source, ?event, "Menu input");
             let point = |x: f64, y: f64| (area.x + x.floor() as i32, area.y + y.floor() as i32);
             match (source, event) {
                 (Source::Panels, SurfaceEvent::Motion { x, y }) => {
@@ -198,6 +200,7 @@ fn run(x: i32, y: i32, items: &[Item], style: &Style) -> anyhow::Result<Option<u
     drop(panels);
     drop(catcher);
     river::commit()?;
+    tracing::debug!(chosen = ?state.done.flatten(), "Menu closed");
     Ok(state.done.flatten())
 }
 

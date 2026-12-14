@@ -84,6 +84,9 @@ does not tell other programs which process a window belongs to). Tessera's own w
 app_ids `tessera-editor`, `tessera-shortcuts` and `tessera-settings`; they float, and the daemon
 places the zone editor over the work area (a Wayland window cannot place itself). While the
 shortcuts window records a shortcut, Tessera's shortcuts are off so that it sees them too.
+Windows without a title bar can be dragged with Super held (Super+drag moves, like dragging the
+title bar, so swapping and the zone key work the same; Super+right-drag resizes from the nearest
+edges).
 
 Status: builds and passes its tests on Linux; IPC, app list and launching, icons and the drawing
 of overlays, hints, tab bars and the launcher are done; the river backend (window management,

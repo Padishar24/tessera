@@ -11,7 +11,9 @@
 //!
 //! river (`XkbBinding.match`) first compares the binding's keysym with the
 //! keysyms of the pressed key's *base level* in the active layout, and the
-//! binding's modifiers with all modifiers held, exactly. Only if no binding
+//! binding's modifiers with all modifiers held or latched, exactly; locked
+//! modifiers (Caps Lock, NumLock) are left out by wlroots'
+//! `wlr_keyboard_get_modifiers`, which river uses. Only if no binding
 //! matches that way does it translate the key with xkb (shift, NumLock,
 //! AltGr ...) and compare without the modifiers the translation consumed.
 //! So a binding must use the keysym of the unshifted key:

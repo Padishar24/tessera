@@ -513,12 +513,20 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for State {
                     i32::try_from(width).unwrap_or(i32::MAX),
                     i32::try_from(height).unwrap_or(i32::MAX),
                 );
-                let first = configured.is_none();
                 *configured = Some(size);
-                // Pixels drawn before the first configure go up now; a later
-                // configure (a new size) gets the next drawing.
-                if first || objects.staged.is_some() {
+                // Every configure is answered with a commit, which river
+                // waits for before it shows the next frame: with pixels
+                // drawn meanwhile (or before the first configure), else
+                // with the buffer the surface has (or none yet).
+                if objects.staged.is_some() {
                     objects.attach_staged(Some(size));
+                } else {
+                    if objects.attached
+                        && let Some(viewport) = &objects.viewport
+                    {
+                        viewport.set_destination(size.0, size.1);
+                    }
+                    objects.surface.commit();
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {

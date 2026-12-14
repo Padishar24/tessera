@@ -2,7 +2,11 @@
 # and package sources. Runs in .github/workflows/ci.yml.
 
 [graph]
-targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+]
 
 [advisories]
 version = 2
@@ -29,6 +33,14 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+# cargo-deny joins the graphs of all targets above, so the Linux dependencies of
+# tray-icon (Windows only for Tessera) show up too: GTK's build scripts use
+# target-lexicon. It is not part of any build (`cargo tree --target
+# x86_64-unknown-linux-gnu` has no tray-icon). Apache-2.0 with the LLVM
+# exception is permissive anyway.
+exceptions = [
+    { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+]
 
 [sources]
 unknown-registry = "deny"

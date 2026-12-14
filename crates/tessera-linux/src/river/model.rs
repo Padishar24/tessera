@@ -79,9 +79,109 @@ pub mod modifiers {
 const CAPABILITIES: u32 = 2 | 4 | 8;
 
 /// Identifies a key binding (`river_xkb_binding_v1`) made with
-/// [`Model::bind_key`].
+/// [`Model::bind_key`], or one of the model's own pointer bindings
+/// (`river_pointer_binding_v1`, see `POINTER_BINDINGS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BindingId(pub u32);
+
+/// What sets a binding off: a key (an xkbcommon keysym) or a pointer button
+/// (a Linux input event code such as `BTN_LEFT`), each with modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Key(u32),
+    Button(u32),
+}
+
+/// `BTN_LEFT` and `BTN_RIGHT` of `linux/input-event-codes.h`.
+pub const BTN_LEFT: u32 = 0x110;
+pub const BTN_RIGHT: u32 = 0x111;
+
+/// What a pointer binding does when pressed over a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerAction {
+    /// Super+drag: move the window, like dragging its title bar.
+    Move,
+    /// Super+right-drag: resize it from the edges nearest to the pointer.
+    Resize,
+}
+
+/// The pointer bindings Tessera defines on its own, as button, modifiers
+/// and action.
+///
+/// Windows has no modifier drag (Tessera's drags there are the title bar
+/// drags Windows itself offers), but many Wayland clients draw no title bar
+/// at all (terminals with client-side decorations switched off, kiosk-style
+/// apps): without Super+drag they could not be dragged into a zone or onto
+/// another window. Super+drag starts the very same interactive move a title
+/// bar drag asks for, so `wm.rs` sees the same `MoveSizeStart` … `MoveSizeEnd`
+/// and swaps or, with the zone key (`[drag] modifier`) held, drops into a
+/// zone. river compares a binding's modifiers exactly, so Super+drag is
+/// bound once more with each zone key (Shift, Ctrl, Alt) held from the
+/// start; pressing the zone key only later works anyway, as the operation
+/// is river's from the press on.
+///
+/// Super+right-drag resizes, as in most tiling window managers (river's own
+/// examples included); `wm.rs` treats a drag that changes the size as a
+/// resize and carries the new edges into the tiling ratios.
+const POINTER_BINDINGS: [(u32, u32, PointerAction); 5] = [
+    (BTN_LEFT, modifiers::MOD4, PointerAction::Move),
+    (
+        BTN_LEFT,
+        modifiers::MOD4 | modifiers::SHIFT,
+        PointerAction::Move,
+    ),
+    (
+        BTN_LEFT,
+        modifiers::MOD4 | modifiers::CTRL,
+        PointerAction::Move,
+    ),
+    (
+        BTN_LEFT,
+        modifiers::MOD4 | modifiers::MOD1,
+        PointerAction::Move,
+    ),
+    (BTN_RIGHT, modifiers::MOD4, PointerAction::Resize),
+];
+
+/// What the keyboard did that the hotkeys hear of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyEvent {
+    /// A key binding was pressed.
+    Pressed(BindingId),
+    /// A key binding was released.
+    Released(BindingId),
+    /// river ate a key press that matched no binding
+    /// ([`Model::set_eat_keys`]).
+    Eaten,
+}
+
+/// Which key presses river eats while no binding matches them
+/// ([`Model::set_eat_keys`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EatKeys {
+    /// None: keys go to the focused window.
+    #[default]
+    Never,
+    /// Keys without Super, Ctrl or Alt (Shift is fine): a key mode, which
+    /// on Windows swallows the plain keys it does not bind, so that they do
+    /// not type into the window, but lets shortcuts like Ctrl+C through.
+    Plain,
+    /// Every key: capturing the hint keys.
+    All,
+}
+
+/// The modifiers that make a key a shortcut rather than typing.
+const COMMAND_MODIFIERS: u32 = modifiers::CTRL | modifiers::MOD1 | modifiers::MOD4;
+
+/// The pointer shape Tessera asks for while no client has the pointer
+/// (during a pointer operation), see [`Request::CursorShape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    /// The arrow.
+    Default,
+    /// The resize arrow for these [`edges`].
+    Resize(u32),
+}
 
 /// What river told about an output's `wl_output` (identified by the global's
 /// name): connector, description, make, model and scale.
@@ -223,6 +323,13 @@ pub enum Input {
         seat: u32,
         window: u32,
     },
+    /// The pointer entered a window (its content, borders or decorations).
+    PointerEnter {
+        seat: u32,
+        window: u32,
+    },
+    /// The pointer left the window it entered last.
+    PointerLeave(u32),
     OpDelta {
         seat: u32,
         dx: i32,
@@ -235,6 +342,11 @@ pub enum Input {
     },
     KeyPressed(BindingId),
     KeyReleased(BindingId),
+    /// A key press was eaten because of `ensure_next_key_eaten`.
+    AteUnboundKey(u32),
+    /// A pointer binding was pressed (its release does not matter: the
+    /// operation it starts ends with `op_release`).
+    ButtonPressed(BindingId),
     LayerFocus {
         seat: u32,
         focus: LayerFocus,
@@ -285,12 +397,23 @@ pub enum Request {
         seat: u32,
         modifiers: u32,
     },
+    /// `river_xkb_bindings_seat_v1.ensure_next_key_eaten`.
+    EnsureNextKeyEaten(u32),
+    /// `river_xkb_bindings_seat_v1.cancel_ensure_next_key_eaten`.
+    CancelEnsureNextKeyEaten(u32),
+    /// The shape of the pointer while no client has it. Not window
+    /// management state, but it must reach river before the operation it is
+    /// for starts, so it travels with the manage sequence.
+    CursorShape {
+        seat: u32,
+        shape: CursorShape,
+    },
     /// Creating a binding is allowed at any time, but it is sent together
     /// with its `enable`, which is not.
     CreateBinding {
         binding: BindingId,
         seat: u32,
-        keysym: u32,
+        trigger: Trigger,
         modifiers: u32,
     },
     EnableBinding(BindingId),
@@ -455,8 +578,13 @@ struct OutputState {
 struct SeatState {
     pointer: Option<(i32, i32)>,
     modifiers: u32,
-    /// Asked to report changes of Shift, Ctrl and Alt?
+    /// Asked to report changes of Shift, Ctrl, Alt and Super?
     watching: bool,
+    /// The window the pointer is over (`pointer_enter`).
+    hovered: Option<u32>,
+    /// river was asked to eat the next unbound key and has not done so yet
+    /// (river forgets the request once it ate a key or a binding matched).
+    eat_armed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,11 +604,13 @@ struct PointerOp {
     start: Rect,
     /// Pointer position when it started.
     start_pointer: (i32, i32),
+    /// A pointer shape was set for it, to be reset at its end.
+    shaped: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Binding {
-    keysym: u32,
+    trigger: Trigger,
     modifiers: u32,
     enabled: bool,
     /// Created with river (on which seat)?
@@ -529,6 +659,11 @@ pub struct Model {
     op: Option<PointerOp>,
     bindings: BTreeMap<BindingId, Binding>,
     next_binding: u32,
+    /// The model's own pointer bindings (Super+drag), defined with the
+    /// first seat.
+    pointer_actions: HashMap<BindingId, PointerAction>,
+    /// Which unbound keys river should eat (key modes, capturing).
+    eat_keys: EatKeys,
     /// One-off window-management requests, in order.
     manage_queue: Vec<Request>,
     /// One-off rendering requests, in order.
@@ -543,8 +678,8 @@ pub struct Model {
     held: Vec<Event>,
     /// Events for the daemon right away.
     ready: Vec<Event>,
-    /// Key binding presses (`true`) and releases for the hotkeys.
-    keys: Vec<(BindingId, bool)>,
+    /// What the keyboard did, for the hotkeys.
+    keys: Vec<KeyEvent>,
     needs_manage: bool,
 }
 
@@ -571,8 +706,8 @@ impl Model {
         std::mem::take(&mut self.ready)
     }
 
-    /// Key binding presses (`true`) and releases since the last call.
-    pub fn take_keys(&mut self) -> Vec<(BindingId, bool)> {
+    /// What the keyboard did since the last call.
+    pub fn take_keys(&mut self) -> Vec<KeyEvent> {
         std::mem::take(&mut self.keys)
     }
 
@@ -747,6 +882,12 @@ impl Model {
                         binding.sent_enabled = false;
                     }
                 }
+                if self.pointer_actions.is_empty() {
+                    for (button, mods, action) in POINTER_BINDINGS {
+                        let id = self.bind(Trigger::Button(button), mods);
+                        self.pointer_actions.insert(id, action);
+                    }
+                }
             }
             Input::SeatRemoved(id) => {
                 self.seats.remove(&id);
@@ -765,6 +906,16 @@ impl Model {
                     s.pointer = Some((x, y));
                 }
             }
+            Input::PointerEnter { seat, window } => {
+                if let Some(s) = self.seats.get_mut(&seat) {
+                    s.hovered = Some(window);
+                }
+            }
+            Input::PointerLeave(seat) => {
+                if let Some(s) = self.seats.get_mut(&seat) {
+                    s.hovered = None;
+                }
+            }
             Input::WindowInteraction { window, .. } => {
                 // Click to focus, which also raises the window (and takes
                 // the keyboard from the launcher, like on Windows).
@@ -781,8 +932,23 @@ impl Model {
                     s.modifiers = modifiers;
                 }
             }
-            Input::KeyPressed(id) => self.keys.push((id, true)),
-            Input::KeyReleased(id) => self.keys.push((id, false)),
+            Input::KeyPressed(id) => {
+                // A binding that matched ends river's `ensure_next_key_eaten`.
+                if let Some(seat) = self.bindings.get(&id).and_then(|b| b.created)
+                    && let Some(s) = self.seats.get_mut(&seat)
+                {
+                    s.eat_armed = false;
+                }
+                self.keys.push(KeyEvent::Pressed(id));
+            }
+            Input::KeyReleased(id) => self.keys.push(KeyEvent::Released(id)),
+            Input::AteUnboundKey(seat) => {
+                if let Some(s) = self.seats.get_mut(&seat) {
+                    s.eat_armed = false;
+                }
+                self.keys.push(KeyEvent::Eaten);
+            }
+            Input::ButtonPressed(id) => self.button_pressed(id),
             Input::LayerFocus { focus, .. } => {
                 // When a bar or launcher lets go of the keyboard, river
                 // expects the window manager to give it back to a window.
@@ -800,6 +966,11 @@ impl Model {
         };
         self.focus_history.retain(|&w| w != id);
         self.raise_queue.retain(|&w| w != id);
+        for s in self.seats.values_mut() {
+            if s.hovered == Some(id) {
+                s.hovered = None;
+            }
+        }
         self.manage_queue.retain(|r| request_window(r) != Some(id));
         self.render_queue.retain(|r| request_window(r) != Some(id));
         if let Some(op) = self.op.filter(|op| op.window == id) {
@@ -890,12 +1061,26 @@ impl Model {
         }
         let start = w.content;
         let start_pointer = self.seats[&seat].pointer.unwrap_or(start.center());
+        // During the operation no client has the pointer, so the client
+        // cannot show the resize arrow it showed at its edge: river shows
+        // the window manager's shape instead (the arrow, unless set). A move
+        // keeps the arrow, as on Windows.
+        let shaped = matches!(kind, OpKind::Resize(edges) if edges != 0);
+        if let OpKind::Resize(edges) = kind
+            && shaped
+        {
+            self.manage_queue.push(Request::CursorShape {
+                seat,
+                shape: CursorShape::Resize(edges),
+            });
+        }
         self.op = Some(PointerOp {
             window,
             seat,
             kind,
             start,
             start_pointer,
+            shaped,
         });
         self.manage_queue.push(Request::OpStartPointer(seat));
         if matches!(kind, OpKind::Resize(_)) {
@@ -954,10 +1139,48 @@ impl Model {
         };
         self.op = None;
         self.manage_queue.push(Request::OpEnd(seat));
+        if op.shaped {
+            self.manage_queue.push(Request::CursorShape {
+                seat,
+                shape: CursorShape::Default,
+            });
+        }
         if matches!(op.kind, OpKind::Resize(_)) {
             self.manage_queue.push(Request::InformResizeEnd(op.window));
         }
         self.event(WindowEvent::MoveSizeEnd, op.window, true);
+    }
+
+    /// One of the model's pointer bindings was pressed: Super+drag over a
+    /// window starts the same interactive move (or resize) that a client
+    /// asks for when its title bar (or edge) is dragged.
+    fn button_pressed(&mut self, id: BindingId) {
+        let Some(&action) = self.pointer_actions.get(&id) else {
+            return;
+        };
+        let Some(seat) = self.bindings.get(&id).and_then(|b| b.created) else {
+            return;
+        };
+        let Some(s) = self.seats.get(&seat) else {
+            return;
+        };
+        // river sends no `window_interaction` for a binding: the window is
+        // the one the pointer entered last. Over the desktop: nothing.
+        let Some(window) = s.hovered.filter(|w| self.windows.contains_key(w)) else {
+            return;
+        };
+        let kind = match action {
+            PointerAction::Move => OpKind::Move,
+            PointerAction::Resize => {
+                if !self.is_resizable(window) {
+                    return;
+                }
+                let content = self.windows[&window].content;
+                let pointer = s.pointer.unwrap_or(content.center());
+                OpKind::Resize(resize_edges(content, pointer))
+            }
+        };
+        self.start_op(window, seat, kind);
     }
 
     // ----- sequences ------------------------------------------------------
@@ -999,13 +1222,14 @@ impl Model {
         let mut out = Vec::new();
         let seat = self.first_seat();
 
-        // Seats: watch Shift, Ctrl and Alt for `drag_modifier_held`.
+        // Seats: watch Shift, Ctrl and Alt for `drag_modifier_held`, and
+        // Super too for eating plain keys only (see `eat_requests`).
         for (&id, s) in &mut self.seats {
             if !s.watching {
                 s.watching = true;
                 out.push(Request::WatchModifiers {
                     seat: id,
-                    modifiers: modifiers::SHIFT | modifiers::CTRL | modifiers::MOD1,
+                    modifiers: modifiers::SHIFT | COMMAND_MODIFIERS,
                 });
             }
         }
@@ -1020,7 +1244,7 @@ impl Model {
                     out.push(Request::CreateBinding {
                         binding: id,
                         seat,
-                        keysym: b.keysym,
+                        trigger: b.trigger,
                         modifiers: b.modifiers,
                     });
                 }
@@ -1034,6 +1258,8 @@ impl Model {
                 }
             }
         }
+
+        self.eat_requests(&mut out);
 
         // Layer-shell surfaces without an output of their own go to the
         // primary monitor.
@@ -1798,12 +2024,16 @@ impl Model {
     /// Defines a key binding (enabled). river learns of it in the next
     /// manage sequence, once a seat exists.
     pub fn bind_key(&mut self, keysym: u32, modifiers: u32) -> BindingId {
+        self.bind(Trigger::Key(keysym), modifiers)
+    }
+
+    fn bind(&mut self, trigger: Trigger, modifiers: u32) -> BindingId {
         self.next_binding += 1;
         let id = BindingId(self.next_binding);
         self.bindings.insert(
             id,
             Binding {
-                keysym,
+                trigger,
                 modifiers,
                 enabled: true,
                 created: None,
@@ -1832,6 +2062,76 @@ impl Model {
             binding.enabled = enabled;
             self.touch();
         }
+    }
+
+    /// Which key presses that match no binding river should eat instead of
+    /// passing them to the focused window.
+    ///
+    /// river has no lasting "eat" switch, only the one-off
+    /// `ensure_next_key_eaten`: it eats the next non-modifier key press that
+    /// matches no binding (and reports `ate_unbound_key`), and a press that
+    /// matches a binding ends it too (river `KeyboardGroup.zig`, `processKey`).
+    /// Either way river starts a manage sequence and processes no further
+    /// input until it is finished, so asking again in that sequence leaves
+    /// no gap. For [`EatKeys::Plain`] the request is cancelled while Super,
+    /// Ctrl or Alt is held (river reports their changes the same way), so
+    /// that shortcuts of the focused window still work, as on Windows.
+    pub fn set_eat_keys(&mut self, eat: EatKeys) {
+        if self.eat_keys != eat {
+            self.eat_keys = eat;
+            self.touch();
+        }
+    }
+
+    /// Asks river to eat the next unbound key, or cancels that, as
+    /// [`Model::set_eat_keys`] and the held modifiers want it. Only on the
+    /// first seat, which has the key bindings.
+    fn eat_requests(&mut self, out: &mut Vec<Request>) {
+        let eat = self.eat_keys;
+        let Some(seat) = self.first_seat() else {
+            return;
+        };
+        let Some(s) = self.seats.get_mut(&seat) else {
+            return;
+        };
+        let want = match eat {
+            EatKeys::Never => false,
+            EatKeys::Plain => s.modifiers & COMMAND_MODIFIERS == 0,
+            EatKeys::All => true,
+        };
+        if want != s.eat_armed {
+            s.eat_armed = want;
+            out.push(if want {
+                Request::EnsureNextKeyEaten(seat)
+            } else {
+                Request::CancelEnsureNextKeyEaten(seat)
+            });
+        }
+    }
+}
+
+/// The edges a Super+right-drag resizes: those of the third of the window
+/// the pointer is in, horizontally and vertically (a corner in the corners,
+/// one edge in the middle of a side). In the middle of the window, the
+/// bottom right corner.
+fn resize_edges(content: Rect, (x, y): (i32, i32)) -> u32 {
+    let third_w = content.width / 3;
+    let third_h = content.height / 3;
+    let mut result = 0;
+    if x < content.x + third_w {
+        result |= edges::LEFT;
+    } else if x >= content.right() - third_w {
+        result |= edges::RIGHT;
+    }
+    if y < content.y + third_h {
+        result |= edges::TOP;
+    } else if y >= content.bottom() - third_h {
+        result |= edges::BOTTOM;
+    }
+    if result == 0 {
+        edges::BOTTOM | edges::RIGHT
+    } else {
+        result
     }
 }
 
@@ -2298,7 +2598,7 @@ mod tests {
                 Request::CreateBinding {
                     binding: id,
                     seat: SEAT,
-                    keysym: 0x71,
+                    trigger: Trigger::Key(0x71),
                     modifiers: modifiers::MOD4
                 },
                 Request::EnableBinding(id)
@@ -2308,10 +2608,343 @@ mod tests {
         m.apply(Input::ManageStart);
         assert!(m.finish_manage().contains(&Request::DisableBinding(id)));
         m.apply(Input::KeyPressed(id));
-        assert_eq!(m.take_keys(), [(id, true)]);
+        assert_eq!(m.take_keys(), [KeyEvent::Pressed(id)]);
         m.unbind_key(id);
         m.apply(Input::ManageStart);
         assert!(m.finish_manage().contains(&Request::DestroyBinding(id)));
+    }
+
+    /// The id of the model's pointer binding for `button` with `mods`.
+    fn pointer_binding(m: &Model, button: u32, mods: u32) -> BindingId {
+        *m.bindings
+            .iter()
+            .find(|(_, b)| b.trigger == Trigger::Button(button) && b.modifiers == mods)
+            .expect("pointer binding")
+            .0
+    }
+
+    #[test]
+    fn pointer_bindings_are_made_with_the_first_seat() {
+        let mut m = Model::default();
+        m.apply(Input::NewSeat(SEAT));
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        let created: Vec<(Trigger, u32)> = requests
+            .iter()
+            .filter_map(|r| match r {
+                Request::CreateBinding {
+                    trigger, modifiers, ..
+                } => Some((*trigger, *modifiers)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            created,
+            POINTER_BINDINGS
+                .iter()
+                .map(|&(button, mods, _)| (Trigger::Button(button), mods))
+                .collect::<Vec<_>>()
+        );
+        let enabled = requests
+            .iter()
+            .filter(|r| matches!(r, Request::EnableBinding(_)))
+            .count();
+        assert_eq!(enabled, POINTER_BINDINGS.len());
+        // A second seat defines no more.
+        m.apply(Input::NewSeat(SEAT + 1));
+        m.apply(Input::ManageStart);
+        assert!(
+            !m.finish_manage()
+                .iter()
+                .any(|r| matches!(r, Request::CreateBinding { .. }))
+        );
+    }
+
+    #[test]
+    fn super_drag_over_a_window_moves_it_like_a_title_bar_drag() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        open(&mut m, 2, (400, 300));
+        m.set_rect(1, Rect::new(100, 100, 404, 304));
+        m.apply(Input::ManageStart);
+        m.finish_manage();
+        m.take_events();
+        let drag = pointer_binding(&m, BTN_LEFT, modifiers::MOD4);
+
+        // Over the desktop: nothing.
+        m.apply(Input::ButtonPressed(drag));
+        m.apply(Input::ManageStart);
+        assert!(window_events(&m.take_events()).is_empty());
+        assert!(!m.finish_manage().contains(&Request::OpStartPointer(SEAT)));
+
+        m.apply(Input::PointerEnter {
+            seat: SEAT,
+            window: 1,
+        });
+        m.apply(Input::PointerPosition {
+            seat: SEAT,
+            x: 200,
+            y: 200,
+        });
+        m.apply(Input::ButtonPressed(drag));
+        m.apply(Input::ManageStart);
+        // Like a click, it focuses the window (2 had the focus).
+        assert_eq!(
+            window_events(&m.take_events()),
+            [
+                (WindowEvent::Foreground, 1),
+                (WindowEvent::MoveSizeStart, 1)
+            ]
+        );
+        assert_eq!(m.focused(), Some(1));
+        let requests = m.finish_manage();
+        assert!(requests.contains(&Request::OpStartPointer(SEAT)));
+        assert!(requests.contains(&Request::FocusWindow {
+            seat: SEAT,
+            window: 1
+        }));
+        // A move keeps the arrow.
+        assert!(
+            !requests
+                .iter()
+                .any(|r| matches!(r, Request::CursorShape { .. }))
+        );
+
+        m.apply(Input::OpDelta {
+            seat: SEAT,
+            dx: 30,
+            dy: 40,
+        });
+        m.apply(Input::ManageStart);
+        assert_eq!(m.rect(1), Rect::new(130, 140, 404, 304));
+        m.finish_manage();
+        m.take_events();
+        m.apply(Input::OpRelease(SEAT));
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            window_events(&m.take_events()),
+            [(WindowEvent::MoveSizeEnd, 1)]
+        );
+        assert!(m.finish_manage().contains(&Request::OpEnd(SEAT)));
+
+        // With the zone key held from the start: the same.
+        let with_shift = pointer_binding(&m, BTN_LEFT, modifiers::MOD4 | modifiers::SHIFT);
+        m.apply(Input::ButtonPressed(with_shift));
+        m.apply(Input::ManageStart);
+        assert!(m.pointer_op_active());
+        m.finish_manage();
+
+        // The window under the pointer closes: no window any more.
+        m.apply(Input::OpRelease(SEAT));
+        m.apply(Input::ManageStart);
+        m.finish_manage();
+        m.apply(Input::WindowClosed(1));
+        m.apply(Input::ButtonPressed(drag));
+        m.apply(Input::ManageStart);
+        assert!(!m.pointer_op_active());
+    }
+
+    #[test]
+    fn super_right_drag_resizes_from_the_nearest_edges_with_their_arrow() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        m.set_rect(1, Rect::new(100, 100, 404, 304));
+        m.apply(Input::ManageStart);
+        m.finish_manage();
+        m.take_events();
+        let resize = pointer_binding(&m, BTN_RIGHT, modifiers::MOD4);
+        m.apply(Input::PointerEnter {
+            seat: SEAT,
+            window: 1,
+        });
+        // Top left corner of the content (102, 102, 400, 300).
+        m.apply(Input::PointerPosition {
+            seat: SEAT,
+            x: 110,
+            y: 110,
+        });
+        m.apply(Input::ButtonPressed(resize));
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            window_events(&m.take_events()),
+            [(WindowEvent::MoveSizeStart, 1)]
+        );
+        let requests = m.finish_manage();
+        let shape = requests
+            .iter()
+            .position(|r| {
+                *r == Request::CursorShape {
+                    seat: SEAT,
+                    shape: CursorShape::Resize(edges::TOP | edges::LEFT),
+                }
+            })
+            .expect("resize arrow");
+        let start = requests
+            .iter()
+            .position(|r| *r == Request::OpStartPointer(SEAT))
+            .expect("op start");
+        assert!(shape < start, "the shape is set before the operation");
+        assert!(requests.contains(&Request::InformResizeStart(1)));
+
+        m.apply(Input::OpDelta {
+            seat: SEAT,
+            dx: -20,
+            dy: -10,
+        });
+        m.apply(Input::ManageStart);
+        // The bottom right corner stays.
+        assert_eq!(m.rect(1), Rect::new(80, 90, 424, 314));
+        m.finish_manage();
+        m.apply(Input::OpRelease(SEAT));
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        assert!(requests.contains(&Request::OpEnd(SEAT)));
+        assert!(requests.contains(&Request::InformResizeEnd(1)));
+        assert!(requests.contains(&Request::CursorShape {
+            seat: SEAT,
+            shape: CursorShape::Default
+        }));
+    }
+
+    #[test]
+    fn super_right_drag_leaves_fixed_size_windows_alone() {
+        let mut m = model();
+        open(&mut m, 1, (400, 300));
+        m.apply(Input::DimensionsHint {
+            window: 1,
+            min_width: 400,
+            min_height: 300,
+            max_width: 400,
+            max_height: 300,
+        });
+        m.apply(Input::PointerEnter {
+            seat: SEAT,
+            window: 1,
+        });
+        let resize = pointer_binding(&m, BTN_RIGHT, modifiers::MOD4);
+        m.apply(Input::ButtonPressed(resize));
+        assert!(!m.pointer_op_active());
+    }
+
+    #[test]
+    fn resize_edges_follow_the_third_the_pointer_is_in() {
+        let r = Rect::new(0, 0, 300, 300);
+        assert_eq!(resize_edges(r, (10, 10)), edges::TOP | edges::LEFT);
+        assert_eq!(resize_edges(r, (150, 10)), edges::TOP);
+        assert_eq!(resize_edges(r, (290, 150)), edges::RIGHT);
+        assert_eq!(resize_edges(r, (290, 290)), edges::BOTTOM | edges::RIGHT);
+        assert_eq!(resize_edges(r, (10, 290)), edges::BOTTOM | edges::LEFT);
+        assert_eq!(resize_edges(r, (150, 150)), edges::BOTTOM | edges::RIGHT);
+    }
+
+    fn eat_requests(requests: &[Request]) -> Vec<Request> {
+        requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Request::EnsureNextKeyEaten(_) | Request::CancelEnsureNextKeyEaten(_)
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn key_mode_keeps_river_eating_plain_keys_until_it_ends() {
+        let mut m = model();
+        let bound = m.bind_key(0x68, 0);
+        m.apply(Input::ManageStart);
+        m.finish_manage();
+
+        m.set_eat_keys(EatKeys::Plain);
+        assert!(m.take_needs_manage());
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            eat_requests(&m.finish_manage()),
+            [Request::EnsureNextKeyEaten(SEAT)]
+        );
+        // Nothing new while river still waits for a key.
+        m.apply(Input::ManageStart);
+        assert!(eat_requests(&m.finish_manage()).is_empty());
+
+        // river ate one: ask again, in the sequence that follows.
+        m.apply(Input::AteUnboundKey(SEAT));
+        assert_eq!(m.take_keys(), [KeyEvent::Eaten]);
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            eat_requests(&m.finish_manage()),
+            [Request::EnsureNextKeyEaten(SEAT)]
+        );
+
+        // A binding matched: river forgot the request as well.
+        m.apply(Input::KeyPressed(bound));
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            eat_requests(&m.finish_manage()),
+            [Request::EnsureNextKeyEaten(SEAT)]
+        );
+
+        // Ctrl held: shortcuts of the window go through. Shift does not
+        // count.
+        m.apply(Input::ModifiersChanged {
+            seat: SEAT,
+            modifiers: modifiers::CTRL | modifiers::SHIFT,
+        });
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            eat_requests(&m.finish_manage()),
+            [Request::CancelEnsureNextKeyEaten(SEAT)]
+        );
+        m.apply(Input::ModifiersChanged {
+            seat: SEAT,
+            modifiers: modifiers::SHIFT,
+        });
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            eat_requests(&m.finish_manage()),
+            [Request::EnsureNextKeyEaten(SEAT)]
+        );
+
+        // The mode ends.
+        m.set_eat_keys(EatKeys::Never);
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            eat_requests(&m.finish_manage()),
+            [Request::CancelEnsureNextKeyEaten(SEAT)]
+        );
+        m.apply(Input::AteUnboundKey(SEAT));
+        m.apply(Input::ManageStart);
+        assert!(eat_requests(&m.finish_manage()).is_empty());
+    }
+
+    #[test]
+    fn capture_eats_keys_even_with_super() {
+        let mut m = model();
+        m.apply(Input::ModifiersChanged {
+            seat: SEAT,
+            modifiers: modifiers::MOD4,
+        });
+        m.set_eat_keys(EatKeys::Plain);
+        m.apply(Input::ManageStart);
+        assert!(eat_requests(&m.finish_manage()).is_empty());
+        m.set_eat_keys(EatKeys::All);
+        m.apply(Input::ManageStart);
+        assert_eq!(
+            eat_requests(&m.finish_manage()),
+            [Request::EnsureNextKeyEaten(SEAT)]
+        );
+    }
+
+    #[test]
+    fn super_is_watched_along_with_the_zone_keys() {
+        let mut m = Model::default();
+        m.apply(Input::NewSeat(SEAT));
+        m.apply(Input::ManageStart);
+        assert!(m.finish_manage().contains(&Request::WatchModifiers {
+            seat: SEAT,
+            modifiers: modifiers::SHIFT | modifiers::CTRL | modifiers::MOD1 | modifiers::MOD4
+        }));
     }
 
     #[test]

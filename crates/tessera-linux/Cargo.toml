@@ -38,8 +38,10 @@ wayland-backend = "0.3"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # wp_viewporter: Tessera's surfaces are drawn at the output's (possibly
-# fractional) scale and shown at their logical size.
-wayland-protocols = { version = "0.32", features = ["client"] }
+# fractional) scale and shown at their logical size. `staging` and
+# `unstable` (which it builds on) for wp_cursor_shape_v1: the arrow over
+# Tessera's surfaces and the resize arrows during a pointer resize.
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-scanner = "0.31"
 # Keys typed into the launcher: the keymap river sends with `wl_keyboard` is
 # compiled and looked up in pure Rust (no libxkbcommon to build or link
@@ -53,6 +55,14 @@ jiff = { version = "1", default-features = false, features = ["std", "tz-system"
 # The clock's names of weekdays and months in the user's LC_TIME locale
 # (`newlocale`/`nl_langinfo_l`, as Windows formats in the user's locale).
 libc = "0.2"
+# D-Bus for the task bar's sensors and the power menu: NetworkManager and
+# logind on the system bus, MPRIS media players on the session bus. Pure
+# Rust; its blocking API on the sensors' own threads.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# The volume: PulseAudio's native protocol (spoken by pipewire-pulse too)
+# over one Unix socket kept open, instead of starting `wpctl`/`pactl` for
+# every reading. Only its synchronous protocol layer is used.
+pulseaudio = "0.3"
 
 [lints]
 workspace = true

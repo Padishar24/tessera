@@ -11,6 +11,7 @@
 pub mod apps;
 pub mod autostart;
 pub mod clock;
+mod dbus;
 pub mod events;
 pub mod explorer;
 pub mod health;

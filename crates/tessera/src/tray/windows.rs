@@ -126,26 +126,8 @@ impl Tray {
     }
 }
 
-/// Creates the icon at runtime: one tall tile on the left, two on the right.
+/// Tessera's icon (see [`super::icon_rgba`]).
 fn icon() -> anyhow::Result<Icon> {
     const SIZE: u32 = 32;
-    const ACCENT: [u8; 4] = [0x62, 0xa0, 0xea, 0xff];
-    const LIGHT: [u8; 4] = [0xc8, 0xdc, 0xf5, 0xff];
-    let tiles = [
-        (2..15, 2..30, ACCENT),
-        (17..30, 2..15, LIGHT),
-        (17..30, 17..30, LIGHT),
-    ];
-
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let pixel = tiles
-                .iter()
-                .find(|(xs, ys, _)| xs.contains(&x) && ys.contains(&y))
-                .map_or([0; 4], |(_, _, color)| *color);
-            rgba.extend_from_slice(&pixel);
-        }
-    }
-    Ok(Icon::from_rgba(rgba, SIZE, SIZE)?)
+    Ok(Icon::from_rgba(super::icon_rgba(SIZE), SIZE, SIZE)?)
 }

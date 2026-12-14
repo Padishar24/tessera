@@ -1,7 +1,8 @@
 //! Input to Tessera's own surfaces and the clipboard, from the seats'
 //! `wl_seat` objects: keys typed into the launcher (`wl_keyboard`), clicks
 //! on the launcher and the tab bars (`wl_pointer`), and the clipboard's text
-//! for the launcher's Ctrl+V (`zwlr_data_control_v1`).
+//! for the launcher's Ctrl+V (`zwlr_data_control_v1`). Also the binding
+//! objects (key and pointer bindings) and the pointer's shape.
 //!
 //! river sends keyboard and pointer events of Tessera's surfaces like to
 //! any client: the window manager protocol only decides *who* gets the
@@ -19,6 +20,20 @@
 //! translates it into its own input (see `launcher::translate_key`). Key
 //! repeat is left to `river::mod`, which has the timers; a press tells it
 //! the delay and rate of `wl_keyboard.repeat_info`.
+//!
+//! # Pointer shape
+//!
+//! A Wayland client sets the pointer's image when the pointer enters one of
+//! its surfaces; one that does not keeps the image of the surface before
+//! (a text cursor from a terminal over the launcher, say). So Tessera sets
+//! the arrow (`wp_cursor_shape_v1`) whenever the pointer enters one of its
+//! surfaces, as Windows shows the class cursor (`IDC_ARROW`) there.
+//!
+//! river (since version 4 of the window management protocol) also shows
+//! the window manager's shape while no client has the pointer, during a
+//! pointer operation in particular, and lets it set the shape at any time
+//! (the serial is ignored). The model uses that for the resize arrows of an
+//! interactive resize (`Request::CursorShape`).
 //!
 //! # Clipboard
 //!
@@ -46,6 +61,10 @@ use wayland_client::protocol::{
     wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
     zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
@@ -53,11 +72,16 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use super::{Conn, State};
+use crate::river::model::{BTN_LEFT, BTN_RIGHT, BindingId, CursorShape, Input, Trigger, edges};
+use crate::river::protocols::window_management::river_pointer_binding_v1::{
+    self, RiverPointerBindingV1,
+};
+use crate::river::protocols::window_management::river_seat_v1;
+use crate::river::protocols::xkb_bindings::river_xkb_binding_v1::RiverXkbBindingV1;
 use crate::river::surface::{Button, Key, SurfaceEvent};
 
-/// `BTN_LEFT`, `BTN_RIGHT` and `BTN_MIDDLE` of `linux/input-event-codes.h`.
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
+/// `BTN_MIDDLE` of `linux/input-event-codes.h` (left and right are in the
+/// model, for its pointer bindings).
 const BTN_MIDDLE: u32 = 0x112;
 
 /// Text formats of the clipboard, best first.
@@ -84,6 +108,8 @@ pub(super) struct SeatInput {
     seat: WlSeat,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
+    /// The pointer's `wp_cursor_shape_device_v1`, if river offers shapes.
+    cursor_shape: Option<WpCursorShapeDeviceV1>,
     data_device: Option<ZwlrDataControlDeviceV1>,
 }
 
@@ -91,6 +117,9 @@ impl SeatInput {
     pub(super) fn release(self) {
         if let Some(keyboard) = self.keyboard {
             keyboard.release();
+        }
+        if let Some(device) = self.cursor_shape {
+            device.destroy();
         }
         if let Some(pointer) = self.pointer {
             pointer.release();
@@ -179,6 +208,7 @@ impl State {
                 seat,
                 keyboard: None,
                 pointer: None,
+                cursor_shape: None,
                 data_device,
             },
         );
@@ -191,12 +221,108 @@ impl State {
         }
     }
 
+    /// Creates a binding's object with river (`get_xkb_binding` or
+    /// `get_pointer_binding` on the seat).
+    pub(super) fn create_binding(
+        &mut self,
+        binding: BindingId,
+        seat: u32,
+        trigger: Trigger,
+        modifiers: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(seat) = self.seats.get(&seat) else {
+            return;
+        };
+        let modifiers = river_seat_v1::Modifiers::from_bits_truncate(modifiers);
+        let object = match trigger {
+            Trigger::Key(keysym) => {
+                let Some(xkb) = &self.xkb else {
+                    return;
+                };
+                BindingObject::Key(xkb.get_xkb_binding(&seat.seat, keysym, modifiers, qh, binding))
+            }
+            Trigger::Button(button) => BindingObject::Pointer(
+                seat.seat
+                    .get_pointer_binding(button, modifiers, qh, binding),
+            ),
+        };
+        if let Some(old) = self.bindings.insert(binding, object) {
+            old.destroy();
+        }
+    }
+
+    /// Sets the shape river shows while no client has the pointer of the
+    /// seat with this `wl_seat` global (see the module documentation).
+    pub(super) fn set_cursor_shape(&self, wl_seat: u32, shape: CursorShape) {
+        if let Some(device) = self
+            .wl_seats
+            .get(&wl_seat)
+            .and_then(|s| s.cursor_shape.as_ref())
+        {
+            // river ignores the serial of the window manager's requests.
+            device.set_shape(0, shape_of(shape));
+        }
+    }
+
     fn surface_event(&mut self, surface: u32, event: SurfaceEvent) {
         self.surface_inputs.push(SurfaceInput {
             surface,
             event,
             repeat: None,
         });
+    }
+}
+
+/// The protocol shape for a model shape.
+fn shape_of(shape: CursorShape) -> Shape {
+    const TOP_LEFT: u32 = edges::TOP | edges::LEFT;
+    const TOP_RIGHT: u32 = edges::TOP | edges::RIGHT;
+    const BOTTOM_LEFT: u32 = edges::BOTTOM | edges::LEFT;
+    const BOTTOM_RIGHT: u32 = edges::BOTTOM | edges::RIGHT;
+    match shape {
+        CursorShape::Default => Shape::Default,
+        CursorShape::Resize(e) => match e {
+            TOP_LEFT => Shape::NwResize,
+            TOP_RIGHT => Shape::NeResize,
+            BOTTOM_LEFT => Shape::SwResize,
+            BOTTOM_RIGHT => Shape::SeResize,
+            edges::TOP => Shape::NResize,
+            edges::BOTTOM => Shape::SResize,
+            edges::LEFT => Shape::WResize,
+            edges::RIGHT => Shape::EResize,
+            _ => Shape::AllResize,
+        },
+    }
+}
+
+/// A binding river knows: a key or a pointer binding. Both are switched on
+/// and off and destroyed alike.
+pub(super) enum BindingObject {
+    Key(RiverXkbBindingV1),
+    Pointer(RiverPointerBindingV1),
+}
+
+impl BindingObject {
+    pub(super) fn enable(&self) {
+        match self {
+            Self::Key(b) => b.enable(),
+            Self::Pointer(b) => b.enable(),
+        }
+    }
+
+    pub(super) fn disable(&self) {
+        match self {
+            Self::Key(b) => b.disable(),
+            Self::Pointer(b) => b.disable(),
+        }
+    }
+
+    pub(super) fn destroy(&self) {
+        match self {
+            Self::Key(b) => b.destroy(),
+            Self::Pointer(b) => b.destroy(),
+        }
     }
 }
 
@@ -242,10 +368,18 @@ impl Dispatch<WlSeat, u32> for State {
         }
         match (caps.contains(wl_seat::Capability::Pointer), &input.pointer) {
             (true, None) => {
-                input.pointer = Some(seat.get_pointer(qh, name));
+                let pointer = seat.get_pointer(qh, name);
+                input.cursor_shape = state
+                    .cursor_shape
+                    .as_ref()
+                    .map(|m| m.get_pointer(&pointer, qh, ()));
+                input.pointer = Some(pointer);
                 state.pointers.insert(name, PointerState::default());
             }
             (false, Some(_)) => {
+                if let Some(device) = input.cursor_shape.take() {
+                    device.destroy();
+                }
                 if let Some(pointer) = input.pointer.take() {
                     pointer.release();
                 }
@@ -395,14 +529,25 @@ impl Dispatch<WlPointer, u32> for State {
         };
         match event {
             wl_pointer::Event::Enter {
+                serial,
                 surface,
                 surface_x,
                 surface_y,
-                ..
             } => {
                 pointer.focus = surface_id(&surface);
                 (pointer.x, pointer.y) = (surface_x, surface_y);
                 pointer.scroll = 0.0;
+                if pointer.focus.is_some()
+                    && let Some(device) = state
+                        .wl_seats
+                        .get(seat)
+                        .and_then(|s| s.cursor_shape.as_ref())
+                {
+                    device.set_shape(serial, Shape::Default);
+                }
+                let Some(pointer) = state.pointers.get_mut(seat) else {
+                    return;
+                };
                 if let Some(id) = pointer.focus {
                     let (x, y) = (pointer.x, pointer.y);
                     state.surface_event(id, SurfaceEvent::Motion { x, y });
@@ -549,3 +694,23 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
         }
     }
 }
+
+impl Dispatch<RiverPointerBindingV1, BindingId> for State {
+    fn event(
+        state: &mut Self,
+        _: &RiverPointerBindingV1,
+        event: river_pointer_binding_v1::Event,
+        &id: &BindingId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // The release does not matter: the operation a pointer binding
+        // starts ends with `op_release`.
+        if let river_pointer_binding_v1::Event::Pressed = event {
+            state.inputs.push(Input::ButtonPressed(id));
+        }
+    }
+}
+
+wayland_client::delegate_noop!(State: ignore WpCursorShapeManagerV1);
+wayland_client::delegate_noop!(State: ignore WpCursorShapeDeviceV1);

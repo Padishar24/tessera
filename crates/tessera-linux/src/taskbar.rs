@@ -92,6 +92,7 @@ impl InputState {
     /// Turns input to the bar into the daemon's events, as the Windows
     /// window procedure does.
     fn on_input(&self, event: SurfaceEvent) {
+        tracing::trace!(bar = self.bar, ?event, "Task bar input");
         let bar = self.bar;
         let strip = self.strip.get();
         let screen = |x: f64, y: f64| (strip.x + x.floor() as i32, strip.y + y.floor() as i32);
