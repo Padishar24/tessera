@@ -1,5 +1,12 @@
 //! Events for the main thread: queued here by the platform layer and taken by
 //! the daemon after every wake-up of the message loop (see [`drain`]).
+//!
+//! Under river, window and monitor events come from the shadow model of the
+//! river connection (see `river::model`): river's own changes are handed over
+//! at the start of the manage sequence river sends them with, so the daemon
+//! reacts within that sequence; consequences of the daemon's own calls (it
+//! focused a window: `Foreground`) and size changes that river reports in
+//! render sequences are queued at once.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -98,8 +105,14 @@ pub fn drain() -> Vec<Event> {
     QUEUE.with_borrow_mut(|q| q.drain(..).collect())
 }
 
+/// Are events waiting for the daemon? The message loop then runs it again.
+pub(crate) fn has_pending() -> bool {
+    QUEUE.with_borrow(|q| !q.is_empty())
+}
+
 /// On Windows the WinEvent hooks; river reports window changes over the
-/// Wayland connection instead, so there is nothing to install.
+/// Wayland connection instead (opened by `MessageWindow::new`), so there is
+/// nothing to install.
 pub struct EventHooks(());
 
 impl EventHooks {

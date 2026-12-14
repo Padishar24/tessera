@@ -1,9 +1,12 @@
 //! Windows of other programs, as river reports them.
 //!
-//! TODO(river): answer from the shadow model of the river connection; until
-//! then no window exists.
+//! Every read answers from the shadow model of the river connection
+//! (`river::model`), synchronously and without asking river: river reports
+//! all changes on its own, and Tessera is the only one that moves windows.
 
 use tessera_core::geometry::Rect;
+
+use crate::river;
 
 /// A toplevel window: river's `river_window_v1`, numbered by Tessera. Only use
 /// on the main thread.
@@ -24,8 +27,9 @@ pub enum Cloak {
     Hidden,
 }
 
-/// Invisible borders around the visible area of a window. River draws the
-/// borders itself, so a window has none.
+/// Invisible borders around the visible area of a window. river draws the
+/// borders itself (outside the content; the model keeps room for them inside
+/// Tessera's rectangle), so a window has no invisible ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Borders {
     pub left: i32,
@@ -85,29 +89,39 @@ impl Window {
     }
 
     pub fn exists(self) -> bool {
-        false
+        river::read(|m| m.exists(self.0))
     }
 
     pub fn title(self) -> String {
-        String::new()
+        river::read(|m| m.title(self.0))
     }
 
     /// The Wayland app_id, which stands in for the window class.
     pub fn class(self) -> String {
-        String::new()
+        river::read(|m| m.app_id(self.0))
     }
 
-    /// Wayland does not tell clients the process of a window.
+    /// The process that created the window, as river reports it; racy (the
+    /// number may be reused), so only for display and matching. 0 if unknown.
     pub fn process_id(self) -> u32 {
-        0
+        river::read(|m| m.pid(self.0)).unwrap_or(0)
     }
 
+    /// The program file of the window's process, via `/proc` (see
+    /// [`Window::process_id`] for why this is only a hint).
     pub fn exe_path(self) -> Option<String> {
-        None
+        let pid = self.process_id();
+        if pid == 0 {
+            return None;
+        }
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
+    /// The parent window (river's `parent`): dialogs and file pickers have one.
     pub fn owner(self) -> Option<Window> {
-        None
+        river::read(|m| m.parent(self.0)).map(Window)
     }
 
     /// The app_id as well: rules that match `exe` match it on Linux.
@@ -115,60 +129,86 @@ impl Window {
         self.class()
     }
 
+    /// Every window river announced and that is not closed. Minimized
+    /// windows count as visible, as on Windows.
     pub fn is_visible(self) -> bool {
-        false
+        self.exists()
     }
 
     pub fn is_minimized(self) -> bool {
-        false
+        river::read(|m| m.is_minimized(self.0))
     }
 
+    /// Maximized, or fullscreen (river places those itself).
     pub fn is_maximized(self) -> bool {
-        false
+        river::read(|m| m.is_maximized(self.0))
     }
 
+    /// The window manager places every window under river.
     pub fn can_be_moved(self) -> bool {
         true
     }
 
+    /// `false` for windows that want the same minimum and maximum size.
     pub fn is_resizable(self) -> bool {
-        true
+        river::read(|m| m.is_resizable(self.0))
     }
 
     pub fn cloak(self) -> Cloak {
         Cloak::None
     }
 
+    /// The window's rectangle including the border river draws around it
+    /// (the area Tessera gave it). After `position::set_rect` this is the
+    /// new rectangle right away, before river has applied it.
     pub fn rect(self) -> Rect {
-        Rect::default()
+        river::read(|m| m.rect(self.0))
     }
 
+    /// The smallest size the window asked for, border included.
     pub fn min_size(self) -> Option<(i32, i32)> {
-        None
+        river::read(|m| m.min_size(self.0))
     }
 
+    /// No invisible frame: the same as [`Window::rect`].
     pub fn outer_rect(self) -> Option<Rect> {
-        None
+        self.exists().then(|| self.rect())
     }
 
     pub fn borders(self) -> Option<Borders> {
         Some(Borders::default())
     }
 
+    /// The rectangle before maximize or fullscreen.
     pub fn normal_rect(self) -> Rect {
-        self.rect()
+        river::read(|m| m.normal_rect(self.0))
     }
 
     pub fn is_top_level(self) -> bool {
         true
     }
 
+    /// Whether Tessera should manage (tile) the window. Dialogs, file
+    /// pickers and other windows with a parent are left alone; river places
+    /// them over their parent.
     pub fn manageable(self) -> Result<(), &'static str> {
-        Err("not connected to river")
+        if !river::is_connected() {
+            return Err("not connected to river");
+        }
+        if !self.exists() {
+            return Err("no longer exists");
+        }
+        if self.owner().is_some() {
+            return Err("has a parent window (dialog/popup)");
+        }
+        Ok(())
     }
 }
 
-/// All windows river has announced.
+/// All windows river has announced, the most recently focused first.
 pub fn enumerate() -> Vec<Window> {
-    Vec::new()
+    river::read(|m| m.windows())
+        .into_iter()
+        .map(Window)
+        .collect()
 }

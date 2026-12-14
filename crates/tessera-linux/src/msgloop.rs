@@ -1,52 +1,114 @@
-//! The main thread's loop: sleeps until another thread wakes it
-//! ([`Waker`]) or a timer ([`Timers`]) is due, then hands over to the daemon.
+//! The main thread's loop: waits for river, for another thread waking it
+//! ([`Waker`]), for a due timer ([`Timers`]) or for SIGTERM/SIGINT, then
+//! hands over to the daemon.
 //!
-//! Timers repeat like Win32's `SetTimer` until they are killed or set again.
+//! One `poll(2)` waits on all of them: the Wayland connection, an eventfd
+//! for the [`Waker`] and a pipe the signal handler writes to. Timers become
+//! the poll's timeout. Timers repeat like Win32's `SetTimer` until they are
+//! killed or set again.
 //!
-//! TODO(river): also wait on the Wayland connection (calloop), so that river's
-//! manage and render sequences are handled here.
+//! The daemon (`after_message` of [`run`]) runs
+//! - inside every manage sequence river starts, after river's events have
+//!   become `events::Event`s, so that its reaction is part of the same frame
+//!   (see `river::process`);
+//! - after a wake-up or due timers, and when events are waiting that came
+//!   outside a manage sequence (window sizes reported while rendering). If it
+//!   changed anything then, river is asked for a manage sequence to carry the
+//!   changes (see `river::commit`).
+//!
+//! Without a river connection (unit tests) the loop still runs timers and
+//! wake-ups.
 
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustix::event::{EventfdFlags, eventfd};
+
 use crate::events::{self, Event};
+use crate::river;
 
 #[derive(Default)]
 struct State {
-    /// Something happened that the daemon should look at.
-    woken: bool,
     /// Exit code, once [`quit`] was called.
     quit: Option<i32>,
     /// Timer id → (next time it is due, interval).
     timers: HashMap<usize, (Instant, Duration)>,
 }
 
-struct Shared {
-    state: Mutex<State>,
-    wake: Condvar,
-}
-
-fn shared() -> &'static Shared {
-    static SHARED: OnceLock<Shared> = OnceLock::new();
-    SHARED.get_or_init(|| Shared {
-        state: Mutex::new(State::default()),
-        wake: Condvar::new(),
-    })
-}
-
 fn lock() -> MutexGuard<'static, State> {
-    shared()
-        .state
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+    STATE
+        .get_or_init(|| Mutex::new(State::default()))
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Set by [`Waker::wake`]: the daemon has something to look at. A plain
+/// write to the eventfd (a timer was set) only makes the loop recompute its
+/// timeout.
+static WOKEN: AtomicBool = AtomicBool::new(false);
+
+/// The eventfd that interrupts the loop's `poll`.
+fn wake_fd() -> Option<&'static OwnedFd> {
+    static FD: OnceLock<Option<OwnedFd>> = OnceLock::new();
+    FD.get_or_init(|| {
+        eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .inspect_err(|e| tracing::error!("No eventfd, wake-ups are lost: {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
+fn interrupt() {
+    if let Some(fd) = wake_fd() {
+        // Fails only if the counter is about to overflow, i.e. a wake-up is
+        // pending anyway.
+        let _ = rustix::io::write(fd, &1u64.to_ne_bytes());
+    }
+}
+
+/// The read end of the pipe that SIGTERM and SIGINT write to (registered
+/// once, on the first [`run`]).
+fn signal_pipe() -> Option<&'static UnixStream> {
+    static PIPE: OnceLock<Option<UnixStream>> = OnceLock::new();
+    PIPE.get_or_init(|| {
+        let register = || -> std::io::Result<UnixStream> {
+            let (read, write) = UnixStream::pair()?;
+            read.set_nonblocking(true)?;
+            signal_hook::low_level::pipe::register(
+                signal_hook::consts::SIGTERM,
+                write.try_clone()?,
+            )?;
+            signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, write)?;
+            Ok(read)
+        };
+        register()
+            .inspect_err(|e| {
+                tracing::warn!("SIGTERM/SIGINT not handled, state is not saved on them: {e}");
+            })
+            .ok()
+    })
+    .as_ref()
+}
+
 /// The receiver of system notifications (on Windows a message-only window).
+/// Creating it connects to river as its window manager.
 pub struct MessageWindow(());
 
 impl MessageWindow {
+    /// Connects to river. Fails with a message for the user if Tessera does
+    /// not run as river's window manager (another compositor, or another
+    /// window manager already runs).
     pub fn new() -> anyhow::Result<Self> {
+        // Unit tests run the loop without a compositor.
+        if !cfg!(test) {
+            river::connect()?;
+        }
         Ok(Self(()))
     }
 
@@ -89,7 +151,8 @@ impl Timers {
         lock()
             .timers
             .insert(id, (Instant::now() + interval, interval));
-        shared().wake.notify_one();
+        // Another thread may have set it while the loop sleeps.
+        interrupt();
     }
 
     pub fn kill(&self, id: usize) {
@@ -103,65 +166,111 @@ pub struct Waker(());
 
 impl Waker {
     pub fn wake(&self) {
-        lock().woken = true;
-        shared().wake.notify_one();
+        WOKEN.store(true, Ordering::Release);
+        interrupt();
     }
 }
 
-/// Waits until woken or a timer is due and returns the timers that are due.
-/// The exit code as the error once [`quit`] was called.
-fn wait() -> Result<Vec<usize>, i32> {
+/// The timers that are due (restarted for their next period) and the time
+/// until the next one.
+fn due_timers() -> (Vec<usize>, Option<Duration>) {
     let mut state = lock();
+    let now = Instant::now();
+    let mut due: Vec<usize> = Vec::new();
+    for (id, (at, interval)) in &mut state.timers {
+        if *at <= now {
+            due.push(*id);
+            // Like WM_TIMER: elapsed periods are not made up for.
+            *at = now + *interval;
+        }
+    }
+    due.sort_unstable();
+    let next = state
+        .timers
+        .values()
+        .map(|(at, _)| at.saturating_duration_since(now))
+        .min();
+    (due, next)
+}
+
+fn take_quit() -> Option<i32> {
+    lock().quit.take()
+}
+
+/// Reads everything that is waiting in a non-blocking descriptor.
+fn drain(mut source: impl Read) {
+    let mut buf = [0u8; 64];
     loop {
-        if let Some(code) = state.quit {
-            return Err(code);
+        match source.read(&mut buf) {
+            Ok(n) if n > 0 => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            _ => break,
         }
-        let now = Instant::now();
-        let mut due: Vec<usize> = Vec::new();
-        for (id, (at, interval)) in &mut state.timers {
-            if *at <= now {
-                due.push(*id);
-                // Like WM_TIMER: elapsed periods are not made up for.
-                *at = now + *interval;
-            }
-        }
-        if state.woken || !due.is_empty() {
-            state.woken = false;
-            due.sort_unstable();
-            return Ok(due);
-        }
-        let next = state.timers.values().map(|(at, _)| *at).min();
-        state = match next {
-            Some(at) => {
-                let timeout = at.saturating_duration_since(now);
-                shared()
-                    .wake
-                    .wait_timeout(state, timeout)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0
-            }
-            None => shared()
-                .wake
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner),
-        };
     }
 }
 
-/// Runs until [`quit`] is called. `after_message` runs after every wake-up
-/// (another thread's [`Waker::wake`], due timers).
+/// Runs until [`quit`] is called. `after_message` runs inside every manage
+/// sequence of river and after every other wake-up (another thread's
+/// [`Waker::wake`], due timers). The connection to river breaking ends the
+/// loop with exit code 1.
 pub fn run(mut after_message: impl FnMut()) -> i32 {
+    let signals = signal_pipe();
     loop {
-        match wait() {
-            Ok(due) => {
-                for id in due {
-                    events::push(Event::Timer(id));
-                }
-                after_message();
+        if let Some(code) = take_quit() {
+            return code;
+        }
+        // river first: the manage sequence `MessageWindow::new` opened, or
+        // events read with the last poll.
+        if let Err(e) = river::process(&mut after_message) {
+            tracing::error!("{e:#}");
+            return 1;
+        }
+        if let Some(code) = take_quit() {
+            return code;
+        }
+
+        let (_, timeout) = due_timers();
+        let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(2);
+        if let Some(fd) = wake_fd() {
+            fds.push(fd.as_fd());
+        }
+        if let Some(pipe) = signals {
+            fds.push(pipe.as_fd());
+        }
+        let ready = match river::poll(&fds, timeout) {
+            Ok(ready) => ready,
+            Err(e) => {
+                tracing::error!("{e:#}");
+                return 1;
             }
-            Err(code) => {
-                lock().quit = None;
-                return code;
+        };
+        let mut ready = ready.into_iter();
+        if wake_fd().is_some() && ready.next() == Some(true) {
+            let _ = rustix::io::read(wake_fd().expect("checked"), &mut [0u8; 8]);
+        }
+        if let Some(pipe) = signals
+            && ready.next() == Some(true)
+        {
+            drain(pipe);
+            tracing::info!("Terminated by a signal");
+            quit(0);
+        }
+
+        if let Err(e) = river::process(&mut after_message) {
+            tracing::error!("{e:#}");
+            return 1;
+        }
+        let woken = WOKEN.swap(false, Ordering::AcqRel);
+        let (due, _) = due_timers();
+        let timers = !due.is_empty();
+        for id in due {
+            events::push(Event::Timer(id));
+        }
+        if woken || timers || events::has_pending() {
+            after_message();
+            if let Err(e) = river::commit() {
+                tracing::error!("{e:#}");
+                return 1;
             }
         }
     }
@@ -170,7 +279,7 @@ pub fn run(mut after_message: impl FnMut()) -> i32 {
 /// Ends [`run`] once the current wake-up has been handled.
 pub fn quit(exit_code: i32) {
     lock().quit = Some(exit_code);
-    shared().wake.notify_one();
+    interrupt();
 }
 
 #[cfg(test)]

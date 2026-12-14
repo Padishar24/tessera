@@ -14,6 +14,13 @@ serde_json.workspace = true
 thiserror.workspace = true
 tessera-core.workspace = true
 tracing.workspace = true
+rustix = { version = "1", features = ["event", "pipe", "std"] }
+signal-hook = "0.4.6"
+wayland-client = "0.31"
+wayland-scanner = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-backend = "0.3"
+bitflags = "2"
 
 [lints]
 workspace = true
