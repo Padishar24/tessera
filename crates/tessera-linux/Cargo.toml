@@ -38,8 +38,10 @@ wayland-backend = "0.3"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # wp_viewporter: Tessera's surfaces are drawn at the output's (possibly
-# fractional) scale and shown at their logical size.
-wayland-protocols = { version = "0.32", features = ["client"] }
+# fractional) scale and shown at their logical size. `staging` and
+# `unstable` (which it builds on) for wp_cursor_shape_v1: the arrow over
+# Tessera's surfaces and the resize arrows during a pointer resize.
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-scanner = "0.31"
 # Keys typed into the launcher: the keymap river sends with `wl_keyboard` is
 # compiled and looked up in pure Rust (no libxkbcommon to build or link
