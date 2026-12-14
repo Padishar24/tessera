@@ -46,7 +46,51 @@ pub enum Request {
         #[serde(default)]
         events: Vec<String>,
     },
+    /// Brings one of Tessera's own windows (zone editor, shortcuts or
+    /// settings window, see [`app_id`]) to the front and, with `monitor`,
+    /// places it exactly over that monitor's work area.
+    ///
+    /// Under Wayland a window can neither move itself nor raise another
+    /// window, so on Linux these windows ask the daemon, the only one that
+    /// places windows. On Windows they do both themselves and never send
+    /// this. Answered with an error while no such window exists (yet), so
+    /// that the sender can try again once its window is mapped.
+    ShowOwnWindow {
+        /// One of the [`app_id`] constants.
+        app_id: String,
+        /// Monitor ID ([`MonitorState::id`]).
+        #[serde(default)]
+        monitor: Option<String>,
+    },
+    /// Switches the global shortcuts off for `seconds` (0 switches them on
+    /// again), so that the shortcuts window can record a combination that
+    /// Tessera itself uses: on Linux the window only sees keys that the
+    /// compositor does not grab as key bindings. The time limit makes sure
+    /// that a window that crashes while recording cannot leave Tessera
+    /// without its shortcuts.
+    SuspendShortcuts {
+        seconds: u32,
+    },
 }
+
+/// Wayland app IDs of Tessera's own windows (each one a `tessera`
+/// subcommand running as a process of its own). The daemon recognizes the
+/// windows by them: they float, and [`Request::ShowOwnWindow`] only accepts
+/// these.
+pub mod app_id {
+    /// `tessera editor`: the zone editor over a monitor's work area.
+    pub const EDITOR: &str = "tessera-editor";
+    /// `tessera shortcuts`.
+    pub const SHORTCUTS: &str = "tessera-shortcuts";
+    /// `tessera settings`.
+    pub const SETTINGS: &str = "tessera-settings";
+    /// All of them.
+    pub const ALL: [&str; 3] = [EDITOR, SHORTCUTS, SETTINGS];
+}
+
+/// The longest time [`Request::SuspendShortcuts`] switches the shortcuts
+/// off; longer requests are cut to this.
+pub const MAX_SHORTCUT_SUSPENSION_SECS: u32 = 60;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -173,6 +217,17 @@ mod tests {
             })
             .unwrap(),
             r#"{"type":"subscribe","events":["focus"]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"type":"show-own-window","app_id":"x"}"#).unwrap(),
+            Request::ShowOwnWindow {
+                app_id: "x".into(),
+                monitor: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::SuspendShortcuts { seconds: 15 }).unwrap(),
+            r#"{"type":"suspend-shortcuts","seconds":15}"#
         );
     }
 

@@ -20,6 +20,9 @@ tracing.workspace = true
 tessera-win.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Tessera runs under river, a Wayland compositor: the windows need winit's
+# Wayland backend (the workspace leaves eframe's default backends out).
+eframe = { workspace = true, features = ["wayland"] }
 tessera-linux.workspace = true
 
 [lints]

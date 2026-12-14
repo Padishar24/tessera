@@ -71,6 +71,10 @@ pub struct ShortcutsApp {
     finding: Option<Recording>,
     edit: Option<Edit>,
     status: Option<Status>,
+    /// Linux: follows the window's key events for the recordings (see
+    /// [`crate::keymap`]).
+    #[cfg(target_os = "linux")]
+    keys: crate::keymap::KeyTracker,
 }
 
 /// What a click in the list asks for; done after drawing.
@@ -96,6 +100,8 @@ impl ShortcutsApp {
             finding: None,
             edit: None,
             status: None,
+            #[cfg(target_os = "linux")]
+            keys: crate::keymap::KeyTracker::default(),
         };
         app.reload();
         app
@@ -599,6 +605,40 @@ impl ShortcutsApp {
 }
 
 impl eframe::App for ShortcutsApp {
+    /// Linux: a running recording takes the key presses of this window
+    /// (Wayland shows a window no others; see `tessera_linux::recorder`),
+    /// before egui hands them to the widgets, so that they neither type into
+    /// a text field nor close the row being edited.
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let recorder = self
+            .edit
+            .as_ref()
+            .and_then(|e| e.recording.as_ref())
+            .or(self.finding.as_ref())
+            .map(|r| &r.recorder);
+        let modifiers = raw_input.modifiers;
+        let keys = &mut self.keys;
+        raw_input.events.retain(|event| {
+            // Followed also while not recording: Super may be held already.
+            let combo = keys.on_event(event, modifiers);
+            let Some(recorder) = recorder else {
+                return true;
+            };
+            if let Some(combo) = combo {
+                recorder.press(combo);
+            }
+            !matches!(
+                event,
+                egui::Event::Key { .. }
+                    | egui::Event::Text(_)
+                    | egui::Event::Cut
+                    | egui::Event::Copy
+                    | egui::Event::Paste(_)
+            )
+        });
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.check_file();

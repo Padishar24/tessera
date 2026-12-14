@@ -1,5 +1,10 @@
 //! The editor UI: a borderless, transparent window over a monitor's work
 //! area, showing the layout's zones at actual size.
+//!
+//! On Windows the window places itself (in physical pixels, over the Win32
+//! handle). Under Wayland it cannot: the daemon puts it there (see
+//! `crate::own_window`), and Tessera's coordinates are river's logical
+//! pixels, which are egui's points (up to egui's zoom factor).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,7 +13,9 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Pos2, Sense, Stroke, StrokeKind,
     Vec2,
 };
+#[cfg(not(target_os = "linux"))]
 use platform::position;
+#[cfg(not(target_os = "linux"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tessera_core::config::Color;
 use tessera_core::geometry::Rect;
@@ -303,6 +310,7 @@ impl EditorApp {
     }
 
     /// Places the window exactly on the work area (physical pixels).
+    #[cfg(not(target_os = "linux"))]
     fn place_window(&mut self, frame: &eframe::Frame) {
         if self.placement_frames >= PLACEMENT_FRAMES {
             return;
@@ -318,6 +326,35 @@ impl EditorApp {
             }
         }
     }
+
+    /// Has the daemon place the window over the work area, once per
+    /// monitor: it retries in the background until the window is mapped,
+    /// so there is nothing to repeat frame by frame.
+    #[cfg(target_os = "linux")]
+    fn place_window(&mut self, _frame: &eframe::Frame) {
+        if self.placement_frames >= PLACEMENT_FRAMES {
+            return;
+        }
+        self.placement_frames = PLACEMENT_FRAMES;
+        crate::own_window::place(
+            tessera_core::ipc::app_id::EDITOR,
+            self.target().monitor_id.clone(),
+        );
+    }
+}
+
+/// Tessera's pixels per egui point: physical pixels on Windows, where egui
+/// works with the window's DPI scale.
+#[cfg(not(target_os = "linux"))]
+fn pixels_per_point(ctx: &egui::Context) -> f32 {
+    ctx.pixels_per_point()
+}
+
+/// Tessera's pixels per egui point: river's logical pixels on Linux, which
+/// egui's points are already, apart from egui's own zoom.
+#[cfg(target_os = "linux")]
+fn pixels_per_point(ctx: &egui::Context) -> f32 {
+    ctx.zoom_factor()
 }
 
 impl eframe::App for EditorApp {
@@ -331,7 +368,7 @@ impl eframe::App for EditorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        let ppp = ctx.pixels_per_point();
+        let ppp = pixels_per_point(&ctx);
         let origin = (self.target().work_area.x, self.target().work_area.y);
         let to_rect = |r: Rect| {
             egui::Rect::from_min_size(

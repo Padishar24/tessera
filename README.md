@@ -78,7 +78,10 @@ On Linux the configuration lives in `~/.config/tessera/`, the logs in
 `~/.local/state/tessera/logs`; `tesserac` talks to the daemon over
 `$XDG_RUNTIME_DIR/tessera/tessera.sock`. `win+` in key bindings is the Super key (`super+` is
 accepted as well). Rules that match `exe` or `class` match the Wayland app_id on Linux (Wayland
-does not tell other programs which process a window belongs to).
+does not tell other programs which process a window belongs to). Tessera's own windows have the
+app_ids `tessera-editor`, `tessera-shortcuts` and `tessera-settings`; they float, and the daemon
+places the zone editor over the work area (a Wayland window cannot place itself). While the
+shortcuts window records a shortcut, Tessera's shortcuts are off so that it sees them too.
 
 Status: builds and passes its tests on Linux; IPC, app list and launching, icons and the drawing
 of overlays, hints, tab bars and the launcher are done; the river backend (window management,

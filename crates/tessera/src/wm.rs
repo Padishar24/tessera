@@ -8521,8 +8521,13 @@ fn spawn(program: &str, args: &[String]) -> Result<(), String> {
 }
 
 /// Does the window belong to a process of Tessera's own executable, e.g.
-/// the shortcuts window (`tessera shortcuts`)?
+/// the shortcuts window (`tessera shortcuts`)? Under Wayland these windows
+/// also say so with their app ID (`tessera_core::ipc::app_id`), which still
+/// holds when they run from another build than the daemon.
 fn is_own_window(window: Window) -> bool {
+    if tessera_core::ipc::app_id::ALL.contains(&window.class().as_str()) {
+        return true;
+    }
     static OWN_EXE: OnceLock<Option<String>> = OnceLock::new();
     let own = OWN_EXE.get_or_init(|| {
         std::env::current_exe()
