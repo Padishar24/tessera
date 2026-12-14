@@ -1113,8 +1113,7 @@ fn start_command(line: &str) -> Result<Option<String>, String> {
             .file_name()?
             .to_string_lossy()
             .into_owned();
-        (cfg!(windows) && !name.contains('.') && !name.contains(':'))
-            .then(|| format!("{name}.exe"))
+        (cfg!(windows) && !name.contains('.') && !name.contains(':')).then(|| format!("{name}.exe"))
     }))
 }
 

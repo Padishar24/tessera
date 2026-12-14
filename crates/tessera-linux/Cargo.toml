@@ -10,6 +10,10 @@ repository.workspace = true
 # The crate is empty on other systems (see `lib.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
+dirs.workspace = true
+# App icons: PNG files and SVG files of the icon themes.
+png = "0.18"
+resvg = { version = "0.51", default-features = false, features = ["svgz"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tessera-core.workspace = true
