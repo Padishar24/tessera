@@ -10,6 +10,10 @@ repository.workspace = true
 # The crate is empty on other systems (see `lib.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
+# Text for the software renderer (`render`): shaping, font fallback over the
+# system fonts and glyph rasterization, all in pure Rust (fontconfig's
+# configuration is parsed, not linked).
+cosmic-text = "0.19"
 dirs.workspace = true
 # App icons: PNG files and SVG files of the icon themes.
 png = "0.18"
@@ -19,6 +23,9 @@ rustix = { version = "1", features = ["net", "process"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tessera-core.workspace = true
+# Pixels of Tessera's own surfaces (`render`): anti-aliased shapes into a
+# premultiplied RGBA pixmap; `png-format` for snapshots in tests.
+tiny-skia = "0.12"
 tracing.workspace = true
 
 [lints]
