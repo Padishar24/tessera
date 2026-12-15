@@ -139,6 +139,10 @@ pub mod vk {
     pub const LAUNCH_MEDIA_SELECT: u16 = 0xB5;
     pub const LAUNCH_APP1: u16 = 0xB6;
     pub const LAUNCH_APP2: u16 = 0xB7;
+    /// Tessera's own codes, unassigned in Windows (see `tessera_core::keys`).
+    pub const BRIGHTNESS_DOWN: u16 = tessera_core::keys::VK_BRIGHTNESS_DOWN;
+    pub const BRIGHTNESS_UP: u16 = tessera_core::keys::VK_BRIGHTNESS_UP;
+    pub const MIC_MUTE: u16 = tessera_core::keys::VK_MIC_MUTE;
     /// `;:` on a US keyboard.
     pub const OEM_1: u16 = 0xBA;
     /// The key Windows calls `+` (`=+` on a US keyboard).
@@ -269,6 +273,8 @@ pub mod sym {
     pub const SUPER_R: u32 = 0xffec;
     pub const DELETE: u32 = 0xffff;
 
+    pub const XF86_MON_BRIGHTNESS_UP: u32 = 0x1008_ff02;
+    pub const XF86_MON_BRIGHTNESS_DOWN: u32 = 0x1008_ff03;
     pub const XF86_AUDIO_LOWER_VOLUME: u32 = 0x1008_ff11;
     pub const XF86_AUDIO_MUTE: u32 = 0x1008_ff12;
     pub const XF86_AUDIO_RAISE_VOLUME: u32 = 0x1008_ff13;
@@ -290,6 +296,7 @@ pub mod sym {
     pub const XF86_AUDIO_MEDIA: u32 = 0x1008_ff32;
     pub const XF86_MY_COMPUTER: u32 = 0x1008_ff33;
     pub const XF86_RELOAD: u32 = 0x1008_ff73;
+    pub const XF86_AUDIO_MIC_MUTE: u32 = 0x1008_ffb2;
 
     /// Offset of the keysyms of Unicode characters without a legacy keysym.
     pub const UNICODE_OFFSET: u32 = 0x0100_0000;
@@ -365,6 +372,9 @@ const TABLE: &[(u16, &[u32])] = &[
     (vk::LAUNCH_MEDIA_SELECT, &[sym::XF86_AUDIO_MEDIA]),
     (vk::LAUNCH_APP1, &[sym::XF86_MY_COMPUTER]),
     (vk::LAUNCH_APP2, &[sym::XF86_CALCULATOR]),
+    (vk::BRIGHTNESS_DOWN, &[sym::XF86_MON_BRIGHTNESS_DOWN]),
+    (vk::BRIGHTNESS_UP, &[sym::XF86_MON_BRIGHTNESS_UP]),
+    (vk::MIC_MUTE, &[sym::XF86_AUDIO_MIC_MUTE]),
     (vk::OEM_1, &[sym::SEMICOLON]),
     // `=` is the unshifted key on a US layout, `+` on a German one.
     (vk::OEM_PLUS, &[sym::EQUAL, sym::PLUS]),
@@ -718,6 +728,17 @@ mod tests {
             "oem6",
             "oem7",
             "oem102",
+            "print",
+            "volumemute",
+            "volumedown",
+            "volumeup",
+            "micmute",
+            "mediaplay",
+            "mediastop",
+            "medianext",
+            "mediaprev",
+            "brightnessdown",
+            "brightnessup",
             "^",
             "ä",
             "ß",

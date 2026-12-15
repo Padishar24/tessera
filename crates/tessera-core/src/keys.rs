@@ -10,6 +10,12 @@
 //! everything else. Writing ([`fmt::Display`]) always says `win`, so a
 //! `config.toml` stays the same on both systems and `"super+alt+h"` and
 //! `"win+alt+h"` are one binding, not two.
+//!
+//! The keys that type nothing and stand on their own on a keyboard (Print,
+//! the volume, media and brightness keys, see [`STANDALONE_KEYS`]) need no
+//! modifier. Windows has no virtual-key codes for the brightness keys and
+//! the microphone key (its firmware handles them); they get codes Windows
+//! leaves unassigned and only exist on Linux.
 
 use std::fmt;
 use std::str::FromStr;
@@ -96,9 +102,22 @@ const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_INSERT: u16 = 0x2D;
+const VK_SNAPSHOT: u16 = 0x2C;
 const VK_DELETE: u16 = 0x2E;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_F1: u16 = 0x70;
+/// Unassigned in Windows (`0x97`–`0x9F`): Tessera's codes for keys that
+/// Windows has none for.
+pub const VK_BRIGHTNESS_DOWN: u16 = 0x97;
+pub const VK_BRIGHTNESS_UP: u16 = 0x98;
+pub const VK_MIC_MUTE: u16 = 0x99;
+const VK_VOLUME_MUTE: u16 = 0xAD;
+const VK_VOLUME_DOWN: u16 = 0xAE;
+const VK_VOLUME_UP: u16 = 0xAF;
+const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+const VK_MEDIA_STOP: u16 = 0xB2;
+const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
 const VK_OEM_1: u16 = 0xBA;
 const VK_OEM_PLUS: u16 = 0xBB;
 const VK_OEM_COMMA: u16 = 0xBC;
@@ -142,6 +161,33 @@ const NAMED_KEYS: &[(&str, u16)] = &[
     ("oem7", VK_OEM_7),
     ("oem8", VK_OEM_8),
     ("oem102", VK_OEM_102),
+    ("print", VK_SNAPSHOT),
+    ("volumemute", VK_VOLUME_MUTE),
+    ("volumedown", VK_VOLUME_DOWN),
+    ("volumeup", VK_VOLUME_UP),
+    ("micmute", VK_MIC_MUTE),
+    ("mediaplay", VK_MEDIA_PLAY_PAUSE),
+    ("mediastop", VK_MEDIA_STOP),
+    ("medianext", VK_MEDIA_NEXT_TRACK),
+    ("mediaprev", VK_MEDIA_PREV_TRACK),
+    ("brightnessdown", VK_BRIGHTNESS_DOWN),
+    ("brightnessup", VK_BRIGHTNESS_UP),
+];
+
+/// Keys that may be bound without a modifier: they type nothing, and a
+/// keyboard has them for exactly what they are bound to.
+pub const STANDALONE_KEYS: [u16; 11] = [
+    VK_SNAPSHOT,
+    VK_VOLUME_MUTE,
+    VK_VOLUME_DOWN,
+    VK_VOLUME_UP,
+    VK_MIC_MUTE,
+    VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_STOP,
+    VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PREV_TRACK,
+    VK_BRIGHTNESS_DOWN,
+    VK_BRIGHTNESS_UP,
 ];
 
 const ALIASES: &[(&str, &str)] = &[
@@ -151,6 +197,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("pgdn", "pagedown"),
     ("ins", "insert"),
     ("del", "delete"),
+    ("printscreen", "print"),
+    ("prtsc", "print"),
+    ("playpause", "mediaplay"),
 ];
 
 fn parse_key(name: &str) -> Result<Key, KeyParseError> {
@@ -243,14 +292,21 @@ fn parse_combo(s: &str, needs_modifier: bool) -> Result<KeyCombo, KeyParseError>
     }
 
     let (_, key) = key.ok_or(KeyParseError::MissingKey)?;
-    if needs_modifier && mods.is_empty() {
+    let standalone = matches!(key, Key::Vk(vk) if STANDALONE_KEYS.contains(&vk));
+    if needs_modifier && mods.is_empty() && !standalone {
         return Err(KeyParseError::NoModifier);
     }
     let combo = KeyCombo { mods, key };
-    if combo == RESERVED_WIN_L || combo == RESERVED_CTRL_ALT_DEL {
+    if is_reserved(combo) {
         return Err(KeyParseError::Reserved(combo.to_string()));
     }
     Ok(combo)
+}
+
+/// Win+L and Ctrl+Alt+Del: Windows handles them before any keyboard hook
+/// sees them. Under river nothing does, so there they are free.
+fn is_reserved(combo: KeyCombo) -> bool {
+    cfg!(windows) && (combo == RESERVED_WIN_L || combo == RESERVED_CTRL_ALT_DEL)
 }
 
 const RESERVED_WIN_L: KeyCombo = KeyCombo {
@@ -333,8 +389,16 @@ const WINDOWS_FUNCTIONS: &[(&str, &str)] = &[
     ("ctrl+shift+escape", "Task Manager"),
 ];
 
-/// The Windows function a binding of `combo` takes over, if any.
+/// The Windows function a binding of `combo` takes over, if any. Always
+/// `None` on other systems: there a binding takes nothing over.
 pub fn windows_function(combo: KeyCombo) -> Option<&'static str> {
+    if !cfg!(windows) {
+        return None;
+    }
+    windows_function_of(combo)
+}
+
+fn windows_function_of(combo: KeyCombo) -> Option<&'static str> {
     let text = combo.to_string();
     let numbered = match text.rsplit_once('+') {
         Some((mods, key)) if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0" => {
@@ -356,6 +420,16 @@ impl KeyCombo {
             .map(|part| match part {
                 "pageup" => "PageUp".to_owned(),
                 "pagedown" => "PageDown".to_owned(),
+                "volumemute" => "VolumeMute".to_owned(),
+                "volumedown" => "VolumeDown".to_owned(),
+                "volumeup" => "VolumeUp".to_owned(),
+                "micmute" => "MicMute".to_owned(),
+                "mediaplay" => "MediaPlay".to_owned(),
+                "mediastop" => "MediaStop".to_owned(),
+                "medianext" => "MediaNext".to_owned(),
+                "mediaprev" => "MediaPrev".to_owned(),
+                "brightnessdown" => "BrightnessDown".to_owned(),
+                "brightnessup" => "BrightnessUp".to_owned(),
                 _ => {
                     let mut chars = part.chars();
                     match chars.next() {
@@ -417,7 +491,7 @@ mod tests {
             Modifiers::SHIFT
         );
         assert_eq!("h".parse::<KeyCombo>(), Err(KeyParseError::NoModifier));
-        assert!(KeyCombo::parse_in_mode("win+l").is_err());
+        assert_eq!(KeyCombo::parse_in_mode("win+l").is_err(), cfg!(windows));
         assert!(
             Modifiers::SHIFT
                 .union(Modifiers::ALT)
@@ -451,10 +525,13 @@ mod tests {
             Err(KeyParseError::DuplicateModifier("super".into()))
         );
         // The combinations Windows reserves stay reserved under the alias.
-        assert!(matches!(
-            "super+l".parse::<KeyCombo>(),
-            Err(KeyParseError::Reserved(_))
-        ));
+        assert_eq!(
+            matches!(
+                "super+l".parse::<KeyCombo>(),
+                Err(KeyParseError::Reserved(_))
+            ),
+            cfg!(windows)
+        );
     }
 
     #[test]
@@ -487,19 +564,21 @@ mod tests {
     #[test]
     fn knows_the_windows_functions_a_binding_takes_over() {
         assert_eq!(
-            windows_function(combo("alt+win+k")),
+            windows_function_of(combo("alt+win+k")),
             Some("Mute microphone (Teams)")
         );
         assert_eq!(
-            windows_function(combo("win+alt+7")),
+            windows_function_of(combo("win+alt+7")),
             Some("Jump list of the n-th taskbar app")
         );
-        assert_eq!(windows_function(combo("win+alt+0")), None);
-        assert_eq!(windows_function(combo("win+alt+h")), None);
+        assert_eq!(windows_function_of(combo("win+alt+0")), None);
+        assert_eq!(windows_function_of(combo("win+alt+h")), None);
         for (entry, _) in WINDOWS_FUNCTIONS {
             let entry = entry.replace('#', "1");
             assert!(entry.parse::<KeyCombo>().is_ok(), "{entry}");
         }
+        // Elsewhere a binding takes nothing over.
+        assert_eq!(windows_function(combo("alt+tab")).is_some(), cfg!(windows));
     }
 
     #[test]
@@ -528,12 +607,59 @@ mod tests {
         ));
         assert!(matches!("win+foo".parse::<KeyCombo>(), Err(UnknownKey(_))));
         assert!(matches!("win+f25".parse::<KeyCombo>(), Err(UnknownKey(_))));
-        assert!(matches!("win+l".parse::<KeyCombo>(), Err(Reserved(_))));
-        assert!(matches!(
-            "ctrl+alt+del".parse::<KeyCombo>(),
-            Err(Reserved(_))
-        ));
         // With an additional modifier, L is allowed again.
         assert!("win+alt+l".parse::<KeyCombo>().is_ok());
+    }
+
+    /// Windows keeps Win+L and Ctrl+Alt+Del to itself; under river they
+    /// are keys like any other (lock the screen, the power menu).
+    #[test]
+    fn win_l_and_ctrl_alt_del_are_reserved_only_on_windows() {
+        for text in ["win+l", "super+l", "ctrl+alt+del", "alt+ctrl+delete"] {
+            let parsed = text.parse::<KeyCombo>();
+            if cfg!(windows) {
+                assert!(matches!(parsed, Err(KeyParseError::Reserved(_))), "{text}");
+            } else {
+                assert!(parsed.is_ok(), "{text}");
+            }
+        }
+    }
+
+    /// Print and the volume, media and brightness keys stand on their own;
+    /// other keys still need a modifier.
+    #[test]
+    fn standalone_keys_need_no_modifier() {
+        for (text, vk) in [
+            ("print", VK_SNAPSHOT),
+            ("PrintScreen", VK_SNAPSHOT),
+            ("volumeup", VK_VOLUME_UP),
+            ("volumedown", VK_VOLUME_DOWN),
+            ("volumemute", VK_VOLUME_MUTE),
+            ("micmute", VK_MIC_MUTE),
+            ("mediaplay", VK_MEDIA_PLAY_PAUSE),
+            ("playpause", VK_MEDIA_PLAY_PAUSE),
+            ("mediastop", VK_MEDIA_STOP),
+            ("medianext", VK_MEDIA_NEXT_TRACK),
+            ("mediaprev", VK_MEDIA_PREV_TRACK),
+            ("brightnessup", VK_BRIGHTNESS_UP),
+            ("brightnessdown", VK_BRIGHTNESS_DOWN),
+        ] {
+            let parsed = combo(text);
+            assert_eq!(
+                parsed,
+                KeyCombo {
+                    mods: Modifiers::NONE,
+                    key: Key::Vk(vk)
+                },
+                "{text}"
+            );
+            assert_eq!(combo(&parsed.to_string()), parsed);
+        }
+        assert_eq!(combo("shift+print").to_string(), "shift+print");
+        assert_eq!(combo("alt+print").display_name(), "Alt+Print");
+        assert_eq!(combo("volumeup").display_name(), "VolumeUp");
+        assert_eq!(combo("brightnessdown").display_name(), "BrightnessDown");
+        assert_eq!("f5".parse::<KeyCombo>(), Err(KeyParseError::NoModifier));
+        assert_eq!("tab".parse::<KeyCombo>(), Err(KeyParseError::NoModifier));
     }
 }

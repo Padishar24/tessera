@@ -413,10 +413,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(
-            line_of(&text, "win+alt+d"),
+        // Only Windows has a function there to take over.
+        let expected = if cfg!(windows) {
             "\"win+alt+d\" = \"quit\"   # ⚠ Show date and time"
-        );
+        } else {
+            "\"win+alt+d\" = \"quit\""
+        };
+        assert_eq!(line_of(&text, "win+alt+d"), expected);
     }
 
     /// Key modes and a rule's monitor are not the editor's business: a
