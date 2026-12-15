@@ -150,9 +150,17 @@ pub enum KeyEvent {
     Pressed(BindingId),
     /// A key binding was released.
     Released(BindingId),
+    /// Another key was pressed while the binding's key is held: it stops
+    /// repeating.
+    StopRepeat(BindingId),
+    /// A held binding's key repeats (see `river::repeat_binding`).
+    Repeated(BindingId),
     /// river ate a key press that matched no binding
     /// ([`Model::set_eat_keys`]).
     Eaten,
+    /// The modifiers held changed (`modifiers::*`, those watched: Shift,
+    /// Ctrl, Alt and Super).
+    Modifiers(u32),
 }
 
 /// Which key presses river eats while no binding matches them
@@ -342,6 +350,9 @@ pub enum Input {
     },
     KeyPressed(BindingId),
     KeyReleased(BindingId),
+    /// Another key was pressed while the binding's key is held: a repeat
+    /// of it ends.
+    KeyStopRepeat(BindingId),
     /// A key press was eaten because of `ensure_next_key_eaten`.
     AteUnboundKey(u32),
     /// A pointer binding was pressed (its release does not matter: the
@@ -944,6 +955,7 @@ impl Model {
                 if let Some(s) = self.seats.get_mut(&seat) {
                     s.modifiers = modifiers;
                 }
+                self.keys.push(KeyEvent::Modifiers(modifiers));
             }
             Input::KeyPressed(id) => {
                 // A binding that matched ends river's `ensure_next_key_eaten`.
@@ -955,6 +967,7 @@ impl Model {
                 self.keys.push(KeyEvent::Pressed(id));
             }
             Input::KeyReleased(id) => self.keys.push(KeyEvent::Released(id)),
+            Input::KeyStopRepeat(id) => self.keys.push(KeyEvent::StopRepeat(id)),
             Input::AteUnboundKey(seat) => {
                 if let Some(s) = self.seats.get_mut(&seat) {
                     s.eat_armed = false;
@@ -2987,6 +3000,32 @@ mod tests {
         m.apply(Input::AteUnboundKey(SEAT));
         m.apply(Input::ManageStart);
         assert!(eat_requests(&m.finish_manage()).is_empty());
+    }
+
+    /// The hotkeys hear when modifiers go down or up (letting go of Alt
+    /// ends Alt+Tab), in order with the binding presses.
+    #[test]
+    fn modifier_changes_reach_the_hotkeys() {
+        let mut m = model();
+        let tab = m.bind_key(0xff09, modifiers::MOD1);
+        m.apply(Input::ModifiersChanged {
+            seat: SEAT,
+            modifiers: modifiers::MOD1,
+        });
+        m.apply(Input::KeyPressed(tab));
+        m.apply(Input::ModifiersChanged {
+            seat: SEAT,
+            modifiers: 0,
+        });
+        assert_eq!(
+            m.take_keys(),
+            [
+                KeyEvent::Modifiers(modifiers::MOD1),
+                KeyEvent::Pressed(tab),
+                KeyEvent::Modifiers(0),
+            ]
+        );
+        assert_eq!(m.modifiers(), 0);
     }
 
     #[test]

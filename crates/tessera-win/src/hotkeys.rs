@@ -320,7 +320,9 @@ fn handle(message: u32, vk: u16) -> bool {
             }
             // The launcher opens and closes with the same key, `focus-last`
             // goes back and forth, `exec` starts a program, `promote` swaps
-            // back and forth: holding the key must not repeat that.
+            // back and forth, `close` would close one window after the
+            // other: holding the key must not repeat that. The volume and
+            // brightness keys do repeat.
             if !shared.swallowed.insert(vk)
                 && matches!(
                     action,
@@ -329,6 +331,14 @@ fn handle(message: u32, vk: u16) -> bool {
                         | Action::Exec(_)
                         | Action::Promote
                         | Action::KeyMode(_)
+                        | Action::Close
+                        | Action::Mute
+                        | Action::MicMute
+                        | Action::Media(_)
+                        | Action::Screenshot(_)
+                        | Action::Lock
+                        | Action::PowerMenu
+                        | Action::TaskManager
                 )
             {
                 return true;

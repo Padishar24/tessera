@@ -984,7 +984,7 @@ impl Dispatch<RiverXkbBindingV1, BindingId> for State {
         match event {
             river_xkb_binding_v1::Event::Pressed => state.inputs.push(Input::KeyPressed(id)),
             river_xkb_binding_v1::Event::Released => state.inputs.push(Input::KeyReleased(id)),
-            _ => {}
+            river_xkb_binding_v1::Event::StopRepeat => state.inputs.push(Input::KeyStopRepeat(id)),
         }
     }
 }

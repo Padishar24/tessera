@@ -233,6 +233,14 @@ pub fn perform(action: PowerAction, _owner: Surface) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Locks the screen (Super+L): the first locker installed, as the power
+/// menu's "Lock" does.
+pub fn lock_screen() -> anyhow::Result<()> {
+    let locker = locker().context("no screen locker installed (swaylock, waylock or gtklock)")?;
+    lock(&locker, false)
+        .with_context(|| format!("Locking with {} failed", locker.program.display()))
+}
+
 /// Starts the locker. With `wait`, returns once it forked (the screen is
 /// locked), at most after [`LOCK_TIMEOUT`]; otherwise at once. Its exit is
 /// collected on a thread of its own either way.

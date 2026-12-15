@@ -116,6 +116,12 @@ pub fn available(action: PowerAction) -> bool {
     }
 }
 
+/// Locks the screen, as Win+L does (bound only if someone binds `lock`).
+pub fn lock_screen() -> anyhow::Result<()> {
+    // SAFETY: plain call without pointers.
+    unsafe { LockWorkStation() }.context("Locking failed")
+}
+
 /// Carries the action out. `hwnd` is a window of this thread; switching the
 /// display off for modern standby goes through it.
 pub fn perform(action: PowerAction, hwnd: HWND) -> anyhow::Result<()> {

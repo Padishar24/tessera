@@ -45,6 +45,15 @@ enum VolumeCommand {
     Change(i32),
 }
 
+/// What the volume, microphone and media keys ask for. They work without
+/// the task bar's modules: a worker of their own carries them out.
+pub(super) enum KeyCommand {
+    Volume(i32),
+    Mute,
+    MicMute,
+    Media(MediaCommand),
+}
+
 /// What the workers were started for: they are started anew when it
 /// changes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -73,6 +82,9 @@ pub(super) struct Modules {
     custom_stops: Vec<Sender<()>>,
     /// The programs of watched modules, killed when they stop.
     children: Vec<Arc<Mutex<Option<Child>>>>,
+    /// The worker of the volume, microphone and media keys, started with
+    /// the first of them; it lives as long as the modules.
+    key_commands: Option<Sender<KeyCommand>>,
     pub volume: Option<Volume>,
     pub network: Option<Network>,
     pub media: Option<Media>,
@@ -203,6 +215,29 @@ impl Modules {
             let _ = commands.send(command);
         }
     }
+
+    /// A volume, microphone or media key. The volume goes through the
+    /// volume module if it runs, so that it shows the change at once.
+    pub fn key(&mut self, command: KeyCommand) {
+        let command = match (command, &self.volume_commands) {
+            (KeyCommand::Volume(percent), Some(_)) => return self.change_volume(percent),
+            (KeyCommand::Mute, Some(_)) => return self.toggle_mute(),
+            (command, _) => command,
+        };
+        let command = match &self.key_commands {
+            Some(commands) => match commands.send(command) {
+                Ok(()) => return,
+                // The worker ended (no sound server when it started): a new
+                // one.
+                Err(mpsc::SendError(unsent)) => unsent,
+            },
+            None => command,
+        };
+        let (commands, rx) = mpsc::channel();
+        let _ = commands.send(command);
+        spawn("keys", run_keys(rx));
+        self.key_commands = Some(commands);
+    }
 }
 
 impl Drop for Modules {
@@ -273,6 +308,40 @@ fn watch_volume(commands: Receiver<VolumeCommand>, tx: Outbox) -> impl FnOnce() 
                 Ok(VolumeCommand::Change(percent)) => audio.change(percent),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+/// Carries out the volume, microphone and media keys until the modules
+/// are dropped. The sound server is reached at the first key for it.
+fn run_keys(commands: Receiver<KeyCommand>) -> impl FnOnce() + Send {
+    move || {
+        let _com = ComThread::init();
+        let mut audio: Option<Audio> = None;
+        let mut media = MediaReader::new();
+        while let Ok(command) = commands.recv() {
+            if let KeyCommand::Media(command) = command {
+                media.command(command);
+                continue;
+            }
+            if audio.is_none() {
+                match Audio::new() {
+                    Ok(found) => audio = Some(found),
+                    Err(e) => {
+                        tracing::warn!("Volume keys: no sound server: {e}");
+                        return;
+                    }
+                }
+            }
+            let Some(audio) = &audio else {
+                continue;
+            };
+            match command {
+                KeyCommand::Volume(percent) => audio.change(percent),
+                KeyCommand::Mute => audio.toggle_mute(),
+                KeyCommand::MicMute => audio.toggle_mic_mute(),
+                KeyCommand::Media(_) => {}
             }
         }
     }

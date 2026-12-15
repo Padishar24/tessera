@@ -185,6 +185,13 @@ impl Conn {
     pub fn has_clipboard(&self) -> bool {
         self.state.data_control.is_some()
     }
+
+    /// The delay before a held key repeats and the time between repeats,
+    /// as river told the keyboards (`repeat_info`); `None` if keys do not
+    /// repeat or no keyboard has been told yet.
+    pub fn key_repeat(&self) -> Option<(Duration, Duration)> {
+        self.state.keyboards.values().find_map(|k| k.repeat)
+    }
 }
 
 impl State {

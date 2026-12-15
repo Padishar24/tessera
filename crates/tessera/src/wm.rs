@@ -25,7 +25,7 @@ use platform::taskbar::{
 use platform::tooltip::Tooltip;
 use platform::vdesk::{self, DesktopManager, DesktopNotice};
 use platform::window::{self, Cloak, Window};
-use tessera_core::action::{Action, Count, Cycle, Direction, Resize};
+use tessera_core::action::{Action, Count, Cycle, Direction, Level, MediaKey, Resize};
 use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig, WorkspaceMode};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
@@ -54,6 +54,8 @@ use tessera_core::workspace::{
 mod launcher;
 mod modules;
 mod summary;
+
+use modules::KeyCommand;
 
 /// Step size for `resize grow/shrink`.
 const RESIZE_STEP: f32 = 0.05;
@@ -150,6 +152,10 @@ const MENU_MEDIA_PREVIOUS: u32 = 22;
 const MENU_MEDIA_PLAYER: u32 = 23;
 /// Volume change per step of the mouse wheel over the volume, in percent.
 const VOLUME_STEP: i32 = 2;
+/// Volume change per press of a volume key, in percent.
+const VOLUME_KEY_STEP: i32 = 5;
+/// Brightness change per press of a brightness key, in percent.
+const BRIGHTNESS_STEP: i32 = 5;
 /// The zone modes as the menu of a zone mode button offers them.
 const ZONE_MODES: [(ZoneMode, &str); 7] = [
     (ZoneMode::Auto, "Auto"),
@@ -1528,7 +1534,11 @@ impl Wm {
         };
         match (kind, button) {
             (IndicatorKind::Battery, MouseButton::Left) => open("ms-settings:powersleep"),
-            (IndicatorKind::Cpu | IndicatorKind::Memory, MouseButton::Left) => open("taskmgr.exe"),
+            (IndicatorKind::Cpu | IndicatorKind::Memory, MouseButton::Left) => {
+                if let Err(e) = platform::shell::open_task_manager() {
+                    tracing::warn!("Task manager: {e:#}");
+                }
+            }
             (IndicatorKind::Volume, MouseButton::Left) => self.modules.toggle_mute(),
             (IndicatorKind::Volume, MouseButton::Right) => open("ms-settings:sound"),
             (IndicatorKind::Network, MouseButton::Left) => open("ms-settings:network-status"),
@@ -3804,9 +3814,56 @@ impl Wm {
             Action::Hint => self.start_hints(),
             Action::FocusLast => self.focus_last(),
             Action::Launch => self.toggle_launcher(),
+            Action::Close => {
+                let window = position::foreground().ok_or("no window has the focus")?;
+                position::close(window);
+                Ok(())
+            }
             Action::ToggleScratchpad(n) => self.toggle_scratchpad(usize::from(n) - 1),
             Action::TogglePrivacy => self.toggle_privacy(),
             Action::Exec(line) => self.exec(line),
+            Action::Volume(level) => {
+                let step = match level {
+                    Level::Up => VOLUME_KEY_STEP,
+                    Level::Down => -VOLUME_KEY_STEP,
+                };
+                self.modules.key(KeyCommand::Volume(step));
+                Ok(())
+            }
+            Action::Mute => {
+                self.modules.key(KeyCommand::Mute);
+                Ok(())
+            }
+            Action::MicMute => {
+                self.modules.key(KeyCommand::MicMute);
+                Ok(())
+            }
+            Action::Media(key) => {
+                let command = match key {
+                    MediaKey::PlayPause => MediaCommand::PlayPause,
+                    MediaKey::Next => MediaCommand::Next,
+                    MediaKey::Prev => MediaCommand::Previous,
+                    MediaKey::Stop => MediaCommand::Stop,
+                };
+                self.modules.key(KeyCommand::Media(command));
+                Ok(())
+            }
+            Action::Brightness(level) => {
+                platform::brightness::change(match level {
+                    Level::Up => BRIGHTNESS_STEP,
+                    Level::Down => -BRIGHTNESS_STEP,
+                });
+                Ok(())
+            }
+            Action::Screenshot(shot) => {
+                let window = position::foreground().map(|w| w.rect());
+                platform::screenshot::take(shot, window).map_err(|e| format!("{e:#}"))
+            }
+            Action::Lock => power::lock_screen().map_err(|e| format!("{e:#}")),
+            Action::PowerMenu => self.open_power_menu(),
+            Action::TaskManager => {
+                platform::shell::open_task_manager().map_err(|e| format!("{e:#}"))
+            }
             Action::OpenEditor
             | Action::OpenShortcuts
             | Action::OpenSettings
@@ -7016,6 +7073,21 @@ impl Wm {
             None => {}
         }
         self.taskbars_dirty = true;
+    }
+
+    /// The power menu (`power-menu`, Ctrl+Alt+Delete under river), from the
+    /// task bar of the monitor in use, else from any.
+    fn open_power_menu(&mut self) -> Result<(), String> {
+        let monitor = self.current_key().ok().map(|key| key.0);
+        let bar = self
+            .taskbars
+            .iter()
+            .find(|slot| Some(&slot.monitor) == monitor.as_ref())
+            .or(self.taskbars.first())
+            .map(|slot| slot.id)
+            .ok_or("the power menu needs a task bar (taskbar.enabled)")?;
+        self.power_menu(bar);
+        Ok(())
     }
 
     /// The power menu of the power button of a task bar: lock, sign out,

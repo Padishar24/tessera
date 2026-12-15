@@ -9,7 +9,9 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+use windows::Win32::Media::Audio::{
+    EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
@@ -64,10 +66,29 @@ impl Audio {
     }
 
     fn endpoint(&self) -> windows::core::Result<IAudioEndpointVolume> {
+        self.endpoint_of(eRender)
+    }
+
+    /// The default device of `flow`: playback or recording.
+    fn endpoint_of(&self, flow: EDataFlow) -> windows::core::Result<IAudioEndpointVolume> {
         // SAFETY: valid COM objects; no activation parameters.
         unsafe {
-            let device = self.devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let device = self.devices.GetDefaultAudioEndpoint(flow, eConsole)?;
             device.Activate(CLSCTX_ALL, None)
+        }
+    }
+
+    /// Mutes the microphone (the default recording device), or turns it on
+    /// again.
+    pub fn toggle_mic_mute(&self) {
+        let Ok(endpoint) = self.endpoint_of(eCapture) else {
+            return;
+        };
+        // SAFETY: valid COM object; no event context.
+        unsafe {
+            if let Ok(muted) = endpoint.GetMute() {
+                let _ = endpoint.SetMute(!muted.as_bool(), std::ptr::null());
+            }
         }
     }
 
@@ -244,6 +265,7 @@ pub enum MediaCommand {
     PlayPause,
     Next,
     Previous,
+    Stop,
 }
 
 pub struct MediaReader {
@@ -302,6 +324,7 @@ impl MediaReader {
             MediaCommand::PlayPause => session.TryTogglePlayPauseAsync(),
             MediaCommand::Next => session.TrySkipNextAsync(),
             MediaCommand::Previous => session.TrySkipPreviousAsync(),
+            MediaCommand::Stop => session.TryStopAsync(),
         };
         if let Err(e) = sent.and_then(|operation| operation.join()) {
             tracing::debug!("Media command {command:?} failed: {e}");

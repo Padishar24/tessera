@@ -88,6 +88,18 @@ const MAX_ROUNDS: usize = 4;
 /// How long [`clipboard_text`] waits for the clipboard's owner.
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Repeat of a held binding's key when river did not tell the keyboard's:
+/// the usual delay and rate (600 ms, 25 per second).
+const BINDING_REPEAT_DEFAULT: (Duration, Duration) =
+    (Duration::from_millis(600), Duration::from_millis(40));
+
+/// A key binding held that repeats (the volume keys).
+struct BindingRepeat {
+    id: BindingId,
+    next: Instant,
+    interval: Duration,
+}
+
 /// A key held on a surface that repeats.
 struct Repeating {
     surface: u32,
@@ -109,6 +121,7 @@ thread_local! {
     /// The input handlers of Tessera's surfaces.
     static HANDLERS: RefCell<HashMap<u32, Rc<RefCell<Handler>>>> = RefCell::new(HashMap::new());
     static REPEAT: RefCell<Option<Repeating>> = const { RefCell::new(None) };
+    static BINDING_REPEAT: RefCell<Option<BindingRepeat>> = const { RefCell::new(None) };
     /// The manage sequence the daemon runs in was ended by [`run_modal`].
     static MANAGE_ENDED: Cell<bool> = const { Cell::new(false) };
 }
@@ -266,13 +279,22 @@ fn deliver_keys() {
     if keys.is_empty() {
         return;
     }
+    for key in keys {
+        // A released key, or another key pressed, ends a binding's repeat.
+        if let KeyEvent::Released(id) | KeyEvent::StopRepeat(id) = key {
+            stop_binding_repeat(id);
+        }
+        call_key_handler(key);
+    }
+}
+
+/// Runs the handler of [`on_key`] for `key`.
+fn call_key_handler(key: KeyEvent) {
     // Taken out while it runs, so that it may call into this module.
     let Some(mut handler) = KEY_HANDLER.take() else {
         return;
     };
-    for key in keys {
-        handler(key);
-    }
+    handler(key);
     KEY_HANDLER.with_borrow_mut(|h| {
         if h.is_none() {
             *h = Some(handler);
@@ -399,10 +421,37 @@ fn modal_loop(
 
 /// Time until a held key repeats, for the message loop's timeout.
 pub(crate) fn repeat_timeout() -> Option<Duration> {
-    REPEAT.with_borrow(|r| {
-        r.as_ref()
-            .map(|r| r.next.saturating_duration_since(Instant::now()))
-    })
+    let now = Instant::now();
+    let surface = REPEAT.with_borrow(|r| r.as_ref().map(|r| r.next));
+    let binding = BINDING_REPEAT.with_borrow(|r| r.as_ref().map(|r| r.next));
+    surface
+        .into_iter()
+        .chain(binding)
+        .min()
+        .map(|next| next.saturating_duration_since(now))
+}
+
+/// The key of binding `id`, just pressed, repeats while it is held, at the
+/// keyboard's delay and rate: the key handler hears [`KeyEvent::Repeated`].
+/// Ends with its release, river's `stop_repeat` or [`stop_binding_repeat`].
+pub fn repeat_binding(id: BindingId) {
+    let (delay, interval) = with_conn(|c| c.key_repeat())
+        .flatten()
+        .unwrap_or(BINDING_REPEAT_DEFAULT);
+    BINDING_REPEAT.set(Some(BindingRepeat {
+        id,
+        next: Instant::now() + delay,
+        interval,
+    }));
+}
+
+/// The key of binding `id` stops repeating, if it does.
+pub fn stop_binding_repeat(id: BindingId) {
+    BINDING_REPEAT.with_borrow_mut(|r| {
+        if r.as_ref().is_some_and(|r| r.id == id) {
+            *r = None;
+        }
+    });
 }
 
 /// Repeats the held key if it is time.
@@ -419,6 +468,18 @@ pub(crate) fn fire_repeats() {
     });
     if let Some((surface, event)) = due {
         call_handler(surface, event);
+    }
+    let due = BINDING_REPEAT.with_borrow_mut(|r| {
+        let r = r.as_mut()?;
+        let now = Instant::now();
+        if r.next > now {
+            return None;
+        }
+        r.next = now + r.interval;
+        Some(r.id)
+    });
+    if let Some(id) = due {
+        call_key_handler(KeyEvent::Repeated(id));
     }
 }
 

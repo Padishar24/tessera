@@ -25,6 +25,11 @@ pub fn open_path(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Opens the Task Manager (Ctrl+Shift+Escape).
+pub fn open_task_manager() -> anyhow::Result<()> {
+    open("taskmgr.exe")
+}
+
 /// Opens a program, file, folder or link (also `shell:AppsFolder\<AppID>`
 /// for Store apps) as the Run dialog would.
 pub fn open(target: &str) -> anyhow::Result<()> {

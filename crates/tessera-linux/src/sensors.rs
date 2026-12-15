@@ -57,8 +57,11 @@ pub struct Volume {
 /// The sink (playback device) PulseAudio uses by default; looked up anew
 /// on every request, so a change of the default device is followed.
 const DEFAULT_SINK: &str = "@DEFAULT_SINK@";
+/// The source (recording device, the microphone) used by default.
+const DEFAULT_SOURCE: &str = "@DEFAULT_SOURCE@";
 /// The same for `wpctl`.
 const WPCTL_SINK: &str = "@DEFAULT_AUDIO_SINK@";
+const WPCTL_SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 /// How long a request to the sound server may take.
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(1);
 /// `wpctl` is started at most this often for a reading (the task bar asks
@@ -126,6 +129,20 @@ impl Audio {
                 run_wpctl(&["set-mute", WPCTL_SINK, "toggle"]);
                 *last = None;
             }
+        }
+    }
+
+    /// Mutes the microphone (the default recording device), or turns it on
+    /// again.
+    pub fn toggle_mic_mute(&self) {
+        match &mut *self.backend.borrow_mut() {
+            AudioBackend::Pulse(pulse) => {
+                with_pulse(pulse, |p| {
+                    let muted = p.source()?.muted;
+                    p.set_source_mute(!muted)
+                });
+            }
+            AudioBackend::Wpctl { .. } => run_wpctl(&["set-mute", WPCTL_SOURCE, "toggle"]),
         }
     }
 
@@ -261,6 +278,23 @@ impl Pulse {
             index: None,
             name: Some(default_sink()),
         }))
+    }
+
+    fn source(&mut self) -> anyhow::Result<protocol::SourceInfo> {
+        self.request(&protocol::Command::GetSourceInfo(protocol::GetSourceInfo {
+            index: None,
+            name: Some(CString::new(DEFAULT_SOURCE).expect("no NUL in the name")),
+        }))
+    }
+
+    fn set_source_mute(&mut self, mute: bool) -> anyhow::Result<()> {
+        self.command(&protocol::Command::SetSourceMute(
+            protocol::SetDeviceMuteParams {
+                device_index: None,
+                device_name: Some(CString::new(DEFAULT_SOURCE).expect("no NUL in the name")),
+                mute,
+            },
+        ))
     }
 
     fn volume(&mut self) -> anyhow::Result<Volume> {
@@ -631,6 +665,7 @@ pub enum MediaCommand {
     PlayPause,
     Next,
     Previous,
+    Stop,
 }
 
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -741,6 +776,7 @@ impl MediaReader {
             MediaCommand::PlayPause => "PlayPause",
             MediaCommand::Next => "Next",
             MediaCommand::Previous => "Previous",
+            MediaCommand::Stop => "Stop",
         };
         if let Err(e) = conn.call_method(
             Some(player.as_str()),

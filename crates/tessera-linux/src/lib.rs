@@ -10,6 +10,7 @@
 
 pub mod apps;
 pub mod autostart;
+pub mod brightness;
 pub mod clock;
 mod dbus;
 pub mod events;
@@ -33,6 +34,7 @@ pub mod preview;
 pub mod recorder;
 pub mod render;
 pub mod river;
+pub mod screenshot;
 pub mod sensors;
 pub mod shell;
 mod systray;

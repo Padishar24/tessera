@@ -794,7 +794,7 @@ impl Daemon {
                 Ok(())
             }
             Action::OpenExplorer => {
-                explorer::open_tab_or_window().map_err(|e| format!("File Explorer: {e:#}"))
+                explorer::open_tab_or_window().map_err(|e| format!("{}: {e:#}", action.label()))
             }
             Action::KeyMode(name) => self.set_key_mode(name),
             other => self.wm.run_action(other),

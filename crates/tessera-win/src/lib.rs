@@ -4,6 +4,7 @@
 
 pub mod apps;
 pub mod autostart;
+pub mod brightness;
 pub mod clock;
 pub mod events;
 pub mod explorer;
@@ -24,6 +25,7 @@ pub mod position;
 pub mod power;
 pub mod preview;
 pub mod recorder;
+pub mod screenshot;
 pub mod sensors;
 pub mod shell;
 pub mod tabbar;

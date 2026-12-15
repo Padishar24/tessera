@@ -189,9 +189,10 @@ fn on_key(key: KeyEvent) {
         let Some(state) = state else {
             return;
         };
-        let id = match key {
-            KeyEvent::Pressed(id) => id,
-            KeyEvent::Released(_) => return,
+        let (id, repeated) = match key {
+            KeyEvent::Pressed(id) => (id, false),
+            KeyEvent::Repeated(id) => (id, true),
+            KeyEvent::Released(_) | KeyEvent::StopRepeat(_) | KeyEvent::Modifiers(_) => return,
             KeyEvent::Eaten => {
                 // A capture that ran out stops eating keys with the next
                 // one, even if the daemon never ended it.
@@ -205,6 +206,9 @@ fn on_key(key: KeyEvent) {
             }
         };
         if let Some(&(keysym, mask)) = state.capture_keys.get(&id) {
+            if repeated {
+                return;
+            }
             if state
                 .capture_until
                 .is_none_or(|until| Instant::now() > until)
@@ -219,12 +223,23 @@ fn on_key(key: KeyEvent) {
                 (state.on_event)(HookEvent::Key { vk, mods });
             }
         } else if let Some(&action) = state.actions.get(&id) {
+            if repeated {
+                (state.on_event)(HookEvent::Action(action));
+                return;
+            }
             // No key pressed right after it may slip through to the window
             // before the daemon reacts.
             if action == Action::Hint {
                 set_capture(state, true);
             }
             (state.on_event)(HookEvent::Action(action));
+            // river does not repeat a held binding's key; it repeats here
+            // for steps that add up (volume, brightness), not for what
+            // would happen again and again (closing windows, screenshots,
+            // the launcher).
+            if let Action::Volume(_) | Action::Brightness(_) = action {
+                river::repeat_binding(id);
+            }
         }
     });
 }

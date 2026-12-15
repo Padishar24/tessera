@@ -32,6 +32,33 @@ pub enum Resize {
     Shrink,
 }
 
+/// Louder or quieter, brighter or darker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Level {
+    Up,
+    Down,
+}
+
+/// What a media key asks of the player that plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaKey {
+    PlayPause,
+    Next,
+    Prev,
+    Stop,
+}
+
+/// What a screenshot shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Shot {
+    /// Every monitor.
+    Screen,
+    /// An area picked with the mouse.
+    Region,
+    /// The focused window.
+    Window,
+}
+
 /// One more or one fewer (of the main windows of a zone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Count {
@@ -81,10 +108,31 @@ pub enum Action {
     /// Search the apps of the Start menu and the open windows: start an
     /// app, or switch to it or to a window.
     Launch,
+    /// Asks the focused window to close, like its close button.
+    Close,
     /// Show or hide a scratchpad, 1-based position in `[[scratchpads]]`.
     ToggleScratchpad(u8),
     /// Hide the private windows (`[[privacy.windows]]`) or show them again.
     TogglePrivacy,
+    /// The volume of the default playback device, a step up or down.
+    Volume(Level),
+    /// Mutes the sound, or turns it on again.
+    Mute,
+    /// Mutes the microphone (the default recording device), or turns it
+    /// on again.
+    MicMute,
+    /// Play or pause, next, previous, stop: to the player that plays.
+    Media(MediaKey),
+    /// The brightness of the built-in screen, a step up or down.
+    Brightness(Level),
+    /// A picture of the screen, of an area or of the focused window.
+    Screenshot(Shot),
+    /// Locks the screen.
+    Lock,
+    /// The power menu of the task bar: lock, sign out, sleep, restart, …
+    PowerMenu,
+    /// The program that shows what runs (the Task Manager on Windows).
+    TaskManager,
     OpenEditor,
     /// The window listing all shortcuts.
     OpenShortcuts,
@@ -131,18 +179,20 @@ pub enum Group {
     Workspaces,
     Desktops,
     Scratchpads,
+    System,
     Commands,
     Tessera,
 }
 
 impl Group {
-    pub const ALL: [Group; 8] = [
+    pub const ALL: [Group; 9] = [
         Group::FocusAndMove,
         Group::Zones,
         Group::StacksAndLayout,
         Group::Workspaces,
         Group::Desktops,
         Group::Scratchpads,
+        Group::System,
         Group::Commands,
         Group::Tessera,
     ];
@@ -155,6 +205,7 @@ impl Group {
             Group::Workspaces => "Workspaces",
             Group::Desktops => "Virtual desktops",
             Group::Scratchpads => "Scratchpads",
+            Group::System => "Sound, screen and system",
             Group::Commands => "Commands",
             Group::Tessera => "Tessera",
         }
@@ -172,7 +223,8 @@ impl Action {
             | Action::Swap(_)
             | Action::Hint
             | Action::FocusLast
-            | Action::Launch => Group::FocusAndMove,
+            | Action::Launch
+            | Action::Close => Group::FocusAndMove,
             Action::MoveToZone(_) | Action::ToggleFloat | Action::TogglePause => Group::Zones,
             Action::ToggleStack
             | Action::CycleStack(_)
@@ -189,6 +241,15 @@ impl Action {
             | Action::MoveWorkspace(_) => Group::Workspaces,
             Action::SwitchDesktop(_) | Action::MoveToDesktop(_) => Group::Desktops,
             Action::ToggleScratchpad(_) | Action::TogglePrivacy => Group::Scratchpads,
+            Action::Volume(_)
+            | Action::Mute
+            | Action::MicMute
+            | Action::Media(_)
+            | Action::Brightness(_)
+            | Action::Screenshot(_)
+            | Action::Lock
+            | Action::PowerMenu
+            | Action::TaskManager => Group::System,
             Action::Exec(_) | Action::KeyMode(_) => Group::Commands,
             Action::OpenEditor
             | Action::OpenShortcuts
@@ -238,12 +299,30 @@ impl Action {
             Action::Hint => "Window hints (letters on every window)".into(),
             Action::FocusLast => "Focus the window used before (back and forth)".into(),
             Action::Launch => "App launcher (start an app or switch to a window)".into(),
+            Action::Close => "Close the window".into(),
             Action::ToggleScratchpad(n) => format!("Scratchpad {n}"),
             Action::TogglePrivacy => "Hide or show the private windows".into(),
+            Action::Volume(Level::Up) => "Volume up".into(),
+            Action::Volume(Level::Down) => "Volume down".into(),
+            Action::Mute => "Mute or unmute the sound".into(),
+            Action::MicMute => "Mute or unmute the microphone".into(),
+            Action::Media(MediaKey::PlayPause) => "Play or pause".into(),
+            Action::Media(MediaKey::Next) => "Next track".into(),
+            Action::Media(MediaKey::Prev) => "Previous track".into(),
+            Action::Media(MediaKey::Stop) => "Stop playing".into(),
+            Action::Brightness(Level::Up) => "Screen brighter".into(),
+            Action::Brightness(Level::Down) => "Screen darker".into(),
+            Action::Screenshot(Shot::Screen) => "Screenshot of the screen".into(),
+            Action::Screenshot(Shot::Region) => "Screenshot of an area".into(),
+            Action::Screenshot(Shot::Window) => "Screenshot of the window".into(),
+            Action::Lock => "Lock the screen".into(),
+            Action::PowerMenu => "Power menu (lock, sign out, restart, shut down)".into(),
+            Action::TaskManager => "Open the task manager".into(),
             Action::OpenEditor => "Open the zone editor".into(),
             Action::OpenShortcuts => "Open the keyboard shortcuts".into(),
             Action::OpenSettings => "Open the settings".into(),
-            Action::OpenExplorer => "Open File Explorer".into(),
+            Action::OpenExplorer if cfg!(windows) => "Open File Explorer".into(),
+            Action::OpenExplorer => "Open the file manager".into(),
             Action::Exec(line) => format!("Run {line}"),
             Action::KeyMode(DEFAULT_KEY_MODE) => "Leave the key mode".into(),
             Action::KeyMode(name) => format!("Key mode {name}"),
@@ -267,6 +346,7 @@ impl Action {
         all.push(Action::Hint);
         all.push(Action::FocusLast);
         all.push(Action::Launch);
+        all.push(Action::Close);
         all.extend(numbers.clone().map(Action::MoveToZone));
         all.extend([Action::ToggleFloat, Action::TogglePause]);
         all.extend([
@@ -294,6 +374,24 @@ impl Action {
         all.extend(numbers.map(Action::MoveToDesktop));
         all.extend((1..=scratchpads).map(Action::ToggleScratchpad));
         all.push(Action::TogglePrivacy);
+        all.extend([
+            Action::Volume(Level::Up),
+            Action::Volume(Level::Down),
+            Action::Mute,
+            Action::MicMute,
+            Action::Media(MediaKey::PlayPause),
+            Action::Media(MediaKey::Next),
+            Action::Media(MediaKey::Prev),
+            Action::Media(MediaKey::Stop),
+            Action::Brightness(Level::Up),
+            Action::Brightness(Level::Down),
+            Action::Screenshot(Shot::Screen),
+            Action::Screenshot(Shot::Region),
+            Action::Screenshot(Shot::Window),
+            Action::Lock,
+            Action::PowerMenu,
+            Action::TaskManager,
+        ]);
         all.extend([
             Action::OpenEditor,
             Action::OpenShortcuts,
@@ -377,6 +475,14 @@ impl FromStr for Action {
                 _ => Err(bad(EXPECTED)),
             }
         };
+        let level = || {
+            const EXPECTED: &str = "up or down";
+            match one(EXPECTED)? {
+                "up" => Ok(Level::Up),
+                "down" => Ok(Level::Down),
+                _ => Err(bad(EXPECTED)),
+            }
+        };
         let number = || {
             const EXPECTED: &str = "a number from 1 to 99";
             match one(EXPECTED)?.parse::<u8>() {
@@ -431,6 +537,33 @@ impl FromStr for Action {
             "hint" => none(Action::Hint),
             "focus-last" => none(Action::FocusLast),
             "launch" => none(Action::Launch),
+            "close" => none(Action::Close),
+            "volume" => Ok(Action::Volume(level()?)),
+            "mute" => none(Action::Mute),
+            "mic-mute" => none(Action::MicMute),
+            "media" => {
+                const EXPECTED: &str = "play-pause, next, prev or stop";
+                match one(EXPECTED)? {
+                    "play-pause" | "play" | "pause" => Ok(Action::Media(MediaKey::PlayPause)),
+                    "next" => Ok(Action::Media(MediaKey::Next)),
+                    "prev" | "previous" => Ok(Action::Media(MediaKey::Prev)),
+                    "stop" => Ok(Action::Media(MediaKey::Stop)),
+                    _ => Err(bad(EXPECTED)),
+                }
+            }
+            "brightness" => Ok(Action::Brightness(level()?)),
+            "screenshot" => {
+                const EXPECTED: &str = "screen, region or window";
+                match one(EXPECTED)? {
+                    "screen" => Ok(Action::Screenshot(Shot::Screen)),
+                    "region" | "area" => Ok(Action::Screenshot(Shot::Region)),
+                    "window" => Ok(Action::Screenshot(Shot::Window)),
+                    _ => Err(bad(EXPECTED)),
+                }
+            }
+            "lock" => none(Action::Lock),
+            "power-menu" => none(Action::PowerMenu),
+            "task-manager" => none(Action::TaskManager),
             "toggle-scratchpad" => Ok(Action::ToggleScratchpad(number()?)),
             "toggle-privacy" => none(Action::TogglePrivacy),
             "open-editor" => none(Action::OpenEditor),
@@ -476,6 +609,36 @@ impl fmt::Display for Cycle {
     }
 }
 
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Level::Up => "up",
+            Level::Down => "down",
+        })
+    }
+}
+
+impl fmt::Display for MediaKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            MediaKey::PlayPause => "play-pause",
+            MediaKey::Next => "next",
+            MediaKey::Prev => "prev",
+            MediaKey::Stop => "stop",
+        })
+    }
+}
+
+impl fmt::Display for Shot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Shot::Screen => "screen",
+            Shot::Region => "region",
+            Shot::Window => "window",
+        })
+    }
+}
+
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -505,6 +668,16 @@ impl fmt::Display for Action {
             Action::Hint => f.write_str("hint"),
             Action::FocusLast => f.write_str("focus-last"),
             Action::Launch => f.write_str("launch"),
+            Action::Close => f.write_str("close"),
+            Action::Volume(level) => write!(f, "volume {level}"),
+            Action::Mute => f.write_str("mute"),
+            Action::MicMute => f.write_str("mic-mute"),
+            Action::Media(key) => write!(f, "media {key}"),
+            Action::Brightness(level) => write!(f, "brightness {level}"),
+            Action::Screenshot(shot) => write!(f, "screenshot {shot}"),
+            Action::Lock => f.write_str("lock"),
+            Action::PowerMenu => f.write_str("power-menu"),
+            Action::TaskManager => f.write_str("task-manager"),
             Action::ToggleScratchpad(n) => write!(f, "toggle-scratchpad {n}"),
             Action::TogglePrivacy => f.write_str("toggle-privacy"),
             Action::OpenEditor => f.write_str("open-editor"),
@@ -547,6 +720,23 @@ mod tests {
             "hint",
             "focus-last",
             "launch",
+            "close",
+            "volume up",
+            "volume down",
+            "mute",
+            "mic-mute",
+            "media play-pause",
+            "media next",
+            "media prev",
+            "media stop",
+            "brightness up",
+            "brightness down",
+            "screenshot screen",
+            "screenshot region",
+            "screenshot window",
+            "lock",
+            "power-menu",
+            "task-manager",
             "toggle-scratchpad 2",
             "toggle-privacy",
             "open-shortcuts",
@@ -643,5 +833,22 @@ mod tests {
         assert!("toggle-float now".parse::<Action>().is_err());
         assert!("move-to-zone 0".parse::<Action>().is_err());
         assert!("move-to-zone 3 4".parse::<Action>().is_err());
+        assert!("volume".parse::<Action>().is_err());
+        assert!("volume loud".parse::<Action>().is_err());
+        assert!("media rewind".parse::<Action>().is_err());
+        assert!("screenshot".parse::<Action>().is_err());
+        assert!("close now".parse::<Action>().is_err());
+    }
+
+    #[test]
+    fn accepts_other_names_for_arguments() {
+        assert_eq!(
+            "media pause".parse::<Action>(),
+            Ok(Action::Media(MediaKey::PlayPause))
+        );
+        assert_eq!(
+            "screenshot area".parse::<Action>(),
+            Ok(Action::Screenshot(Shot::Region))
+        );
     }
 }

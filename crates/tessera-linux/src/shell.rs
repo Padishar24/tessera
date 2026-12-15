@@ -80,6 +80,43 @@ pub(crate) fn launch(file: &Path) -> anyhow::Result<()> {
     spawn(&mut command).with_context(|| format!("{program} could not be started"))
 }
 
+/// System monitors with a window of their own, in the order they are looked
+/// for: the desktops' own first, then those that run anywhere.
+const TASK_MANAGERS: [&str; 9] = [
+    "gnome-system-monitor",
+    "plasma-systemmonitor",
+    "ksysguard",
+    "xfce4-taskmanager",
+    "mate-system-monitor",
+    "lxtask",
+    "missioncenter",
+    "io.missioncenter.MissionCenter",
+    "observatory",
+];
+/// Shown in a terminal when none of [`TASK_MANAGERS`] is installed.
+const TERMINAL_MONITORS: [&str; 3] = ["btop", "htop", "top"];
+
+/// Opens a program that shows what runs, like the Task Manager on Windows
+/// (Ctrl+Shift+Escape): the first system monitor installed, else `btop`,
+/// `htop` or `top` in a terminal.
+pub fn open_task_manager() -> anyhow::Result<()> {
+    if let Some(program) = TASK_MANAGERS.iter().find_map(|p| apps::find_program(p)) {
+        return spawn(&mut Command::new(program));
+    }
+    let monitor = TERMINAL_MONITORS
+        .iter()
+        .find_map(|p| apps::find_program(p))
+        .context("no system monitor installed (e.g. gnome-system-monitor or htop)")?;
+    let variable = std::env::var("TERMINAL").ok();
+    let mut argv = apps::terminal(variable.as_deref(), |program| {
+        apps::find_program(program).is_some()
+    })
+    .context("no terminal found to run it in (set $TERMINAL)")?;
+    argv.push(monitor.to_string_lossy().into_owned());
+    let (program, arguments) = argv.split_first().context("nothing to run")?;
+    spawn(Command::new(program).args(arguments))
+}
+
 /// Runs a program with parameters as one command line for the shell, like
 /// `ShellExecute` with its parameter string.
 pub fn run(program: &str, parameters: &str) -> anyhow::Result<()> {
