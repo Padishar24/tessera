@@ -728,6 +728,19 @@ impl Workspace {
         Some(index)
     }
 
+    /// After the program of window `id` changed its minimum size (in the
+    /// [`Fit`] given with [`set_fit`](Self::set_fit)): its zone gives it the
+    /// room it requires now (see [`repair`](Self::repair)). `false` if it is
+    /// in no zone. Under Wayland programs say so after their window is
+    /// tiled.
+    pub fn refit_window(&mut self, id: WindowId) -> bool {
+        let Some(index) = self.zone_of(id) else {
+            return false;
+        };
+        self.repair(index);
+        true
+    }
+
     /// Gives the windows of zone `index` the room their programs require
     /// (see [`Tree::repair`]) - not while windows are taken out of the zone:
     /// they would not find their place when they return.
@@ -1423,6 +1436,40 @@ mod tests {
             assert!(p.rect.height >= fit.tile.height / 2, "sliver: {p:?}");
         }
         assert_eq!(ws.zones()[0].tree.windows().len(), 3);
+    }
+
+    /// A minimum size that comes after the window was tiled gets its room.
+    #[test]
+    fn a_later_minimum_size_gets_its_room() {
+        let mut ws = Workspace::new("single", &[Rect::new(0, 0, 1920, 1040)], 10);
+        ws.set_fit(Fit {
+            tile: MinSize::new(100, 100),
+            ..Fit::default()
+        });
+        for (id, focus) in [(1, None), (2, Some(1))] {
+            ws.insert(id, Some(0), focus);
+        }
+        let width = |ws: &Workspace, id| {
+            ws.placements()
+                .into_iter()
+                .find(|p| p.id == id)
+                .map(|p| p.rect.width)
+        };
+        assert!(width(&ws, 1).unwrap() < 1000, "{:?}", ws.placements());
+        ws.set_fit(Fit {
+            tile: MinSize::new(100, 100),
+            windows: HashMap::from([(1, MinSize::new(1147, 600))]),
+            ..Fit::default()
+        });
+        assert!(ws.refit_window(1));
+        assert!(width(&ws, 1).unwrap() >= 1147, "{:?}", ws.placements());
+        let placements = ws.placements();
+        let (a, b) = (placements[0].rect, placements[1].rect);
+        assert!(
+            a.x + a.width <= b.x || b.x + b.width <= a.x,
+            "overlap: {placements:?}"
+        );
+        assert!(!ws.refit_window(7));
     }
 
     /// A sliver that the move itself leaves (no program minimum involved)

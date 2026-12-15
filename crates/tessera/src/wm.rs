@@ -1318,6 +1318,13 @@ impl Wm {
                     && !tracked.minimized
                     && let Some(key) = self.workspace_of(window)
                 {
+                    // The tile grows to the new minimum, its neighbours
+                    // give way.
+                    let fit = self.fit_for(&key.0);
+                    if let Some(ws) = self.workspaces.get_mut(&key) {
+                        ws.set_fit(fit);
+                        ws.refit_window(window.id());
+                    }
                     self.apply(&key);
                     return;
                 }
