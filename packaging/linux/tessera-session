@@ -8,6 +8,11 @@
 
 PREFIX=@PREFIX@
 export PATH="$PREFIX/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+# river needs the libraries it was built with, the programs of the session
+# must not get them: an app would load river's libxkbcommon next to the
+# system's libxkbcommon-x11 and crash. The init file puts the value from
+# before back (see packaging/linux/river-init).
+export TESSERA_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
 export LD_LIBRARY_PATH="$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export XDG_CURRENT_DESKTOP=river
 export XDG_SESSION_DESKTOP=river

@@ -5,6 +5,19 @@
 # Example installed by packaging/linux/build-river.sh --session; change it to
 # your liking.
 
+# river's own libraries (LD_LIBRARY_PATH from tessera-session) are for river
+# only: apps started with them can crash (river's libxkbcommon next to the
+# system's libxkbcommon-x11). Everything started from here gets the value from
+# before the session.
+if [ -n "${TESSERA_LD_LIBRARY_PATH+set}" ]; then
+    if [ -n "$TESSERA_LD_LIBRARY_PATH" ]; then
+        export LD_LIBRARY_PATH="$TESSERA_LD_LIBRARY_PATH"
+    else
+        unset LD_LIBRARY_PATH
+    fi
+    unset TESSERA_LD_LIBRARY_PATH
+fi
+
 # The look of COSMIC: its settings (GTK theme, icons, font, dark mode, cursor)
 # are in a dconf database of their own, which cosmic-settings-daemon keeps up
 # to date; without it, apps here would read older ones or none.
