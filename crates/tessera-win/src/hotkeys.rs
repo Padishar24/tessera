@@ -9,6 +9,10 @@
 //! For window hints the hook can also capture the keyboard for a moment:
 //! every key press then goes to the daemon instead of the focused window
 //! (see [`Hotkeys::set_capture`]).
+//!
+//! A `switch-window` shortcut runs as long as its modifiers are held: when
+//! one of them (other than Shift) goes up, the hook reports
+//! [`HookEvent::Released`].
 
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -52,6 +56,9 @@ pub enum HookEvent {
     /// A key pressed during a capture. `Escape` ends the capture in the
     /// hook right away.
     Key { vk: u16, mods: Modifiers },
+    /// The modifiers of the last [`Action::SwitchWindow`] shortcut were let
+    /// go: switch to the window chosen.
+    Released,
 }
 
 type Callback = Box<dyn Fn(HookEvent) + Send>;
@@ -66,6 +73,8 @@ struct Shared {
     /// A key mode is active: keys without Win, Ctrl or Alt that it does not
     /// bind are swallowed, so that they do not type into the window.
     in_mode: bool,
+    /// A `switch-window` shortcut runs until one of these modifiers goes up.
+    hold: Modifiers,
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
@@ -85,6 +94,7 @@ impl Hotkeys {
             swallowed: HashSet::new(),
             capture_until: None,
             in_mode: false,
+            hold: Modifiers::NONE,
         });
 
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -272,13 +282,17 @@ fn before(deadline: u32) -> bool {
 
 /// `true` = swallow the key.
 fn handle(message: u32, vk: u16) -> bool {
-    if is_modifier(vk) {
-        return false;
-    }
     let mut guard = lock();
     let Some(shared) = guard.as_mut() else {
         return false;
     };
+    if is_modifier(vk) {
+        if matches!(message, WM_KEYUP | WM_SYSKEYUP) && shared.hold.intersects(modifier_of(vk)) {
+            shared.hold = Modifiers::NONE;
+            (shared.on_event)(HookEvent::Released);
+        }
+        return false;
+    }
     match message {
         WM_KEYUP | WM_SYSKEYUP => shared.swallowed.remove(&vk),
         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -322,7 +336,7 @@ fn handle(message: u32, vk: u16) -> bool {
             // goes back and forth, `exec` starts a program, `promote` swaps
             // back and forth, `close` would close one window after the
             // other: holding the key must not repeat that. The volume and
-            // brightness keys do repeat.
+            // brightness keys do repeat, as do `switch-window` and focus.
             if !shared.swallowed.insert(vk)
                 && matches!(
                     action,
@@ -347,9 +361,36 @@ fn handle(message: u32, vk: u16) -> bool {
                 shared.capture_until = Some(capture_deadline());
             }
             (shared.on_event)(HookEvent::Action(action));
+            if let Action::SwitchWindow(_) = action {
+                // Shift only turns the direction round.
+                shared.hold = [Modifiers::WIN, Modifiers::CTRL, Modifiers::ALT]
+                    .into_iter()
+                    .filter(|m| mods.contains(*m))
+                    .fold(Modifiers::NONE, Modifiers::union);
+                if shared.hold.is_empty() {
+                    // Nothing to let go of: switch at once.
+                    (shared.on_event)(HookEvent::Released);
+                }
+            }
             true
         }
         _ => false,
+    }
+}
+
+/// The modifier a modifier key stands for.
+fn modifier_of(vk: u16) -> Modifiers {
+    let is = |keys: &[VIRTUAL_KEY]| keys.iter().any(|k| k.0 == vk);
+    if is(&[VK_LWIN, VK_RWIN]) {
+        Modifiers::WIN
+    } else if is(&[VK_CONTROL, VK_LCONTROL, VK_RCONTROL]) {
+        Modifiers::CTRL
+    } else if is(&[VK_MENU, VK_LMENU, VK_RMENU]) {
+        Modifiers::ALT
+    } else if is(&[VK_SHIFT, VK_LSHIFT, VK_RSHIFT]) {
+        Modifiers::SHIFT
+    } else {
+        Modifiers::NONE
     }
 }
 

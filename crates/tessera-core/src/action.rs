@@ -108,6 +108,11 @@ pub enum Action {
     /// Search the apps of the Start menu and the open windows: start an
     /// app, or switch to it or to a window.
     Launch,
+    /// The windows in the order they were used, the one used before
+    /// selected (`prev`: the one used longest ago); pressed again while the
+    /// modifiers are held, the next one; letting go of them switches there.
+    /// Alt+Tab on Linux.
+    SwitchWindow(Cycle),
     /// Asks the focused window to close, like its close button.
     Close,
     /// Show or hide a scratchpad, 1-based position in `[[scratchpads]]`.
@@ -224,6 +229,7 @@ impl Action {
             | Action::Hint
             | Action::FocusLast
             | Action::Launch
+            | Action::SwitchWindow(_)
             | Action::Close => Group::FocusAndMove,
             Action::MoveToZone(_) | Action::ToggleFloat | Action::TogglePause => Group::Zones,
             Action::ToggleStack
@@ -299,6 +305,10 @@ impl Action {
             Action::Hint => "Window hints (letters on every window)".into(),
             Action::FocusLast => "Focus the window used before (back and forth)".into(),
             Action::Launch => "App launcher (start an app or switch to a window)".into(),
+            Action::SwitchWindow(Cycle::Next) => {
+                "Switch windows (hold the modifiers, let go to switch)".into()
+            }
+            Action::SwitchWindow(Cycle::Prev) => "Switch windows, the other way round".into(),
             Action::Close => "Close the window".into(),
             Action::ToggleScratchpad(n) => format!("Scratchpad {n}"),
             Action::TogglePrivacy => "Hide or show the private windows".into(),
@@ -346,7 +356,11 @@ impl Action {
         all.push(Action::Hint);
         all.push(Action::FocusLast);
         all.push(Action::Launch);
-        all.push(Action::Close);
+        all.extend([
+            Action::SwitchWindow(Cycle::Next),
+            Action::SwitchWindow(Cycle::Prev),
+            Action::Close,
+        ]);
         all.extend(numbers.clone().map(Action::MoveToZone));
         all.extend([Action::ToggleFloat, Action::TogglePause]);
         all.extend([
@@ -537,6 +551,7 @@ impl FromStr for Action {
             "hint" => none(Action::Hint),
             "focus-last" => none(Action::FocusLast),
             "launch" => none(Action::Launch),
+            "switch-window" => Ok(Action::SwitchWindow(cycle()?)),
             "close" => none(Action::Close),
             "volume" => Ok(Action::Volume(level()?)),
             "mute" => none(Action::Mute),
@@ -668,6 +683,7 @@ impl fmt::Display for Action {
             Action::Hint => f.write_str("hint"),
             Action::FocusLast => f.write_str("focus-last"),
             Action::Launch => f.write_str("launch"),
+            Action::SwitchWindow(c) => write!(f, "switch-window {c}"),
             Action::Close => f.write_str("close"),
             Action::Volume(level) => write!(f, "volume {level}"),
             Action::Mute => f.write_str("mute"),
@@ -720,6 +736,8 @@ mod tests {
             "hint",
             "focus-last",
             "launch",
+            "switch-window next",
+            "switch-window prev",
             "close",
             "volume up",
             "volume down",
@@ -845,6 +863,10 @@ mod tests {
         assert_eq!(
             "media pause".parse::<Action>(),
             Ok(Action::Media(MediaKey::PlayPause))
+        );
+        assert_eq!(
+            "switch-window previous".parse::<Action>(),
+            Ok(Action::SwitchWindow(Cycle::Prev))
         );
         assert_eq!(
             "screenshot area".parse::<Action>(),

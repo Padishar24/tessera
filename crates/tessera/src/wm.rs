@@ -54,6 +54,7 @@ use tessera_core::workspace::{
 mod launcher;
 mod modules;
 mod summary;
+mod switcher;
 
 use modules::KeyCommand;
 
@@ -119,6 +120,9 @@ const SPACE_TIMER: usize = 13;
 /// How long minimize and restore events of windows count as the result of
 /// switching workspaces (see [`Tracked::space_change`]).
 const SPACE_SETTLE: Duration = Duration::from_millis(1500);
+/// Timer: the window switcher's list appears (the modifiers are still
+/// held).
+const SWITCHER_TIMER: usize = 14;
 const SPACE_SETTLE_MS: u32 = 1600;
 /// A monitor setup is remembered once it has lasted this long: when the
 /// monitors of a dock come or go one after the other, the setups in between
@@ -587,6 +591,7 @@ pub struct Wm {
     /// Shows the reading of the indicator of `hover`.
     tooltip: Tooltip,
     launcher: launcher::Launcher,
+    switcher: switcher::Switcher,
 }
 
 /// What of a task bar the pointer rests on, see [`Wm::on_taskbar_hover`].
@@ -679,6 +684,7 @@ impl Wm {
             tooltip: Tooltip::new(),
             bar_drag: None,
             launcher: launcher::Launcher::default(),
+            switcher: switcher::Switcher::default(),
         };
         wm.sync_scratchpads();
         wm.refresh_monitors();
@@ -2302,6 +2308,7 @@ impl Wm {
             DRIFT_TIMER => self.correct_drift(),
             HINT_TIMER => self.end_hints(),
             LAUNCHER_TIMER => self.slide_launcher(),
+            SWITCHER_TIMER => self.show_switcher(),
             CLOCK_TIMER => {
                 self.arm_clock();
                 self.taskbars_dirty = true;
@@ -3813,7 +3820,11 @@ impl Wm {
             Action::MoveToDesktop(n) => self.move_to_desktop(usize::from(n) - 1),
             Action::Hint => self.start_hints(),
             Action::FocusLast => self.focus_last(),
-            Action::Launch => self.toggle_launcher(),
+            Action::Launch => {
+                self.cancel_switch();
+                self.toggle_launcher()
+            }
+            Action::SwitchWindow(cycle) => self.switch_window(cycle),
             Action::Close => {
                 let window = position::foreground().ok_or("no window has the focus")?;
                 position::close(window);

@@ -86,6 +86,9 @@ pub struct View<'a> {
     /// Shown instead of rows when there are none, e.g. "No app found".
     pub empty: &'a str,
     pub selected: usize,
+    /// The rows show their shortcut (`Ctrl+1` …); the window switcher's
+    /// do not.
+    pub numbered: bool,
     pub background: Color,
     pub highlight: Color,
 }
@@ -213,7 +216,7 @@ impl LauncherWindow {
                     p.text(row.title, title, &formats.title, WHITE, 1.0)?;
                     p.text(row.detail, detail, &formats.detail, WHITE, 0.6)?;
                 }
-                if i < 9 {
+                if view.numbered && i < 9 {
                     let shortcut = Rect::new(
                         shortcut_left,
                         line.y,

@@ -19,6 +19,10 @@
 //! the callback of [`Hotkeys::start`] runs there and passes the event on to
 //! the daemon like the Windows hook does from its thread.
 //!
+//! A `switch-window` shortcut (Alt+Tab) runs as long as its modifiers are
+//! held: once one of them (other than Shift) is let go, river's
+//! `modifiers_update` ends it with [`HookEvent::Released`].
+//!
 //! # Key modes
 //!
 //! As on Windows, a key mode swallows the keys without Super, Ctrl or Alt
@@ -40,18 +44,28 @@ use crate::river::{self, BindingId, EatKeys, KeyEvent};
 /// end it (hangs, misses the end).
 const CAPTURE_TIME: Duration = Duration::from_secs(10);
 
+/// The modifiers whose release ends a `switch-window` shortcut: Shift only
+/// turns the direction round.
+const HOLD_MODIFIERS: u32 = modifier::CTRL | modifier::MOD1 | modifier::MOD4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookEvent {
     /// A shortcut was pressed.
     Action(Action),
     /// A key pressed while capturing (window hints).
     Key { vk: u16, mods: Modifiers },
+    /// The modifiers of the last [`Action::SwitchWindow`] shortcut were let
+    /// go: switch to the window chosen.
+    Released,
 }
 
 struct State {
     on_event: Box<dyn Fn(HookEvent) + Send>,
-    /// The shortcuts' bindings.
-    actions: HashMap<BindingId, Action>,
+    /// The shortcuts' bindings, with their river modifier masks.
+    actions: HashMap<BindingId, (Action, u32)>,
+    /// A `switch-window` shortcut runs until one of these modifiers is let
+    /// go; its binding, whose key may still repeat.
+    hold: Option<(u32, BindingId)>,
     /// The capture bindings with the keysym and modifier mask they stand for.
     capture_keys: HashMap<BindingId, (u32, u32)>,
     /// Until when a capture runs.
@@ -85,6 +99,7 @@ impl Hotkeys {
             capture_keys,
             capture_until: None,
             in_mode: false,
+            hold: None,
         }));
         river::on_key(on_key);
         Ok(Self(()))
@@ -131,7 +146,7 @@ impl Hotkeys {
                     if !enabled {
                         river::set_key_enabled(id, false);
                     }
-                    state.actions.insert(id, *action);
+                    state.actions.insert(id, (*action, mask));
                 }
             }
         });
@@ -192,7 +207,18 @@ fn on_key(key: KeyEvent) {
         let (id, repeated) = match key {
             KeyEvent::Pressed(id) => (id, false),
             KeyEvent::Repeated(id) => (id, true),
-            KeyEvent::Released(_) | KeyEvent::StopRepeat(_) | KeyEvent::Modifiers(_) => return,
+            KeyEvent::Released(_) | KeyEvent::StopRepeat(_) => return,
+            KeyEvent::Modifiers(held) => {
+                if let Some((hold, id)) = state.hold
+                    && held & hold != hold
+                {
+                    state.hold = None;
+                    // Tab still held must not start the switcher again.
+                    river::stop_binding_repeat(id);
+                    (state.on_event)(HookEvent::Released);
+                }
+                return;
+            }
             KeyEvent::Eaten => {
                 // A capture that ran out stops eating keys with the next
                 // one, even if the daemon never ended it.
@@ -222,7 +248,7 @@ fn on_key(key: KeyEvent) {
             if let Some((vk, mods)) = keysym::capture_key(keysym, mask) {
                 (state.on_event)(HookEvent::Key { vk, mods });
             }
-        } else if let Some(&action) = state.actions.get(&id) {
+        } else if let Some(&(action, mask)) = state.actions.get(&id) {
             if repeated {
                 (state.on_event)(HookEvent::Action(action));
                 return;
@@ -234,11 +260,22 @@ fn on_key(key: KeyEvent) {
             }
             (state.on_event)(HookEvent::Action(action));
             // river does not repeat a held binding's key; it repeats here
-            // for steps that add up (volume, brightness), not for what
-            // would happen again and again (closing windows, screenshots,
-            // the launcher).
-            if let Action::Volume(_) | Action::Brightness(_) = action {
-                river::repeat_binding(id);
+            // for steps that add up (volume, brightness, the switcher's
+            // selection), not for what would happen again and again
+            // (closing windows, screenshots, the launcher).
+            match action {
+                Action::SwitchWindow(_) => {
+                    let hold = mask & HOLD_MODIFIERS;
+                    if hold == 0 {
+                        // Nothing to let go of: switch at once.
+                        (state.on_event)(HookEvent::Released);
+                    } else {
+                        state.hold = Some((hold, id));
+                        river::repeat_binding(id);
+                    }
+                }
+                Action::Volume(_) | Action::Brightness(_) => river::repeat_binding(id),
+                _ => {}
             }
         }
     });

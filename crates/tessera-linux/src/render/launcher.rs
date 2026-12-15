@@ -120,7 +120,7 @@ pub fn draw_launcher(view: &View) -> LauncherFrame {
             canvas.text(row.title, title, &title_format, WHITE, 1.0);
             canvas.text(row.detail, detail, &detail_format, WHITE, 0.6);
         }
-        if i < 9 {
+        if view.numbered && i < 9 {
             let shortcut = Rect::new(
                 shortcut_left,
                 line.y,
@@ -245,6 +245,7 @@ pub(crate) mod tests {
             rows,
             empty: "No app found",
             selected: 1,
+            numbered: true,
             background: BACKGROUND,
             highlight: HIGHLIGHT,
         }

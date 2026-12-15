@@ -85,6 +85,9 @@ pub struct View<'a> {
     /// Shown instead of rows when there are none, e.g. "No app found".
     pub empty: &'a str,
     pub selected: usize,
+    /// The rows show their shortcut (`Ctrl+1` …); the window switcher's
+    /// do not.
+    pub numbered: bool,
     pub background: Color,
     pub highlight: Color,
 }

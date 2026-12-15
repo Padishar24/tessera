@@ -76,6 +76,8 @@ const SCENES_HEADER: &str = "\
 enum AppEvent {
     Menu(String),
     Hotkey(Action),
+    /// The modifiers of a `switch-window` shortcut were let go.
+    SwitchReleased,
     /// Key pressed while window hints capture the keyboard.
     HintKey(u16, Modifiers),
     Ipc(Request, Sender<Response>),
@@ -188,6 +190,7 @@ pub fn run(config_override: Option<PathBuf>) -> anyhow::Result<()> {
         let _ = hotkey_tx.send(match event {
             HookEvent::Action(action) => AppEvent::Hotkey(action),
             HookEvent::Key { vk, mods } => AppEvent::HintKey(vk, mods),
+            HookEvent::Released => AppEvent::SwitchReleased,
         });
         waker.wake();
     })?;
@@ -340,6 +343,11 @@ impl Daemon {
                         self.hotkeys.set_capture(self.capturing);
                     }
                 }
+                AppEvent::SwitchReleased => {
+                    let before = position::foreground();
+                    self.wm.end_switch();
+                    self.cursor_follows(before);
+                }
                 AppEvent::HintKey(vk, mods) => {
                     let before = position::foreground();
                     self.wm.on_hint_key(vk, mods);
@@ -399,6 +407,11 @@ impl Daemon {
                     if self.wm.taskbars_displaced(restarted) {
                         self.timers.set(TASKBAR_TIMER, TASKBAR_DELAY_MS);
                     }
+                }
+                // The switcher draws with the launcher's window; the two are
+                // never open at once.
+                Event::Launcher(input) if self.wm.switcher_active() => {
+                    self.wm.on_switcher_input(input);
                 }
                 Event::Launcher(input) => self.wm.on_launcher_input(input),
             }
@@ -727,7 +740,14 @@ impl Daemon {
                 let result = action
                     .parse::<Action>()
                     .map_err(|e| e.to_string())
-                    .and_then(|action| self.run_action(action));
+                    .and_then(|action| {
+                        self.run_action(action)?;
+                        // No modifiers to let go of: switch at once.
+                        if let Action::SwitchWindow(_) = action {
+                            self.wm.end_switch();
+                        }
+                        Ok(())
+                    });
                 self.cursor_follows(before);
                 result
             }

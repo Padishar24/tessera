@@ -835,6 +835,7 @@ impl Wm {
             rows: &rows,
             empty,
             selected: session.selected,
+            numbered: true,
             background: appearance.zone_color,
             highlight: appearance.zone_highlight_color,
         };
@@ -1119,7 +1120,7 @@ fn start_command(line: &str) -> Result<Option<String>, String> {
 
 /// What a window without an app is found by: its program's file name
 /// without `.exe`, e.g. `mmc`.
-fn program_name(exe: &str) -> String {
+pub(super) fn program_name(exe: &str) -> String {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
     // `get` and not slicing: four bytes from the end may lie inside a
     // character of a non-ASCII name.
