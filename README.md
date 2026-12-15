@@ -110,11 +110,23 @@ Windows without a title bar can be dragged with Super held (Super+drag moves, li
 title bar, so swapping and the zone key work the same; Super+right-drag resizes from the nearest
 edges).
 
+river has no keys of its own, so Tessera binds the ones every desktop has (`desktop_keys = true`
+under `[general]`, also in the settings window; each only if you have not bound the key to
+something else): Alt+Tab and Alt+Shift+Tab switch windows (hold Alt and press Tab again for the
+next one, let go to switch), Alt+F4 closes the window, Super+L locks the screen, Ctrl+Alt+Delete
+opens the power menu, Ctrl+Shift+Escape a system monitor, Ctrl+Escape the launcher and Super+E the
+file manager. Print takes a screenshot of the screen, Shift+Print or Super+Shift+S of an area,
+Alt+Print of the window, saved in `~/Pictures/Screenshots` and copied to the clipboard (needs
+`sudo apt install grim slurp`; `wl-clipboard` for the clipboard). The volume, microphone, media and
+brightness keys work too (brightness through logind, or `brightnessctl`). See
+[System keys](#sound-screen-and-system-keys) for the actions behind them.
+
 Status: zones, layouts, tiling, focus and moving, workspaces, rules, key bindings and key modes,
 dragging (with the zone overlay), the launcher, window hints, tab bars, the task bar with its menus
 and indicators (volume over PulseAudio/PipeWire, network over NetworkManager, media over MPRIS)
-and its system tray, the tray icon, the power menu (logind), the zone editor and the settings and shortcuts windows
-work under river. Not yet: window previews over the task bar, windows asking for attention.
+and its system tray, the tray icon, the power menu (logind), the desktop keys (window switcher,
+screenshots, volume, media and brightness keys), the zone editor and the settings and shortcuts
+windows work under river. Not yet: window previews over the task bar, windows asking for attention.
 Not possible or not planned on Linux: Windows virtual desktops (Tessera's workspaces take their
 place; river 0.5 has no workspace protocol for bars), File Explorer tabs, Miracast screens,
 "Start with Windows" (river's init file starts Tessera).
@@ -396,6 +408,33 @@ Write the value in single quotes if the command line has quotes or backslashes: 
 as it is then. The shortcuts window lists these under *Commands*, where they can be given
 other keys or removed; new ones go into `config.toml`. `tesserac msg` runs them too, with the
 whole action as one argument: `tesserac msg 'exec notepad.exe %APPDATA%\Tessera\config.toml'`.
+
+### Sound, screen and system keys
+
+These actions work as shortcuts and with `tesserac msg`:
+
+| Action | Effect |
+|---|---|
+| `switch-window next` / `prev` | Window switcher: the windows of the desktop in the order you used them, the previous one selected; the shortcut again (with its modifiers still held) selects the next, letting go switches. A short press goes back and forth between two windows |
+| `close` | Close the focused window, like its close button |
+| `volume up` / `down`, `mute`, `mic-mute` | Volume of the default playback device in steps of 5 %, mute it, mute the microphone |
+| `media play-pause` / `next` / `prev` / `stop` | Control the player that plays (the one the task bar's media module shows) |
+| `brightness up` / `down` | Brightness of the built-in screen in steps of 5 % (Linux; Windows does this itself) |
+| `screenshot screen` / `region` / `window` | Screenshot of every monitor, of an area picked with the mouse, of the focused window (on Windows: the Snipping Tool) |
+| `lock` | Lock the screen |
+| `power-menu` | The task bar's power menu (needs a task bar) |
+| `task-manager` | The Task Manager, or a system monitor on Linux |
+
+Keys without letters may be bound without a modifier: `print`, `volumeup`, `volumedown`,
+`volumemute`, `micmute`, `mediaplay`, `medianext`, `mediaprev`, `mediastop`, `brightnessup` and
+`brightnessdown`. On Windows, Windows handles these keys itself, so binding them is rarely
+needed; under river, `desktop_keys` binds them (see [Linux](#linux-river)).
+
+```toml
+[keybindings]
+"win+alt+m" = "mute"
+"shift+volumeup" = "media next"
+```
 
 ### Key modes
 
