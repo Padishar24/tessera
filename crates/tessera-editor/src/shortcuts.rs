@@ -481,6 +481,9 @@ impl ShortcutsApp {
                         Source::Workspaces { .. } => {
                             ui.weak("(from workspaces)");
                         }
+                        Source::DesktopKeys => {
+                            ui.weak("(desktop key)");
+                        }
                         Source::Keybindings(_) => {}
                     }
                     if !key_exists(binding.combo.key) {

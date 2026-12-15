@@ -25,8 +25,9 @@ pub fn bind(
         && Some(&other.source) != replace
     {
         match &other.source {
-            // A [keybindings] entry for win+e takes precedence anyway.
-            Source::ExplorerTabs => {}
+            // A [keybindings] entry for win+e takes precedence anyway, and
+            // one for a desktop key too.
+            Source::ExplorerTabs | Source::DesktopKeys => {}
             // So it does over a key that workspaces take, once the entry
             // they override is gone.
             Source::Workspaces { replaces } => {
@@ -52,7 +53,7 @@ pub fn bind(
         Some(Source::Scratchpad(i)) => {
             scratchpad(&mut doc, *i)?["key"] = value(canonical);
         }
-        Some(Source::ExplorerTabs | Source::Workspaces { .. }) | None => {
+        Some(Source::ExplorerTabs | Source::Workspaces { .. } | Source::DesktopKeys) | None => {
             // The first shortcut of a scratchpad goes into its own entry.
             let free_scratchpad = match action {
                 Action::ToggleScratchpad(n) => scratchpad(&mut doc, usize::from(n) - 1)
@@ -226,6 +227,10 @@ fn remove(doc: &mut DocumentMut, source: &Source) -> anyhow::Result<()> {
         Source::Workspaces { .. } => bail!(
             "This shortcut comes with workspaces (general.workspaces). Bind the key to another \
              action to free it."
+        ),
+        Source::DesktopKeys => bail!(
+            "This is one of the usual desktop keys (general.desktop_keys). Bind the key to \
+             another action to free it, or turn the desktop keys off in the settings."
         ),
         Source::ExplorerTabs => {
             let general = doc

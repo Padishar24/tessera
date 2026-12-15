@@ -7,7 +7,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::action::{Action, DEFAULT_KEY_MODE, Direction};
+use crate::action::{Action, Cycle, DEFAULT_KEY_MODE, Direction, Level, MediaKey, Shot};
 use crate::geometry::{Rect, scale_px};
 use crate::keys::KeyCombo;
 use crate::layout::{DEFAULT_LAYOUTS, Layouts};
@@ -76,6 +76,11 @@ pub struct General {
     /// After a shortcut moved the focus to a window on another monitor, the
     /// mouse pointer goes to the middle of that window.
     pub cursor_follows_focus: bool,
+    /// The keys every desktop has (Alt+Tab, Alt+F4, Super+L, Print, the
+    /// volume, media and brightness keys, see [`desktop_keys`]) where they
+    /// are not bound to something else. Only where nothing else provides
+    /// them, see [`DESKTOP_KEYS_APPLY`].
+    pub desktop_keys: bool,
 }
 
 impl Default for General {
@@ -92,6 +97,7 @@ impl Default for General {
             min_tile_width: 400,
             min_tile_height: 300,
             cursor_follows_focus: false,
+            desktop_keys: true,
         }
     }
 }
@@ -748,6 +754,14 @@ impl LoadedConfig {
             }
         }
 
+        if config.general.desktop_keys && DESKTOP_KEYS_APPLY {
+            for (combo, action) in desktop_keys() {
+                bindings
+                    .entry(combo)
+                    .or_insert_with(|| (combo.to_string(), action));
+            }
+        }
+
         let key_modes = key_modes(&config.key_modes, &mut errors, &mut warnings);
         // A shortcut to a key mode that does not exist would do nothing.
         bindings.retain(|_, (text, action)| match action {
@@ -904,6 +918,42 @@ pub fn workspace_keys(bound: impl Fn(KeyCombo) -> Option<Action>) -> Vec<(KeyCom
     keys
 }
 
+/// Whether `general.desktop_keys` binds anything here: on Windows, Windows
+/// itself handles these keys; under river nothing does.
+pub const DESKTOP_KEYS_APPLY: bool = !cfg!(windows);
+
+/// The keys every desktop has, with what they do (`general.desktop_keys`);
+/// each only where it is not bound to something else.
+pub fn desktop_keys() -> Vec<(KeyCombo, Action)> {
+    [
+        ("alt+tab", Action::SwitchWindow(Cycle::Next)),
+        ("alt+shift+tab", Action::SwitchWindow(Cycle::Prev)),
+        ("alt+f4", Action::Close),
+        ("win+l", Action::Lock),
+        ("ctrl+alt+delete", Action::PowerMenu),
+        ("ctrl+shift+escape", Action::TaskManager),
+        ("ctrl+escape", Action::Launch),
+        ("win+e", Action::OpenExplorer),
+        ("print", Action::Screenshot(Shot::Screen)),
+        ("shift+print", Action::Screenshot(Shot::Region)),
+        ("win+shift+s", Action::Screenshot(Shot::Region)),
+        ("alt+print", Action::Screenshot(Shot::Window)),
+        ("volumeup", Action::Volume(Level::Up)),
+        ("volumedown", Action::Volume(Level::Down)),
+        ("volumemute", Action::Mute),
+        ("micmute", Action::MicMute),
+        ("mediaplay", Action::Media(MediaKey::PlayPause)),
+        ("medianext", Action::Media(MediaKey::Next)),
+        ("mediaprev", Action::Media(MediaKey::Prev)),
+        ("mediastop", Action::Media(MediaKey::Stop)),
+        ("brightnessup", Action::Brightness(Level::Up)),
+        ("brightnessdown", Action::Brightness(Level::Down)),
+    ]
+    .into_iter()
+    .map(|(text, action)| (text.parse().expect("valid key combination"), action))
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,7 +1044,7 @@ mod tests {
                 .find(|(combo, _)| *combo == win_e)
                 .map(|(_, action)| *action)
         };
-        assert_eq!(action_for(""), None);
+        assert_eq!(action_for("[general]\ndesktop_keys = false"), None);
         assert_eq!(
             action_for("[general]\nexplorer_tabs = true"),
             Some(Action::OpenExplorer)
@@ -1005,9 +1055,51 @@ mod tests {
         );
     }
 
+    /// Under river the usual desktop keys work unless turned off; a key
+    /// bound to something else keeps that. Windows handles them itself.
+    #[test]
+    fn desktop_keys_fill_the_free_keys() {
+        let combo = |text: &str| text.parse::<KeyCombo>().unwrap();
+        let action_for = |text: &str, key: &str| {
+            let loaded = LoadedConfig::parse(text).unwrap();
+            loaded
+                .bindings
+                .iter()
+                .find(|(c, _)| *c == combo(key))
+                .map(|(_, action)| *action)
+        };
+        let on = |action| DESKTOP_KEYS_APPLY.then_some(action);
+        assert_eq!(
+            action_for("", "alt+tab"),
+            on(Action::SwitchWindow(Cycle::Next))
+        );
+        assert_eq!(action_for("", "volumeup"), on(Action::Volume(Level::Up)));
+        assert_eq!(
+            action_for("", "print"),
+            on(Action::Screenshot(Shot::Screen))
+        );
+        assert_eq!(
+            action_for("[general]\ndesktop_keys = false", "alt+tab"),
+            None
+        );
+        assert_eq!(
+            action_for("[keybindings]\n\"alt+f4\" = \"quit\"", "alt+f4"),
+            Some(Action::Quit)
+        );
+        // The built-in configuration leaves them all free.
+        let builtin = LoadedConfig::builtin();
+        for (key, action) in desktop_keys() {
+            let bound = builtin.bindings.iter().find(|(c, _)| *c == key);
+            assert_eq!(bound.map(|(_, a)| *a), on(action), "{key}");
+        }
+    }
+
     #[test]
     fn scratchpad_keys_become_bindings() {
         let text = r#"
+            [general]
+            desktop_keys = false
+
             [[scratchpads]]
             name = "term"
             exe = 'WindowsTerminal\.exe'
@@ -1110,7 +1202,12 @@ mod tests {
         let loaded = LoadedConfig::parse("").unwrap();
         assert_eq!(loaded.config.general, General::default());
         assert_eq!(loaded.config.gaps, Gaps::default());
-        assert!(loaded.bindings.is_empty());
+        let desktop = if DESKTOP_KEYS_APPLY {
+            desktop_keys().len()
+        } else {
+            0
+        };
+        assert_eq!(loaded.bindings.len(), desktop);
     }
 
     #[test]
@@ -1245,6 +1342,9 @@ height = 4
     #[test]
     fn scratchpads_keep_their_numbers_with_options_of_a_newer_version() {
         let text = r#"
+            [general]
+            desktop_keys = false
+
             [[scratchpads]]
             name = "first"
             exe = 'a\.exe'

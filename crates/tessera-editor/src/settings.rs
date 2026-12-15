@@ -347,6 +347,21 @@ impl SettingsApp {
                     ui.checkbox(&mut c.general.cursor_follows_focus, "");
                 },
             );
+            if tessera_core::config::DESKTOP_KEYS_APPLY {
+                row(
+                    ui,
+                    "Desktop keys",
+                    "The keys every desktop has, unless bound to something else: Alt+Tab \
+                     switches windows, Alt+F4 closes one, Win+L locks the screen, \
+                     Ctrl+Alt+Delete opens the power menu, Ctrl+Shift+Escape the task \
+                     manager, Ctrl+Escape the launcher, Win+E the file manager; Print, \
+                     Shift+Print (or Win+Shift+S) and Alt+Print take screenshots; the \
+                     volume, microphone, media and brightness keys work.",
+                    |ui| {
+                        ui.checkbox(&mut c.general.desktop_keys, "");
+                    },
+                );
+            }
             row(
                 ui,
                 "Win+E opens a tab",

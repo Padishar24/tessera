@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use crate::action::Action;
-use crate::config::{Config, DEFAULT_CONFIG, workspace_keys};
+use crate::config::{Config, DEFAULT_CONFIG, DESKTOP_KEYS_APPLY, desktop_keys, workspace_keys};
 use crate::keys::KeyCombo;
 
 /// Where a binding is configured.
@@ -20,6 +20,9 @@ pub enum Source {
     /// `general.workspaces` takes the key; `replaces` is the
     /// `[keybindings]` entry it overrides (`move-to-zone N` on Win+Alt+N).
     Workspaces { replaces: Option<String> },
+    /// `general.desktop_keys`: a key every desktop has (Alt+Tab, Print, the
+    /// volume keys, …), not bound to anything else.
+    DesktopKeys,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +169,20 @@ impl Overview {
             }
         }
 
+        if config.general.desktop_keys && DESKTOP_KEYS_APPLY {
+            for (combo, action) in desktop_keys() {
+                if taken.insert(combo) {
+                    bound.push((
+                        action,
+                        Binding {
+                            combo,
+                            source: Source::DesktopKeys,
+                        },
+                    ));
+                }
+            }
+        }
+
         let scratchpads = u8::try_from(config.scratchpads.len()).unwrap_or(u8::MAX);
         let mut actions = Action::catalog(scratchpads);
         for (action, _) in &bound {
@@ -272,7 +289,12 @@ mod tests {
                 .iter()
                 .all(|e| e.removed_defaults.is_empty())
         );
-        assert_eq!(overview.binding_count(), default_bindings().len());
+        let desktop = if DESKTOP_KEYS_APPLY {
+            desktop_keys().len()
+        } else {
+            0
+        };
+        assert_eq!(overview.binding_count(), default_bindings().len() + desktop);
         assert!(entry(&overview, Action::Quit).bindings.is_empty());
         assert!(overview.unbound_count() > 0);
     }
@@ -324,6 +346,37 @@ mod tests {
         assert_eq!(found.action, Action::Quit);
         let groups: Vec<_> = overview.entries.iter().map(|e| e.action.group()).collect();
         assert!(groups.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn desktop_keys_are_listed_where_free() {
+        let overview = Overview::new(&config(
+            r#"
+            [keybindings]
+            "alt+f4" = "quit"
+            "#,
+        ));
+        let switch = entry(&overview, Action::SwitchWindow(crate::action::Cycle::Next));
+        let close = entry(&overview, Action::Close);
+        if DESKTOP_KEYS_APPLY {
+            assert_eq!(
+                switch.bindings,
+                vec![Binding {
+                    combo: combo("alt+tab"),
+                    source: Source::DesktopKeys,
+                }]
+            );
+        } else {
+            assert!(switch.bindings.is_empty());
+        }
+        // Bound to quit, so not to close.
+        assert!(close.bindings.is_empty());
+        assert_eq!(
+            overview.find(combo("alt+f4")).unwrap().0.action,
+            Action::Quit
+        );
+        let off = Overview::new(&config("[general]\ndesktop_keys = false"));
+        assert!(entry(&off, Action::Close).bindings.is_empty());
     }
 
     #[test]

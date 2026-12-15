@@ -22,6 +22,20 @@ cursor_follows_focus = false
 # ⚠ Win+E opens a new tab in the existing File Explorer window (restoring it
 # if minimized) instead of a new window. A binding for win+e below takes precedence.
 explorer_tabs = false
+# Linux (river) only; Windows has these keys itself. The keys every desktop
+# has, each unless bound to something else here:
+#   Alt+Tab, Alt+Shift+Tab  switch windows (switch-window next/prev)
+#   Alt+F4                  close the window (close)
+#   Win+L                   lock the screen (lock)
+#   Ctrl+Alt+Delete         power menu (power-menu)
+#   Ctrl+Shift+Escape       task manager (task-manager)
+#   Ctrl+Escape             launcher (launch)
+#   Win+E                   file manager (open-explorer)
+#   Print, Shift+Print or Win+Shift+S, Alt+Print
+#                           screenshot of the screen, an area, the window
+#   volume, microphone, media and brightness keys
+#                           volume up/down, mute, mic-mute, media …, brightness up/down
+desktop_keys = true
 # Numbered workspaces (like i3): each monitor shows one, the others are
 # hidden with their windows minimized. The numbers count across all monitors
 # and desktops; a workspace is made when it is first used. The task bar shows
