@@ -332,6 +332,16 @@ impl Conn {
                         .set_capabilities(river_window_v1::Capabilities::from_bits_truncate(caps));
                 }
             }
+            Request::UseSsd(id) => {
+                if let Some(w) = window(id) {
+                    w.window.use_ssd();
+                }
+            }
+            Request::UseCsd(id) => {
+                if let Some(w) = window(id) {
+                    w.window.use_csd();
+                }
+            }
             Request::Close(id) => {
                 if let Some(w) = window(id) {
                     w.window.close();

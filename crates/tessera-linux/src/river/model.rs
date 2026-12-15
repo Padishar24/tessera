@@ -367,6 +367,11 @@ pub enum Request {
         window: u32,
         caps: u32,
     },
+    /// `use_ssd`: no title bar or frame of its own (see
+    /// [`WindowState::server_side`]).
+    UseSsd(u32),
+    /// `use_csd`: its own title bar and frame again.
+    UseCsd(u32),
     Close(u32),
     Fullscreen {
         window: u32,
@@ -542,6 +547,14 @@ struct WindowState {
     /// Frame rectangle to return to after maximize or fullscreen.
     normal: Option<Rect>,
     border: Option<Color>,
+    /// Whether river was told to have the window drop its own title bar and
+    /// frame (`use_ssd`; river draws none, Tessera's borders and task bar
+    /// take their place). Tiling has no use for them, and Qt's own ones shift
+    /// parts of some windows against where clicks land (CEWE Fotowelt).
+    /// Dialogs and Tessera's own windows keep theirs: they float and are
+    /// moved by their title bar. Apps that only draw their own are not
+    /// affected.
+    server_side: bool,
     /// Has Tessera been told about the window (`Shown`)?
     announced: bool,
     /// Has the window had its first manage sequence (capabilities and a
@@ -1291,6 +1304,15 @@ impl Model {
                         height: 0,
                     });
                 }
+            }
+            let server_side = wants_server_side(w);
+            if w.server_side != server_side {
+                w.server_side = server_side;
+                out.push(if server_side {
+                    Request::UseSsd(id)
+                } else {
+                    Request::UseCsd(id)
+                });
             }
             if w.size_dirty {
                 w.size_dirty = false;
@@ -2144,11 +2166,19 @@ pub enum MinimizeFocus {
     Keep,
 }
 
+/// Whether a window is to drop its own title bar and frame (see
+/// [`WindowState::server_side`]): not a dialog, not one of Tessera's.
+fn wants_server_side(w: &WindowState) -> bool {
+    w.parent.is_none() && !tessera_core::ipc::app_id::ALL.contains(&w.app_id.as_str())
+}
+
 /// The window a request is about, for dropping requests of closed windows.
 fn request_window(request: &Request) -> Option<u32> {
     match *request {
         Request::ProposeDimensions { window, .. }
         | Request::SetCapabilities { window, .. }
+        | Request::UseSsd(window)
+        | Request::UseCsd(window)
         | Request::Close(window)
         | Request::Fullscreen { window, .. }
         | Request::ExitFullscreen(window)
@@ -2365,6 +2395,47 @@ mod tests {
             m.rect(1),
             Rect::new(0, 0, 990 + 2 * BORDER, 790 + 2 * BORDER)
         );
+    }
+
+    #[test]
+    fn windows_drop_their_own_title_bar_but_dialogs_and_tesseras_keep_it() {
+        let mut m = model();
+        m.apply(Input::NewWindow(1));
+        m.apply(Input::NewWindow(2));
+        m.apply(Input::Parent {
+            window: 2,
+            parent: Some(1),
+        });
+        m.apply(Input::NewWindow(3));
+        m.apply(Input::AppId {
+            window: 3,
+            app_id: Some(tessera_core::ipc::app_id::EDITOR.into()),
+        });
+        m.apply(Input::ManageStart);
+        let requests = m.finish_manage();
+        let decorations = |requests: &[Request]| -> Vec<Request> {
+            requests
+                .iter()
+                .filter(|r| matches!(r, Request::UseSsd(_) | Request::UseCsd(_)))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(decorations(&requests), [Request::UseSsd(1)]);
+        // Told once; a window that becomes a dialog gets its own back.
+        m.apply(Input::Parent {
+            window: 1,
+            parent: Some(2),
+        });
+        m.apply(Input::Parent {
+            window: 2,
+            parent: None,
+        });
+        m.apply(Input::ManageStart);
+        let mut requests = decorations(&m.finish_manage());
+        requests.sort_by_key(|r| format!("{r:?}"));
+        assert_eq!(requests, [Request::UseCsd(1), Request::UseSsd(2)]);
+        m.apply(Input::ManageStart);
+        assert_eq!(decorations(&m.finish_manage()), []);
     }
 
     #[test]
