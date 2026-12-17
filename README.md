@@ -106,7 +106,8 @@ and the launcher; clicks, and anything while a mouse button is held, leave the p
     `workspace` or `monitor`). `workspace = 3` sends a window that opens to workspace 3 like
     `move-to-workspace` (with [workspaces](#workspaces) on); `monitor = { internal = true }` or
     `{ model = "DELD12C" }` puts it on the first connected monitor that fits, named as in
-    `[[monitors]]`, and `zone` picks the zone there. Both only place windows that open while
+    `[[monitors]]`, and `zone` picks the zone there (see
+    [Where new windows go](#where-new-windows-go)). Both only place windows that open while
     Tessera runs: at the start, the arrangement your windows had counts.
   - Scratchpads (`[[scratchpads]]`, see below)
 - `layouts.toml`: layouts as a template (`columns`, `rows`, `grid`, `priority-grid`), as a
@@ -152,17 +153,33 @@ and the launcher; clicks, and anything while a mouse button is held, leave the p
   stack, minimized windows included, and how each zone is split. After a restart, windows land
   back in their zones, and stacks form again with their windows in the same order and the same
   one in front. With `memory = "disk"`, the windows that are open when Tessera starts also get
-  their splits back; windows that open later only find their zone and stack. A window
-  that is not open keeps its place there for when it opens again, up to 20 per monitor and
-  desktop. The laptop panel alone can be arranged differently from the laptop next to two monitors. What
+  their splits back. A window that is not open keeps its place for the next start, up to 20
+  per monitor and desktop; windows that open while Tessera runs go where
+  [new windows go](#where-new-windows-go). The laptop panel alone can be arranged differently from the laptop next to two monitors. What
   earlier versions kept in `state.json` is taken over once; the file stays for them.
 - `memory = "disk"` under `[restore]` (the default; settings window: Remember the
   arrangement) uses this also when monitors come and go: when monitors are connected, windows
   go where they were the last time exactly these monitors were connected, also after Tessera
-  or Windows was restarted in between, and a window you close and open again (or that its
-  program hides and shows) goes back into the zone it was in, if it opens on the same
-  monitor. Windows are matched by program, so two windows of the same program can swap
+  or Windows was restarted in between. Windows are matched by program, so two windows of the same program can swap
   places. `"session"` brings windows back to a monitor only while Tessera runs.
+
+### Where new windows go
+
+A window that opens while Tessera runs goes into the first of these that applies:
+
+1. The monitor and zone a rule gives it (`monitor` and `zone` in `[[rules]]`).
+2. The monitor and zone a [scene](#scenes) started it for.
+3. The zone under the mouse pointer, with `new_windows_at_pointer = true` under `[general]`
+   (settings window: New windows at the pointer; off by default).
+4. The zone that has the focus: that of the window that had it last, or of the empty workspace
+   you showed since.
+5. Zone 1 of the main screen.
+
+A rule that names only a zone uses it on the monitor of steps 3 to 5; one that names only a
+monitor also takes the zone of steps 3 to 5 if that is on it. Where Windows opens the window
+does not matter, only its virtual desktop. Windows that are open when Tessera starts stay where
+they are (with `memory = "disk"`, they go back to their zones), and a window you restore goes
+back to its tile.
 
 ### Workspaces
 
@@ -180,7 +197,7 @@ else; `Win+Alt+1..9` also when it is bound to `move-to-zone N` (the default), wh
 
 | Shortcut | Action | Effect |
 |---|---|---|
-| `Win+Alt+1..9` | `workspace N` | Show workspace *n*. If it does not exist yet, it is made on the monitor you are working on, with that monitor's default layout. If it is shown on another monitor, the focus goes there; if it is on another desktop, or hidden on a monitor that is gone, it comes over to the monitor you are working on. The workspace a disconnected monitor was showing waits for that monitor |
+| `Win+Alt+1..9` | `workspace N` | Show workspace *n*. If it does not exist yet, it is made on the monitor you are working on, with that monitor's default layout. If it is shown on another monitor, the focus goes there; if it is on another desktop, or hidden on a monitor that is gone, it comes over to the monitor you are working on |
 | `Win+Ctrl+1..9` | `pull-workspace N` | Show workspace *n* on the monitor you are working on, wherever it is now: like `workspace N`, but one shown or hidden on another monitor comes over too. The monitor it leaves gets back the workspace hidden there last |
 | `Win+Alt+Shift+1..9` | `move-to-workspace N` | Move the focused window into workspace *n* (made if needed); into a hidden one it is minimized with it |
 | `Win+Ctrl+Alt+Arrows` | `move-workspace left/right/up/down` | Move the workspace you are working in to the next monitor in that direction, where it is shown; the one hidden last on the old monitor comes back there |
@@ -191,8 +208,17 @@ keeps its layout and zones when it moves to another monitor; the zones are fitte
 monitor. An empty workspace without a name goes away when it is hidden.
 
 The windows of hidden workspaces stay in the Windows taskbar and in Alt+Tab. Restoring one of
-them shows its workspace. Tessera's task bar lists only the windows of the workspaces shown.
+them, or switching to it with Alt+Tab, shows its workspace. Tessera's task bar lists only the windows of the workspaces shown.
 Floating windows belong to no workspace and stay as they are when workspaces are switched.
+
+**When a monitor goes away** (undocking), what it showed moves to the remaining monitor as
+whole workspaces (in workspace mode `zone`: as whole groups), hidden there with their windows
+minimized. The one you were working in is shown on the main screen instead of the one there,
+with the windows that Windows minimized restored. When the monitor comes back, each workspace
+it showed is shown there again, wherever it is by then; the others stay where they are. With
+`unplugged = "windows"` under `[general]` (settings window: Monitor unplugged), the windows of
+the monitor that goes away join the workspace shown on the remaining one instead, and go back
+when it returns.
 
 **Task bar.** With the [task bar](#task-bar) on, every monitor has a button for each of its
 workspaces on the current desktop, the one shown framed. The desktop buttons give way to a
@@ -282,8 +308,8 @@ already listed is left out, as the app's entry switches to it.
 | `Ctrl+V` | Paste |
 | `Esc`, the shortcut again | Close; the window that had the focus gets it back |
 
-The window of an app you start goes into the zone of the window that had the focus (or the
-zone under the mouse pointer), unless a rule puts it elsewhere. An app that only brings its
+The window of an app you start goes where [new windows go](#where-new-windows-go): into the
+zone that has the focus, unless a rule puts it elsewhere. An app that only brings its
 existing window to the front stays where it is. An app counts as running if it has a window on
 the current virtual desktop; programs that several Start menu entries share (`cmd.exe` behind
 the developer prompts, say) are always started anew.
@@ -311,7 +337,7 @@ restart.
 A shortcut with the action `exec <command line>` runs the command line as the Run dialog
 (`Win+R`) or the launcher's `>` would: a program, file, folder or link, also
 `shell:AppsFolder\<AppID>` for Store apps, with `%VARIABLES%` expanded. The window it opens
-goes into the zone you are working in, unless a rule puts it elsewhere. Holding the keys down
+goes where [new windows go](#where-new-windows-go). Holding the keys down
 starts it only once.
 
 ```toml

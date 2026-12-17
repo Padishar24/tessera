@@ -2,6 +2,7 @@
 //! so that everything here can be tested via `cargo test`.
 
 pub mod action;
+pub mod arrival;
 pub mod config;
 pub mod display;
 pub mod events;

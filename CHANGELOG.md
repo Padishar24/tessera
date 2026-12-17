@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+**Changed**
+- **New windows go where you are working**, in this order: the zone a rule gives them, the
+  zone a scene started them for, the zone under the mouse pointer (new option
+  `new_windows_at_pointer`, off by default, also in the settings), the zone that has the focus,
+  zone 1 of the main screen. Where Windows opens a window no longer matters, so a File Explorer
+  window started from the launcher now lands in the zone you started it from. The log says
+  which step placed each new window.
+- With `memory = "disk"`, only the windows that are open when Tessera starts go back to their
+  saved zones; a window you close and open again goes where new windows go.
+- **Unplugging a monitor moves its workspaces**, with workspaces on: what it showed goes to the
+  remaining monitor as whole workspaces (groups), hidden, and the one you worked in is shown
+  there; they come back with the monitor. `unplugged = "windows"` (settings: Monitor
+  unplugged) keeps the old way, the windows joining the workspace shown on the remaining
+  monitor.
+
+**Fixed**
+- Alt+Tab to a window of a workspace that was hidden a moment ago showed its workspace only
+  sometimes; otherwise the window was pulled into the workspace shown.
+- A File Explorer window started from the launcher opened where Windows put it, not in the
+  zone the launcher was opened from; closing the launcher no longer hands the focus to the
+  topmost window.
+
 ## 2.0.24 – 2026-12-11
 
 **New**

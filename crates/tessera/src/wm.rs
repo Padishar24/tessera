@@ -6,7 +6,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tessera_core::action::{Action, Count, Cycle, Direction, Resize};
-use tessera_core::config::{BarPosition, LoadedConfig, Memory, MonitorConfig, WorkspaceMode};
+use tessera_core::arrival::{Arrival, Place};
+use tessera_core::config::{
+    BarPosition, LoadedConfig, Memory, MonitorConfig, Unplugged, WorkspaceMode,
+};
 use tessera_core::geometry::{Rect, scale_px};
 use tessera_core::hint::{self, HintMatch};
 use tessera_core::ipc::{MonitorState, ShowState, StateSnapshot, WindowState};
@@ -118,6 +121,9 @@ const SPACE_TIMER: usize = 13;
 /// switching workspaces (see [`Tracked::space_change`]).
 const SPACE_SETTLE: Duration = Duration::from_millis(1500);
 const SPACE_SETTLE_MS: u32 = 1600;
+/// How long after a monitor went away the window you worked in gets the
+/// focus back (see [`Wm::settle_spaces`]), not at a later switch.
+const WORKED_FOCUS: Duration = Duration::from_secs(5);
 /// A monitor setup is remembered once it has lasted this long: when the
 /// monitors of a dock come or go one after the other, the setups in between
 /// last only a moment.
@@ -202,33 +208,20 @@ struct ScratchSlot {
     monitor: Option<String>,
 }
 
-/// A window started by a scene or the launcher: lands in its zone when it
-/// appears.
+/// A window started by a scene: lands in its zone when it appears.
 struct PendingWindow {
     monitor: String,
     /// 0-based.
     zone: usize,
-    /// File name of its program; empty: any.
+    /// File name of its program.
     exe: String,
-    /// `None`: any (the launcher does not know it).
-    class: Option<String>,
-    /// AppUserModelID of the app the launcher started; its window may
-    /// belong to another program (a Store app's frame).
-    app_id: Option<String>,
-    /// From the launcher: if the app only brings an existing window to the
-    /// front, no new one comes, and the entry is dropped. Not for this
-    /// window, which gets the focus back when the launcher closes.
-    focus_ignored: Option<Window>,
+    class: String,
     until: Instant,
 }
 
 impl PendingWindow {
-    fn matches(&self, exe: &str, class: &str, app_id: Option<&str>) -> bool {
-        let by_app = self.app_id.is_some() && self.app_id.as_deref() == app_id;
-        let by_program = !self.exe.is_empty()
-            && self.exe.eq_ignore_ascii_case(exe)
-            && self.class.as_ref().is_none_or(|c| c == class);
-        by_app || by_program
+    fn matches(&self, exe: &str, class: &str) -> bool {
+        self.exe.eq_ignore_ascii_case(exe) && self.class == class
     }
 }
 
@@ -344,6 +337,21 @@ struct Tracked {
     /// was hidden or shown: minimize events until [`SPACE_SETTLE`] later
     /// are taken for the result of that, not for the user's doing.
     space_change: Option<Instant>,
+    /// Opened while Tessera runs and not tiled yet: goes where
+    /// [`Arrival`] says (rule, scene, pointer, focus, main screen).
+    fresh: bool,
+    /// There when Tessera started: tiled for the first time (also later,
+    /// e.g. restored from being minimized), it takes the place saved for
+    /// its program.
+    adopted: bool,
+}
+
+/// The workspace (or group, with its zone) you worked in, from a monitor
+/// that went away, on its way to the remaining one.
+struct Carried {
+    number: u32,
+    zone: Option<usize>,
+    workspace: Workspace,
 }
 
 /// The workspace and zone a minimized window left; the zone remembers the
@@ -532,6 +540,22 @@ pub struct Wm {
     /// The monitor setup is changing and has not been read yet (see
     /// [`Wm::displays_settling`]): windows off their tiles are left alone.
     settling: bool,
+    /// The window that had the focus when the monitors began to change,
+    /// before Windows moved and minimized windows: its workspace is shown
+    /// on the remaining monitors if its own monitor went away.
+    settle_focus: Option<Window>,
+    /// That window, shown on the remaining monitor: it gets the focus back
+    /// once Windows is done restoring and activating windows (see
+    /// [`Wm::settle_spaces`]).
+    worked_focus: Option<(Window, Instant)>,
+    /// Windows minimized while the monitors were changing (Windows does
+    /// that to the windows of a monitor that goes away), until the
+    /// monitors are read.
+    settle_minimized: HashSet<Window>,
+    /// Parked workspaces that are only the outline of what a monitor that
+    /// went away showed (see [`Wm::stow_workspace`]), by monitor and
+    /// desktop.
+    outlined: HashSet<WsKey>,
     /// During a batch phase: what gets arranged at the end (see
     /// [`Wm::with_batched_apply`]).
     batch: Option<Batch>,
@@ -649,6 +673,10 @@ impl Wm {
             desktop_notices,
             drifting: HashSet::new(),
             settling: false,
+            settle_focus: None,
+            worked_focus: None,
+            settle_minimized: HashSet::new(),
+            outlined: HashSet::new(),
             batch: None,
             hints: None,
             hint_overlay: HintOverlay::new(),
@@ -737,7 +765,6 @@ impl Wm {
                 self.refresh_bars();
             }
             WindowEvent::Foreground => {
-                self.forget_relaunched(window);
                 self.manage(window);
                 self.on_foreground(window);
             }
@@ -2288,7 +2315,7 @@ impl Wm {
                 // monitors are changing, the read places them.
                 if !self.settling {
                     self.with_batched_apply(|wm| {
-                        let restored = wm.reconcile_minimized();
+                        let restored = wm.reconcile_minimized(false);
                         wm.place_restored(restored);
                     });
                 }
@@ -2324,7 +2351,7 @@ impl Wm {
         // windows that Windows moved off a monitor that is gone are still
         // in its trees, and those it minimized are at their slots.
         self.learn_setup();
-        self.settling = false;
+        let was_settling = std::mem::take(&mut self.settling);
         let (mut monitors, cast, registry) = self.read_monitors();
         let first = self.monitors.is_empty();
         if registry.is_empty() && (first || !self.registry.is_empty()) {
@@ -2403,7 +2430,7 @@ impl Wm {
         }
         let mut windows_returned = false;
         self.with_batched_apply(|wm| {
-            let restored = wm.reconcile_minimized();
+            let restored = wm.reconcile_minimized(was_settling);
             let entered = wm.enter_setup(false);
             windows_returned = wm.unpark(&fresh);
             wm.relayout_workspaces();
@@ -2423,6 +2450,7 @@ impl Wm {
                 wm.tile_if_tiled(window);
             }
         });
+        self.settle_minimized.clear();
         let casting = self
             .monitors
             .iter()
@@ -2443,6 +2471,9 @@ impl Wm {
     /// it has settled. Until then, windows that Windows moves around are
     /// not put back on tiles that are about to change.
     pub fn displays_settling(&mut self) {
+        if !self.settling {
+            self.settle_focus = self.focused();
+        }
         self.settling = true;
     }
 
@@ -2737,6 +2768,8 @@ impl Wm {
             slot: None,
             home: None,
             space_change: None,
+            fresh: !self.adopting,
+            adopted: self.adopting,
             min_size: window
                 .min_size()
                 .map(|(width, height)| MinSize::new(width, height)),
@@ -2773,6 +2806,10 @@ impl Wm {
         }
         if floats {
             tracked.mode = Mode::Floating;
+        }
+        // Tiled later by hand, it stays where it is.
+        if tracked.mode == Mode::Floating {
+            tracked.fresh = false;
         }
         // Titles can contain private data (mail subjects, document names), so they
         // only appear in the log at debug level.
@@ -2929,6 +2966,7 @@ impl Wm {
         let targeted = target.is_some();
         let slot = tracked.slot.take().filter(|_| !targeted);
         let first_time = tracked.original.is_none();
+        let fresh = std::mem::take(&mut tracked.fresh) && !targeted;
         if first_time {
             // Rect in the restored state: on `MinimizeEnd` the window is still
             // minimized and would otherwise be at -32000/-32000.
@@ -2942,32 +2980,21 @@ impl Wm {
             .as_ref()
             .and_then(|r| r.zone)
             .map(|z| usize::from(z) - 1);
-        // A rule's monitor: only for a window that opens while Tessera
-        // runs; at the start the arrangement it had counts.
-        let rule_monitor = tracked
-            .rule
-            .as_ref()
-            .and_then(|r| r.monitor.clone())
-            .filter(|_| first_time && !targeted && !self.adopting)
-            .and_then(|wanted| self.monitor_matching(&wanted));
-        // Started by a scene or `exec`: into its monitor and zone. Only for
-        // windows tiled for the first time, not e.g. restored ones; a rule
-        // that names a monitor or zone wins.
-        let pending = match (&target, rule_zone, &rule_monitor) {
-            (None, None, None) if first_time => self.take_pending(window),
-            _ => None,
+        let rule_monitor = tracked.rule.as_ref().and_then(|r| r.monitor.clone());
+        // A window that just opened: rule, scene, pointer, focus, main
+        // screen. Others (restored, returning, there at the start) go by
+        // where they are.
+        let arrived = if fresh {
+            self.arrival(window, rule_zone, rule_monitor)
+        } else {
+            None
         };
-        let (key, next_to) = match (target, &pending) {
+        let (key, next_to) = match (target, &arrived) {
             (Some(target), _) => target,
-            (None, Some((monitor, _))) => ((monitor.clone(), self.key_for_window(window).1), None),
-            (None, None) => {
-                let key = self.key_for_window(window);
-                match rule_monitor {
-                    Some(monitor) => ((monitor, key.1), None),
-                    None => (key, None),
-                }
-            }
+            (None, Some((key, _))) => (key.clone(), None),
+            (None, None) => (self.key_for_window(window), None),
         };
+        let arrived_zone = arrived.and_then(|(_, zone)| zone);
         // Back from hiding on its own desktop: to its old place.
         let back = self
             .private_places
@@ -3071,14 +3098,15 @@ impl Wm {
             .map(|p| p.zone)
             .or(slot_zone)
             .or(rule_zone)
-            .or(pending.map(|(_, zone)| zone));
+            .or(arrived_zone);
         let saved = match given {
             Some(_) => None,
-            // Only for a window that is tiled for the first time, where it
-            // stands. One that returns (restored, moved by the user, from a
-            // monitor that is gone) would use up the place saved for
-            // another window of its program.
-            None if first_time && !targeted => {
+            // Only for a window that was there at the start (also one
+            // minimized then and restored now), where it stands. One that
+            // returns (restored, moved by the user, from a monitor that is
+            // gone) would use up the place saved for another window of its
+            // program; one that opens later goes where you are working.
+            None if first_time && !targeted && self.windows[&window].adopted => {
                 let tracked = &self.windows[&window];
                 self.saved
                     .take_window(&saved_monitor, &key.1, props(tracked))
@@ -3193,7 +3221,7 @@ impl Wm {
     fn on_minimize(&mut self, window: Window, minimized: bool) {
         let settling = self.settling;
         let unread = !minimized && (settling || !self.on_known_monitor(window));
-        let Some(tracked) = self.windows.get_mut(&window) else {
+        let Some(tracked) = self.windows.get(&window) else {
             return;
         };
         // Minimized or restored with its workspace (see `put_on`), or so
@@ -3205,6 +3233,15 @@ impl Wm {
                 .space_change
                 .is_some_and(|t| t.elapsed() < SPACE_SETTLE)
         {
+            // Restored and in front, of a workspace that was just hidden:
+            // the user switched to it (Alt+Tab), its workspace is shown.
+            if !minimized
+                && position::foreground() == Some(window)
+                && self.in_hidden_space(window)
+                && self.show_space_of(window)
+            {
+                return;
+            }
             if !minimized && let Some(key) = self.workspace_of(window) {
                 self.apply(&key);
                 self.space_restoring.remove(&window);
@@ -3212,6 +3249,9 @@ impl Wm {
             }
             return;
         }
+        let Some(tracked) = self.windows.get_mut(&window) else {
+            return;
+        };
         if tracked.minimized == minimized {
             // Restored later than its workspace was shown: Windows put it
             // where it was before, maybe on another monitor.
@@ -3255,6 +3295,9 @@ impl Wm {
             return;
         }
         if minimized {
+            if settling {
+                self.settle_minimized.insert(window);
+            }
             // Out of the tree, but its zone remembers the place: the window
             // returns to it when it is restored (see `tile`).
             if let Some(key) = self.workspace_of(window) {
@@ -4643,9 +4686,7 @@ impl Wm {
                     monitor: monitor.id.clone(),
                     zone: entry.zone.saturating_sub(1),
                     exe: entry.exe.clone(),
-                    class: Some(entry.class.clone()),
-                    app_id: None,
-                    focus_ignored: None,
+                    class: entry.class.clone(),
                     until,
                 });
             }
@@ -4653,67 +4694,107 @@ impl Wm {
         launched
     }
 
-    /// Monitor and zone a scene or the launcher started this window for, if
-    /// any (same program or app). The entry is consumed.
-    fn take_pending(&mut self, window: Window) -> Option<(String, usize)> {
+    /// Monitor and zone a scene started this window for, if any (same
+    /// program and window class). The entry is consumed.
+    fn take_pending(&mut self, window: Window) -> Option<Place> {
         let now = Instant::now();
         self.pending.retain(|p| p.until > now);
-        if self.pending.is_empty() {
-            return None;
-        }
         let tracked = self.windows.get(&window)?;
-        let app_id = self
-            .pending
-            .iter()
-            .any(|p| p.app_id.is_some())
-            .then(|| tessera_win::apps::window_app_id(window))
-            .flatten();
         let index = self
             .pending
             .iter()
-            .position(|p| p.matches(&tracked.exe, &tracked.class, app_id.as_deref()))?;
+            .position(|p| p.matches(&tracked.exe, &tracked.class))?;
         let pending = self.pending.remove(index);
-        if pending.class.is_none() {
-            tracing::info!(
-                hwnd = window.id(),
-                exe = tracked.exe,
-                by_app = pending.app_id.is_some() && pending.app_id == app_id,
-                zone = pending.zone + 1,
-                "Window of an app started by the launcher, into its zone"
-            );
-        }
         self.monitors
             .iter()
             .any(|m| m.id == pending.monitor)
-            .then_some((pending.monitor, pending.zone))
+            .then(|| Place::new(pending.monitor, Some(pending.zone)))
     }
 
-    /// A window that was already there got the focus: if the launcher
-    /// started its app, the app brought it to the front instead of opening
-    /// a new one, and the next window of that app must not be taken for
-    /// the one it was started for.
-    fn forget_relaunched(&mut self, window: Window) {
-        if !self.pending.iter().any(|p| p.class.is_none()) {
-            return;
-        }
-        let Some(tracked) = self.windows.get(&window) else {
-            return;
+    /// Where a window that just opened goes ([`Arrival`]): its workspace
+    /// and zone. The desktop is the one it opened on.
+    fn arrival(
+        &mut self,
+        window: Window,
+        rule_zone: Option<usize>,
+        rule_monitor: Option<MonitorMatch>,
+    ) -> Option<(WsKey, Option<usize>)> {
+        let desktop = self.key_for_window(window).1;
+        let rule_monitor = rule_monitor.and_then(|wanted| self.monitor_matching(&wanted));
+        let scene = if rule_zone.is_none() && rule_monitor.is_none() {
+            self.take_pending(window)
+        } else {
+            None
         };
-        let app_id = tessera_win::apps::window_app_id(window);
-        let (exe, class) = (tracked.exe.clone(), tracked.class.clone());
-        self.pending.retain(|p| {
-            let keep = p.class.is_some()
-                || p.focus_ignored == Some(window)
-                || !p.matches(&exe, &class, app_id.as_deref());
-            if !keep {
-                tracing::info!(
-                    hwnd = window.id(),
-                    exe,
-                    "The app started by the launcher showed an existing window"
-                );
-            }
-            keep
-        });
+        let arrival = Arrival {
+            rule_monitor,
+            rule_zone,
+            scene,
+            pointer: self.pointer_place(&desktop),
+            focus: self.focus_place(window, &desktop),
+            primary: self
+                .monitors
+                .iter()
+                .find(|m| m.primary)
+                .or(self.monitors.first())
+                .map(|m| m.id.clone()),
+        };
+        let (place, by) = arrival.place()?;
+        tracing::info!(
+            hwnd = window.id(),
+            monitor = place.monitor,
+            zone = place.zone.map(|z| z + 1),
+            ?by,
+            "New window placed"
+        );
+        Some(((place.monitor, desktop), place.zone))
+    }
+
+    /// The zone under the mouse pointer, with `new_windows_at_pointer`
+    /// and on the current desktop; the pointer over no zone (a gap, a
+    /// bar) counts as off.
+    fn pointer_place(&mut self, desktop: &str) -> Option<Place> {
+        if !self.config.config.general.new_windows_at_pointer || desktop != self.current_desktop() {
+            return None;
+        }
+        let (x, y) = position::cursor_pos();
+        let monitor = self.monitors.iter().find(|m| m.rect.contains_point(x, y))?;
+        let key = (monitor.id.clone(), desktop.to_owned());
+        // A monitor nothing was tiled on yet gets its workspace now, to
+        // know its zones.
+        let zone = self.workspace_mut(&key).zone_at(x, y)?;
+        Some(Place::new(key.0, Some(zone)))
+    }
+
+    /// The zone that has the focus on `desktop`, leaving out `window`
+    /// (which just opened and may have it already): that of the empty
+    /// workspace shown since a window last had it, otherwise that of the
+    /// window that has it or had it last. A floating window only gives its
+    /// monitor.
+    fn focus_place(&self, window: Window, desktop: &str) -> Option<Place> {
+        if let Some(key) = &self.empty_focus
+            && key.1 == desktop
+            && self.area_for(&key.0).is_some()
+        {
+            let zone = self.empty_zone.filter(|_| self.zone_mode());
+            return Some(Place::new(key.0.clone(), zone));
+        }
+        // The focused one first: right after the start, no window has got
+        // the focus yet.
+        self.focused()
+            .into_iter()
+            .chain(self.focus_history.iter().rev().copied())
+            .filter(|w| *w != window && !self.spaces.contains(w.id()))
+            .filter(|w| w.exists() && !w.is_minimized())
+            .find_map(|w| {
+                if let Some(key) = self.workspace_of(w) {
+                    let zone = self.workspaces[&key].zone_of(w.id());
+                    return (key.1 == desktop).then(|| Place::new(key.0, zone));
+                }
+                let floating = self.windows.get(&w)?.mode == Mode::Floating;
+                let key = self.key_for_window(w);
+                (floating && key.1 == desktop).then(|| Place::new(key.0, None))
+            })
     }
 
     fn toggle_pause(&mut self) -> Result<(), String> {
@@ -4831,7 +4912,7 @@ impl Wm {
             .chain(self.shown_groups().map(|(_, _, group)| group.number))
             .chain(self.parked_groups())
             .chain(self.spaces.numbers())
-            .chain(self.parked.numbers())
+            .chain(self.parked_numbers())
             .chain(
                 self.space_reserve
                     .iter()
@@ -4849,7 +4930,7 @@ impl Wm {
                 .any(|(_, _, group)| group.number == number)
             || self.parked_groups().any(|n| n == number)
             || self.spaces.get(number).is_some()
-            || self.parked.numbers().any(|n| n == number)
+            || self.parked_numbers().any(|n| n == number)
     }
 
     /// Number and name of the workspace that is made for `key`: those of
@@ -5100,7 +5181,7 @@ impl Wm {
             }
             return self.bring_space(number, &here);
         }
-        if self.parked.numbers().any(|n| n == number) {
+        if self.parked_numbers().any(|n| n == number) {
             return Err(format!(
                 "workspace {number} is on a monitor that is not connected"
             ));
@@ -5134,10 +5215,18 @@ impl Wm {
     /// another monitor or desktop, or from a monitor that is gone. Where it
     /// was shown before, the workspace hidden there last comes back.
     fn bring_space(&mut self, number: u32, target: &WsKey) -> Result<(), String> {
+        self.bring_space_with(number, target, true)
+    }
+
+    /// [`bring_space`](Self::bring_space); with `focus` the focus goes
+    /// there.
+    fn bring_space_with(&mut self, number: u32, target: &WsKey, focus: bool) -> Result<(), String> {
         let shown = self.shown_at(number);
         let from = match &shown {
             Some(key) if key == target => {
-                self.focus_space(target);
+                if focus {
+                    self.focus_space(target);
+                }
                 return Ok(());
             }
             Some(key) => key.clone(),
@@ -5186,7 +5275,7 @@ impl Wm {
             desktop = desktop.is_some(),
             "Workspace moved"
         );
-        self.put_on(target, workspace, true);
+        self.put_on(target, workspace, focus);
         if shown.is_some()
             && let Some(next) = self.spaces.latest_at(&from)
         {
@@ -5232,7 +5321,7 @@ impl Wm {
         let here = from.clone().unwrap_or_else(|| self.key_for_window(window));
         let shown = self.shown_at(number);
         let hidden = self.spaces.get(number).map(|h| h.location.clone());
-        if shown.is_none() && hidden.is_none() && self.parked.numbers().any(|n| n == number) {
+        if shown.is_none() && hidden.is_none() && self.parked_numbers().any(|n| n == number) {
             return Err(format!(
                 "workspace {number} is on a monitor that is not connected"
             ));
@@ -5388,13 +5477,32 @@ impl Wm {
         })
     }
 
-    /// The numbers of the groups in the zones of monitors that are gone.
+    /// The numbers of the groups in the zones of monitors that are gone,
+    /// which wait there with their windows. Not those of an outline (see
+    /// [`Wm::stow_workspace`]): they are hidden ones, or gone.
     fn parked_groups(&self) -> impl Iterator<Item = u32> + '_ {
-        self.parked.workspaces().flat_map(|(_, _, ws)| {
+        self.parked_with_windows().flat_map(|ws| {
             ws.zones()
                 .iter()
                 .filter_map(|z| z.group.as_ref().map(|g| g.number))
         })
+    }
+
+    /// The numbers of the workspaces of monitors that are gone, which wait
+    /// there with their windows (see [`Wm::parked_groups`]).
+    fn parked_numbers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.parked_with_windows().map(|ws| ws.number)
+    }
+
+    fn parked_with_windows(&self) -> impl Iterator<Item = &Workspace> + '_ {
+        self.parked
+            .workspaces()
+            .filter(|(monitor, desktop, _)| {
+                !self
+                    .outlined
+                    .contains(&((*monitor).to_owned(), (*desktop).clone()))
+            })
+            .map(|(_, _, ws)| ws)
     }
 
     /// Number and name for the group in zone `zone` at `key`: those of the
@@ -5659,12 +5767,26 @@ impl Wm {
     /// is gone. The group shown there is hidden; the zone it leaves gets
     /// back the group hidden there last.
     fn bring_group(&mut self, number: u32, target: &WsKey, zone: usize) -> Result<(), String> {
+        self.bring_group_with(number, target, zone, true)
+    }
+
+    /// [`bring_group`](Self::bring_group); with `focus` the focus goes
+    /// there.
+    fn bring_group_with(
+        &mut self,
+        number: u32,
+        target: &WsKey,
+        zone: usize,
+        focus: bool,
+    ) -> Result<(), String> {
         let shown = self
             .shown_place(number)
             .and_then(|(key, z)| Some((key, z?)));
         let from = match &shown {
             Some((key, z)) if key == target && *z == zone => {
-                self.focus_group(target, zone);
+                if focus {
+                    self.focus_group(target, zone);
+                }
                 return Ok(());
             }
             Some((key, _)) => key.clone(),
@@ -5719,7 +5841,7 @@ impl Wm {
             desktop = desktop.is_some(),
             "Workspace moved to a zone"
         );
-        self.put_group(target, zone, group, true);
+        self.put_group(target, zone, group, focus);
         if let Some((key, z)) = shown {
             match self.spaces.latest_in(&key, Some(z)) {
                 Some(next) => {
@@ -6011,9 +6133,17 @@ impl Wm {
             return;
         }
         self.with_batched_apply(|wm| {
-            let restored = wm.reconcile_minimized();
+            let restored = wm.reconcile_minimized(false);
             wm.place_restored(restored);
         });
+        if let Some((window, since)) = self.worked_focus.take()
+            && since.elapsed() < WORKED_FOCUS
+            && self.workspace_of(window).is_some()
+            && !window.is_minimized()
+        {
+            tracing::info!(hwnd = window.id(), "Focus back to the window you worked in");
+            self.activate(window);
+        }
     }
 
     /// Windows of a monitor's workspaces that are hidden are not part of
@@ -7403,16 +7533,35 @@ impl Wm {
 
     /// Recompute the rects of all workspaces; the windows of vanished
     /// monitors are moved to the primary monitor, and their workspaces are
-    /// kept for the monitor's return (see [`Wm::unpark`]).
+    /// kept for the monitor's return (see [`Wm::unpark`]). With workspaces
+    /// on, what a vanished monitor showed is hidden instead, as whole
+    /// workspaces (see [`Wm::stow_workspace`]).
     fn relayout_workspaces(&mut self) {
+        let focus = self
+            .settle_focus
+            .take()
+            .or_else(|| self.focus_history.last().copied());
+        let current = self.current_desktop();
+        // Not while the monitors are only known by a stand-in (standby
+        // shows one for a few seconds): their windows wait in the old way.
+        let stow = self.spaces_enabled()
+            && self.config.config.general.unplugged == Unplugged::Workspaces
+            && !self.monitor_ids_provisional();
         self.with_batched_apply(|wm| {
             let keys: Vec<WsKey> = wm.workspaces.keys().cloned().collect();
+            let mut carried = None;
             for key in keys {
                 if wm.area_for(&key.0).is_some() {
                     let layout = wm.workspaces[&key].layout.clone();
                     wm.set_layout(&key, &layout);
                     continue;
                 }
+                if stow {
+                    let focused = wm.stow_workspace(&key, focus.filter(|_| key.1 == current));
+                    carried = carried.or(focused);
+                    continue;
+                }
+                wm.outlined.remove(&key);
                 let orphan = wm.workspaces.remove(&key).expect("exists");
                 let windows = orphan.windows();
                 tracing::info!(monitor = key.0, "Monitor removed, moving its windows");
@@ -7429,7 +7578,208 @@ impl Wm {
                     wm.tile(Window::from_id(id), Some((target.clone(), None)));
                 }
             }
+            if let Some(carried) = carried {
+                wm.show_worked_in(carried, &current, focus);
+            }
         });
+    }
+
+    /// With workspaces on, the monitor of `key` is gone: the workspace it
+    /// showed (in workspace mode "zone": the group of each zone) is hidden
+    /// with its windows, like any other, and its outline is kept so that
+    /// it is shown there again when the monitor is back (see
+    /// [`Wm::show_returning`]). The one that holds `focus` is not hidden
+    /// but returned, to be shown on the remaining monitor.
+    fn stow_workspace(&mut self, key: &WsKey, focus: Option<Window>) -> Option<Carried> {
+        self.ensure_space_groups(key);
+        let mut orphan = self.workspaces.remove(key).expect("exists");
+        let zone_mode = self.zone_mode();
+        let focused = focus.and_then(|window| match orphan.zone_of(window.id()) {
+            Some(zone) if zone_mode => orphan.group(zone).map(|g| g.number),
+            Some(_) => Some(orphan.number),
+            // Minimized by Windows when the monitor went away.
+            None => self
+                .windows
+                .get(&window)?
+                .slot
+                .as_ref()
+                .filter(|slot| slot.key == *key)
+                .map(|slot| slot.number),
+        });
+        let mut outline = orphan.outline();
+        let now = Instant::now();
+        let mut hidden = Vec::new();
+        let mut carried = None;
+        let mut kept = false;
+        if zone_mode {
+            let fit = self.fit_for(&key.0);
+            let gap = orphan.gap();
+            for zone in 0..orphan.zones().len() {
+                let rect = orphan.zones()[zone].rect;
+                let mode = orphan.zones()[zone].mode;
+                let content = orphan.take_zone(zone);
+                let Some(number) = content.group.as_ref().map(|g| g.number) else {
+                    continue;
+                };
+                let group = Workspace::from_zone(content, rect, gap, fit.clone());
+                if focused == Some(number) {
+                    carried = Some(Carried {
+                        number,
+                        zone: Some(zone),
+                        workspace: group,
+                    });
+                    kept = true;
+                    continue;
+                }
+                self.hide_space(key, Some(zone), group, now);
+                if self.spaces.get(number).is_some() {
+                    hidden.push(number);
+                    kept = true;
+                } else {
+                    // Dropped, being of no use: nothing to bring back.
+                    outline.put_zone(zone, ZoneContent::empty(mode));
+                }
+            }
+        } else {
+            let number = orphan.number;
+            if focused == Some(number) {
+                carried = Some(Carried {
+                    number,
+                    zone: None,
+                    workspace: orphan,
+                });
+                kept = true;
+            } else {
+                self.hide_space(key, None, orphan, now);
+                if self.spaces.get(number).is_some() {
+                    hidden.push(number);
+                    kept = true;
+                }
+            }
+        }
+        tracing::info!(
+            monitor = key.0,
+            hidden = ?hidden,
+            carried = carried.as_ref().map(|c| c.number),
+            focus = focus.map(Window::id),
+            "Monitor removed, its workspaces move along"
+        );
+        if kept {
+            let model = self.monitor_models.get(&key.0).cloned();
+            self.parked
+                .park(&key.0, model.as_deref(), key.1.clone(), outline, now);
+            self.outlined.insert(key.clone());
+        }
+        self.timers.set(SPACE_TIMER, SPACE_SETTLE_MS);
+        self.taskbars_dirty = true;
+        carried
+    }
+
+    /// The workspace (or group) you worked in was on a monitor that went
+    /// away: it is shown on the primary monitor instead of the one there,
+    /// and its windows that Windows minimized come back.
+    fn show_worked_in(&mut self, carried: Carried, desktop: &str, focus: Option<Window>) {
+        let Some(primary) = self
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or(self.monitors.first())
+        else {
+            return;
+        };
+        let target = (primary.id.clone(), desktop.to_owned());
+        let number = carried.number;
+        match carried.zone {
+            Some(zone) => self.put_group(&target, zone, carried.workspace, true),
+            None => self.put_on(&target, carried.workspace, true),
+        }
+        // Back to their tiles once restored (see `on_minimize`).
+        let minimized: Vec<Window> = self
+            .settle_minimized
+            .iter()
+            .copied()
+            .filter(|w| {
+                self.windows
+                    .get(w)
+                    .and_then(|t| t.slot.as_ref())
+                    .is_some_and(|slot| slot.number == number)
+            })
+            .collect();
+        for window in &minimized {
+            position::show_quietly(*window);
+        }
+        // Windows activates windows of its own while it moves and restores
+        // them: the one you worked in gets the focus, now and once that is
+        // over.
+        if let Some(window) = focus.filter(|w| self.workspace_of(*w).is_some()) {
+            self.activate(window);
+        }
+        self.worked_focus = focus.map(|w| (w, Instant::now()));
+        tracing::info!(
+            workspace = number,
+            monitor = target.0,
+            restored = minimized.len(),
+            "The workspace you worked in, shown on the remaining monitor"
+        );
+    }
+
+    /// Is `window` in a hidden workspace (or minimized from one) whose
+    /// monitor is gone? It waits there for that monitor.
+    fn waits_for_monitor(&self, window: Window) -> bool {
+        let number = self.spaces.number_of(window.id()).or_else(|| {
+            let slot = self.windows.get(&window)?.slot.as_ref()?;
+            self.spaces.get(slot.number).map(|_| slot.number)
+        });
+        number
+            .and_then(|n| self.spaces.get(n))
+            .is_some_and(|h| self.area_for(&h.location.0).is_none())
+    }
+
+    /// A monitor that was gone is back as `key`, with workspaces on: what
+    /// it showed when it went away (`outline`, see [`Wm::stow_workspace`])
+    /// is shown there again, wherever it is now; workspaces that are gone
+    /// meanwhile are left out. The focus stays where it is. `true` if any
+    /// came back.
+    fn show_returning(&mut self, key: &WsKey, outline: &Workspace) -> bool {
+        let mut back = Vec::new();
+        if self.zone_mode() {
+            if self.workspaces.get(key).is_none_or(Workspace::is_empty) {
+                let mut ws = outline.clone();
+                ws.clear_groups();
+                if let Some((name, zones, gap)) = self.layout_zones(&key.0, &outline.layout) {
+                    ws.switch_layout(name, &zones, gap);
+                }
+                ws.set_fit(self.fit_for(&key.0));
+                self.workspaces.insert(key.clone(), ws);
+            }
+            for (zone, z) in outline.zones().iter().enumerate() {
+                let Some(number) = z.group.as_ref().map(|g| g.number) else {
+                    continue;
+                };
+                if self.shown_place(number).is_none() && self.spaces.get(number).is_none() {
+                    continue;
+                }
+                match self.bring_group_with(number, key, zone, false) {
+                    Ok(()) => back.push(number),
+                    Err(e) => tracing::warn!(workspace = number, "Not back: {e}"),
+                }
+            }
+            self.apply(key);
+        } else {
+            let number = outline.number;
+            if self.shown_at(number).is_some() || self.spaces.get(number).is_some() {
+                match self.bring_space_with(number, key, false) {
+                    Ok(()) => back.push(number),
+                    Err(e) => tracing::warn!(workspace = number, "Not back: {e}"),
+                }
+            }
+        }
+        tracing::info!(
+            monitor = key.0,
+            workspaces = ?back,
+            "Monitor is back, showing its workspaces again"
+        );
+        !back.is_empty()
     }
 
     // ----- Private windows ------------------------------------------------------
@@ -7824,11 +8174,20 @@ impl Wm {
                     }
                 }
             }
+            if self.spaces_enabled() {
+                self.spaces.rename_monitor(&from, &to);
+            }
             let workspaces = parked.take(&from, |desktop, id| {
                 self.returns_to(&to, desktop, id) || self.returns_later(desktop, id)
             });
             for (desktop, mut workspace) in workspaces {
                 let key = (to.clone(), desktop);
+                // Only its outline was kept (see `stow_workspace`).
+                if self.outlined.remove(&(from.clone(), key.1.clone())) {
+                    let here = key.1 == current;
+                    returned |= self.show_returning(&key, &workspace) && here;
+                    continue;
+                }
                 let later = self.keep_places(&key, &mut workspace);
                 let here = key.1 == current;
                 let windows = self.unpark_workspace(key, workspace);
@@ -7984,7 +8343,7 @@ impl Wm {
     /// that are minimized now are taken out of their workspaces; the
     /// restored ones are returned, to be placed once the workspaces of
     /// returning monitors are back.
-    fn reconcile_minimized(&mut self) -> Vec<Window> {
+    fn reconcile_minimized(&mut self, changing: bool) -> Vec<Window> {
         let changed: Vec<(Window, bool)> = self
             .windows
             .iter()
@@ -7997,6 +8356,11 @@ impl Wm {
         let mut restored = Vec::new();
         for (window, minimized) in changed {
             if minimized {
+                // Minimized while the monitors were changing, the event is
+                // still on its way.
+                if changing {
+                    self.settle_minimized.insert(window);
+                }
                 self.on_minimize(window, true);
             } else if let Some(tracked) = self.windows.get_mut(&window) {
                 tracked.minimized = false;
@@ -8027,6 +8391,27 @@ impl Wm {
             };
             let exe = tracked.exe.clone();
             let slot = tracked.slot.clone();
+            // Restored by the user while its workspace was being hidden
+            // (with Alt+Tab, say): its workspace is shown, as when it is
+            // restored later.
+            if position::foreground() == Some(window) && self.show_space_of(window) {
+                continue;
+            }
+            // Of a hidden workspace whose monitor is gone (Windows restores
+            // windows when a monitor flickers back): it waits there.
+            if self.waits_for_monitor(window) {
+                if let Some(tracked) = self.windows.get_mut(&window) {
+                    tracked.minimized = true;
+                    tracked.space_change = Some(Instant::now());
+                }
+                position::minimize_inactive(window);
+                tracing::info!(
+                    hwnd = window.id(),
+                    exe,
+                    "Restored, but its workspace waits for its monitor: minimized again"
+                );
+                continue;
+            }
             // Of a hidden workspace, but not minimized (it refused, or was
             // restored while that could not be told apart): it leaves it.
             if let Some(number) = self.spaces.remove_window(window.id()) {

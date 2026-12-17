@@ -1,7 +1,7 @@
 //! The app launcher (action `launch`): a search field over the apps of the
 //! Start menu and the open windows of the current desktop. Enter switches
-//! to an app that is running and starts it otherwise; its new window lands
-//! in the zone the launcher was opened from. A window found by its title
+//! to an app that is running and starts it otherwise; its new window goes
+//! where new windows go (see `Wm::arrival`). A window found by its title
 //! gets the focus. `>` runs a command line, `#` lists the workspaces to show
 //! them or move them to another monitor; named workspaces are also found
 //! by their names. The same field names a workspace (see
@@ -21,7 +21,7 @@ use tessera_win::msgloop::Waker;
 use tessera_win::shell;
 use tessera_win::window::{self, Window};
 
-use super::{LAUNCHER_TIMER, Mode, PendingWindow, Wm, WsKey, position};
+use super::{LAUNCHER_TIMER, Mode, Wm, WsKey, position};
 use crate::paths;
 use tessera_core::geometry::Rect;
 
@@ -30,9 +30,6 @@ use tessera_core::geometry::Rect;
 const REREAD_AFTER: Duration = Duration::from_secs(120);
 /// Icons are read at this size and scaled down to the row.
 const ICON_SIZE: u32 = 48;
-/// How long the window of a started app is waited for to put it in the
-/// zone the launcher was opened from.
-const LAUNCH_WAIT: Duration = Duration::from_secs(20);
 /// How long the launcher takes to slide out of the task bar, and how
 /// often it is drawn meanwhile.
 const SLIDE: Duration = Duration::from_millis(150);
@@ -70,10 +67,9 @@ struct Session {
     query: String,
     results: Vec<Entry>,
     selected: usize,
-    /// Where new windows go: the monitor it was opened on and the zone of
-    /// the window that had the focus (or under the mouse pointer).
+    /// The monitor it was opened on: workspaces chosen in it are shown
+    /// there.
     monitor: String,
-    zone: Option<usize>,
     /// What it is centered over: the zone, or the work area.
     anchor: Rect,
     opened: Instant,
@@ -256,7 +252,6 @@ impl Wm {
             results: Vec::new(),
             selected: 0,
             monitor: key.0,
-            zone,
             anchor,
             opened: Instant::now(),
             previous: position::foreground(),
@@ -315,7 +310,6 @@ impl Wm {
             results: vec![Entry::Rename(number)],
             selected: 0,
             monitor: monitor.to_owned(),
-            zone: None,
             anchor,
             opened: Instant::now(),
             // Not the task bar, which has the focus after its menu.
@@ -418,20 +412,22 @@ impl Wm {
     }
 
     /// Closes the launcher; with `refocus` the window that had the focus
-    /// before gets it back.
+    /// before (or the desktop) gets it back.
     pub fn end_launcher(&mut self, refocus: bool) {
         let Some(session) = self.launcher.session.take() else {
             return;
         };
-        let had_focus = self.launcher.window.has_focus();
-        self.launcher.window.hide();
-        self.timers.kill(LAUNCHER_TIMER);
+        // Before hiding: hidden with the focus, the launcher would leave it
+        // to the topmost window, which then counts as the one you work in
+        // (where new windows go), also when the desktop had it before.
         if refocus
-            && had_focus
+            && self.launcher.window.has_focus()
             && let Some(previous) = session.previous.filter(|w| w.exists())
         {
             position::focus(previous);
         }
+        self.launcher.window.hide();
+        self.timers.kill(LAUNCHER_TIMER);
     }
 
     /// Finds the windows of the current desktop for the open launcher, and
@@ -995,15 +991,13 @@ impl Wm {
             tracing::debug!(app = name, "Launcher switched to the app");
         } else {
             let target = app.launch_target();
-            let program = app.target.as_deref().and_then(program_file);
             // Started while the launcher has the focus, so that the app may
-            // take it.
+            // take it; the focus goes back meanwhile, as from the Run dialog.
             if let Err(e) = shell::open(&target) {
                 tracing::warn!("{name} could not be started: {e:#}");
                 return;
             }
-            self.expect_window(program, Some(id.clone()));
-            self.end_launcher(false);
+            self.end_launcher(true);
             tracing::debug!(app = name, "Launcher started the app");
         }
         self.launcher.history.record(&query, &id, now_secs());
@@ -1023,61 +1017,22 @@ impl Wm {
     }
 
     /// Action `exec`: runs a command line as the launcher's `>` does; the
-    /// window it opens goes into the zone you are working in.
+    /// window it opens goes where new windows go.
     pub(super) fn exec(&mut self, line: &str) -> Result<(), String> {
-        let place = self
-            .current_key()
-            .ok()
-            .and_then(|key| Some((self.working_zone(&key)?, key)));
-        let exe = start_command(line)?;
+        start_command(line)?;
         tracing::info!(command = line, "Command started");
-        if let (Some((zone, key)), Some(exe)) = (place, exe) {
-            self.pending.push(PendingWindow {
-                monitor: key.0,
-                zone,
-                exe,
-                class: None,
-                app_id: None,
-                focus_ignored: self.focused(),
-                until: Instant::now() + LAUNCH_WAIT,
-            });
-        }
         Ok(())
     }
 
     /// Runs a command line from the launcher's `>`.
     fn run_command(&mut self, line: &str) -> Result<(), String> {
-        let exe = start_command(line)?;
-        self.expect_window(exe, None);
+        start_command(line)?;
         let commands = &mut self.launcher.commands;
         commands.retain(|c| c != line);
         commands.insert(0, line.to_owned());
         commands.truncate(MAX_COMMANDS);
-        self.end_launcher(false);
+        self.end_launcher(true);
         Ok(())
-    }
-
-    /// The next new window of `exe` (file name) or of the app `app_id`
-    /// goes into the zone the launcher was opened from.
-    fn expect_window(&mut self, exe: Option<String>, app_id: Option<String>) {
-        let Some(session) = &self.launcher.session else {
-            return;
-        };
-        let Some(zone) = session.zone else {
-            return;
-        };
-        if exe.is_none() && app_id.is_none() {
-            return;
-        }
-        self.pending.push(PendingWindow {
-            monitor: session.monitor.clone(),
-            zone,
-            exe: exe.unwrap_or_default(),
-            class: None,
-            app_id,
-            focus_ignored: session.previous,
-            until: Instant::now() + LAUNCH_WAIT,
-        });
     }
 
     fn save_launcher_history(&self) {
@@ -1095,26 +1050,16 @@ impl Wm {
 /// the program in quotes or up to the first space and the rest as its
 /// parameters. `%VARIABLES%` are expanded. Returns the file name of the
 /// program whose window is expected, e.g. `notepad.exe`.
-fn start_command(line: &str) -> Result<Option<String>, String> {
+fn start_command(line: &str) -> Result<(), String> {
     let expanded = expand_env(line, |name| std::env::var(name).ok());
     let expanded = expanded.trim();
     let whole = Path::new(expanded);
-    let program = if whole.is_absolute() && whole.exists() {
-        shell::open(expanded).map_err(|e| format!("{e:#}"))?;
-        expanded
+    if whole.is_absolute() && whole.exists() {
+        shell::open(expanded).map_err(|e| format!("{e:#}"))
     } else {
         let (program, parameters) = search::split_command(expanded).ok_or("nothing to run")?;
-        shell::run(program, parameters).map_err(|e| format!("{e:#}"))?;
-        program
-    };
-    Ok(program_file(program).or_else(|| {
-        // `notepad`: the window belongs to `notepad.exe`.
-        let name = Path::new(program)
-            .file_name()?
-            .to_string_lossy()
-            .into_owned();
-        (!name.contains('.') && !name.contains(':')).then(|| format!("{name}.exe"))
-    }))
+        shell::run(program, parameters).map_err(|e| format!("{e:#}"))
+    }
 }
 
 /// What a window without an app is found by: its program's file name
@@ -1130,29 +1075,9 @@ fn program_name(exe: &str) -> String {
     }
 }
 
-/// File name of a program path if it is an `.exe`, e.g. `Code.exe`.
-fn program_file(path: &str) -> Option<String> {
-    let path = Path::new(path);
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        .then(|| path.file_name())
-        .flatten()
-        .map(|n| n.to_string_lossy().into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn program_file_takes_only_exe_files() {
-        assert_eq!(
-            program_file(r"C:\Program Files\App\App.EXE"),
-            Some("App.EXE".into())
-        );
-        assert_eq!(program_file(r"C:\WINDOWS\system32\eventvwr.msc"), None);
-        assert_eq!(program_file("notepad"), None);
-    }
 
     #[test]
     fn program_name_drops_folder_and_exe() {

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use eframe::egui::{self, Color32};
 use tessera_core::config::{
     AutoApply, BarPosition, Color, Config, Displays, DragModifier, Memory, MonitorConfig, TaskBar,
-    WorkspaceMode,
+    Unplugged, WorkspaceMode,
 };
 use tessera_core::geometry::Rect;
 use tessera_core::ipc::{Request, Response};
@@ -349,6 +349,15 @@ impl SettingsApp {
             );
             row(
                 ui,
+                "New windows at the pointer",
+                "A new window goes into the zone under the mouse pointer. Off: into the \
+                 zone that has the focus. A rule or scene that places it still wins.",
+                |ui| {
+                    ui.checkbox(&mut c.general.new_windows_at_pointer, "");
+                },
+            );
+            row(
+                ui,
                 "Win+E opens a tab",
                 "Win+E opens a new tab in the File Explorer window that is open (restoring \
                  it if minimized) instead of a new window. A shortcut of your own for \
@@ -389,6 +398,30 @@ impl SettingsApp {
                                         &mut c.general.workspace_mode,
                                         mode,
                                         workspace_mode_label(mode),
+                                    );
+                                }
+                            });
+                    });
+                },
+            );
+            row(
+                ui,
+                "Monitor unplugged",
+                "What a monitor that goes away showed. Workspaces: they move to the \
+                 remaining monitor as they are, hidden, and the one you worked in is shown \
+                 there; they go back when the monitor returns. Windows: its windows join \
+                 the workspace shown on the remaining monitor.",
+                |ui| {
+                    ui.add_enabled_ui(c.general.workspaces, |ui| {
+                        egui::ComboBox::from_id_salt("unplugged")
+                            .selected_text(unplugged_label(c.general.unplugged))
+                            .width(CONTROL_WIDTH)
+                            .show_ui(ui, |ui| {
+                                for choice in [Unplugged::Workspaces, Unplugged::Windows] {
+                                    ui.selectable_value(
+                                        &mut c.general.unplugged,
+                                        choice,
+                                        unplugged_label(choice),
                                     );
                                 }
                             });
@@ -1251,6 +1284,13 @@ fn workspace_mode_label(mode: WorkspaceMode) -> &'static str {
     match mode {
         WorkspaceMode::Monitor => "A monitor's layout",
         WorkspaceMode::Zone => "A group in a zone",
+    }
+}
+
+fn unplugged_label(choice: Unplugged) -> &'static str {
+    match choice {
+        Unplugged::Workspaces => "Move its workspaces",
+        Unplugged::Windows => "Move its windows",
     }
 }
 

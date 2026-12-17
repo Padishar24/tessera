@@ -19,6 +19,10 @@ restore_on_exit = true
 # moves the focus to a window on another monitor, the mouse pointer goes to
 # the middle of that window. Not while a mouse button is held.
 cursor_follows_focus = false
+# Where a new window goes, unless a rule or scene places it: off, into the
+# zone that has the focus (zone 1 of the main screen if none has it); on,
+# into the zone under the mouse pointer.
+new_windows_at_pointer = false
 # ⚠ Win+E opens a new tab in the existing File Explorer window (restoring it
 # if minimized) instead of a new window. A binding for win+e below takes precedence.
 explorer_tabs = false
@@ -38,6 +42,11 @@ workspaces = false
 # every zone shows one, and the keys above show, pull and move groups between
 # zones: Win+Ctrl+Alt+←↑→↓ to the neighbouring zone).
 workspace_mode = "monitor"
+# When a monitor goes away (undocking): "workspaces" moves what it showed to
+# the remaining monitor as whole workspaces (groups), hidden, and shows the one
+# you worked in; they go back when the monitor returns. "windows" puts its
+# windows into the workspace (group) shown on the remaining monitor.
+unplugged = "workspaces"
 # Tile windows and show the task bar also on a screen that is cast via
 # Miracast (Win+K, extended). Off: Tessera leaves it alone.
 miracast_screens = false
@@ -310,7 +319,7 @@ miracast = true
 # "win+alt+shift+i" = "master-count fewer"
 
 # "exec <command line>" runs a command line as the Run dialog (Win+R) would;
-# the window it opens goes into the zone you are working in. Quotes and
+# the window it opens goes where new windows go. Quotes and
 # backslashes: write the value in single quotes, e.g.
 # "win+alt+t" = "exec wt.exe"
 # "win+alt+b" = 'exec "C:\Program Files\Mozilla Firefox\firefox.exe" -new-window'

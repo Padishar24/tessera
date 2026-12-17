@@ -259,6 +259,25 @@ impl Workspace {
         self.put_zone(index, ZoneContent::empty(mode))
     }
 
+    /// Its zones, their modes and groups, without any windows: what a
+    /// monitor showed when it went away, to show it there again when it
+    /// is back.
+    pub fn outline(&self) -> Workspace {
+        let rects: Vec<Rect> = self.zones.iter().map(|z| z.rect).collect();
+        let mut outline = Self::new(self.layout.clone(), &rects, self.gap);
+        outline.number = self.number;
+        outline.name.clone_from(&self.name);
+        outline.fit = self.fit.clone();
+        for (zone, own) in outline.zones.iter_mut().zip(&self.zones) {
+            zone.mode = own.mode;
+            zone.group = own.group.clone().map(|group| GroupTag {
+                last_focus: None,
+                ..group
+            });
+        }
+        outline
+    }
+
     /// Takes the groups off all zones (the windows stay).
     pub fn clear_groups(&mut self) {
         for zone in &mut self.zones {
@@ -1111,6 +1130,32 @@ mod tests {
 
     fn two_zones() -> Workspace {
         Workspace::new("columns-2", &[LEFT, RIGHT], 10)
+    }
+
+    #[test]
+    fn the_outline_keeps_zones_modes_and_groups_without_windows() {
+        let mut ws = two_zones();
+        ws.number = 7;
+        ws.set_zone_mode(1, ZoneMode::Stack, None);
+        ws.insert(1, Some(0), None);
+        ws.insert(2, Some(1), None);
+        ws.insert(3, Some(1), None);
+        ws.take_out(3);
+        let mut next = 4;
+        ws.ensure_groups(|| {
+            next += 1;
+            next
+        });
+        let outline = ws.outline();
+        assert!(outline.is_empty());
+        assert!(!outline.has_windows_out());
+        assert_eq!(outline.number, 7);
+        assert_eq!(outline.layout, "columns-2");
+        assert_eq!(outline.zones()[1].mode, ZoneMode::Stack);
+        assert_eq!(outline.zones()[1].rect, RIGHT);
+        assert_eq!(outline.group(0).map(|g| g.number), Some(5));
+        assert_eq!(outline.group(1).map(|g| g.number), Some(6));
+        assert_eq!(outline.group(0).and_then(|g| g.last_focus), None);
     }
 
     #[test]

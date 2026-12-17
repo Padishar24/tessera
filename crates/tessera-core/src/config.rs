@@ -66,6 +66,9 @@ pub struct General {
     /// What a workspace is: a whole monitor's layout, or a group of windows
     /// in one zone.
     pub workspace_mode: WorkspaceMode,
+    /// With workspaces on, what a monitor that goes away showed: its
+    /// windows join the remaining monitor's, or its workspaces move there.
+    pub unplugged: Unplugged,
     /// Arrange windows and show the task bar also on screens that are cast
     /// via Miracast (extended). Off: Tessera leaves them alone.
     pub miracast_screens: bool,
@@ -76,6 +79,9 @@ pub struct General {
     /// After a shortcut moved the focus to a window on another monitor, the
     /// mouse pointer goes to the middle of that window.
     pub cursor_follows_focus: bool,
+    /// A new window goes into the zone under the mouse pointer instead of
+    /// the one that has the focus (a rule or scene still wins).
+    pub new_windows_at_pointer: bool,
 }
 
 impl Default for General {
@@ -88,10 +94,12 @@ impl Default for General {
             explorer_tabs: false,
             workspaces: false,
             workspace_mode: WorkspaceMode::Monitor,
+            unplugged: Unplugged::Workspaces,
             miracast_screens: false,
             min_tile_width: 400,
             min_tile_height: 300,
             cursor_follows_focus: false,
+            new_windows_at_pointer: false,
         }
     }
 }
@@ -106,6 +114,20 @@ pub enum WorkspaceMode {
     Monitor,
     /// A group of windows in one zone; every zone shows one.
     Zone,
+}
+
+/// What becomes of what a monitor showed when it goes away, with
+/// workspaces on (`general.unplugged`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Unplugged {
+    /// Its windows join the workspace (or group) shown on the remaining
+    /// monitor.
+    Windows,
+    /// Its workspaces (or groups) move to the remaining monitor as they
+    /// are, hidden; the one you worked in is shown there.
+    #[default]
+    Workspaces,
 }
 
 /// Gaps in logical pixels (scaled per monitor by the DPI factor).
