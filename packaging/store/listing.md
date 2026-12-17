@@ -69,12 +69,10 @@ It was developed with AI assistance (Anthropic's Claude), directed and tested by
 
 > Update for every submission, e.g. from CHANGELOG.md.
 
-New zone modes master, centered and dwindle, with promote and master-count.
-Key modes: one shortcut, then plain keys act until Escape; the task bar shows the mode.
-Rules can send windows to a workspace or a monitor.
-Run commands from a shortcut; optional: the pointer follows the focus to another monitor.
-Task bar modules: volume, network, media and your own commands.
-Configuration files of newer versions are read instead of rejected.
+New windows open in the zone you are working in (optionally the zone under the mouse pointer).
+Unplugging a monitor moves its workspaces to the remaining monitor; they come back when you plug it in again.
+Alt+Tab to a window of a workspace you just left shows that workspace.
+File Explorer started from the launcher opens in the zone you started it from.
 
 ## Product features
 

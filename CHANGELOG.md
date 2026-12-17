@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.24 – 2026-12-17
 
 **Changed**
 - **New windows go where you are working**, in this order: the zone a rule gives them, the
@@ -13,9 +13,9 @@
   saved zones; a window you close and open again goes where new windows go.
 - **Unplugging a monitor moves its workspaces**, with workspaces on: what it showed goes to the
   remaining monitor as whole workspaces (groups), hidden, and the one you worked in is shown
-  there; they come back with the monitor. `unplugged = "windows"` (settings: Monitor
-  unplugged) keeps the old way, the windows joining the workspace shown on the remaining
-  monitor.
+  there, with the focus on the window you had; they come back with the monitor.
+  `unplugged = "windows"` (settings: Monitor unplugged) keeps the old way, the windows joining
+  the workspace shown on the remaining monitor.
 
 **Fixed**
 - Alt+Tab to a window of a workspace that was hidden a moment ago showed its workspace only
