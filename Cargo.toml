@@ -32,7 +32,7 @@ toml_edit = "0.25"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tray-icon = "0.27"
+tray-icon = "0.28"
 windows = "0.101"
 winvd = "0.0.49"
 
