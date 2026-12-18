@@ -8,6 +8,10 @@ use tessera_core::geometry::Rect;
 use tessera_core::monitor_id::{
     MonitorKey, RegisteredMonitor, Reported, edid_serial, model_of, stable_ids,
 };
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_PHANTOM, CM_Locate_DevNodeW, CR_SUCCESS,
+    MAX_DEVICE_ID_LEN,
+};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
@@ -371,12 +375,24 @@ fn display_config_names() -> HashMap<String, TargetInfo> {
             // From the path itself: the name of a receiver that was just
             // connected may not be known yet.
             let technology = path.targetInfo.outputTechnology;
-            let miracast = technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST;
+            let mut miracast = technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST;
             let internal = is_internal(technology);
             let info = if DisplayConfigGetDeviceInfo(&mut target.header) == ERROR_SUCCESS.0 as i32 {
                 let edid_valid = target.flags.Anonymous.value & EDID_IDS_VALID != 0;
+                let device_path = wide_to_string(&target.monitorDevicePath);
+                // Windows does not always report Miracast as the technology
+                // (a receiver behind the Wi-Fi Direct device): the monitor
+                // is a child of that device then.
+                if !miracast && parent_of(&device_path).is_some_and(|p| is_miracast_parent(&p)) {
+                    tracing::debug!(
+                        technology = technology.0,
+                        path = device_path,
+                        "Miracast receiver by its parent device"
+                    );
+                    miracast = true;
+                }
                 TargetInfo {
-                    path: wide_to_string(&target.monitorDevicePath),
+                    path: device_path,
                     name: wide_to_string(&target.monitorFriendlyDeviceName),
                     model: edid_valid
                         .then(|| model_code(target.edidManufactureId, target.edidProductCodeId)),
@@ -401,6 +417,44 @@ fn display_config_names() -> HashMap<String, TargetInfo> {
         }
     }
     names
+}
+
+/// Device instance ID of a monitor from its device interface path:
+/// `\\?\DISPLAY#SNY8004#3&32797323&1&UID256#{e6f07b5f-...}` is
+/// `DISPLAY\SNY8004\3&32797323&1&UID256`.
+fn instance_id(device_path: &str) -> Option<String> {
+    let rest = device_path.strip_prefix(r"\\?\")?;
+    let (id, guid) = rest.rsplit_once('#')?;
+    if !guid.starts_with('{') || id.is_empty() {
+        return None;
+    }
+    Some(id.replace('#', r"\"))
+}
+
+/// Instance ID of the parent device of the monitor with this device path.
+/// Also of a monitor that is no longer connected.
+fn parent_of(device_path: &str) -> Option<String> {
+    let id = HSTRING::from(instance_id(device_path)?);
+    let (mut node, mut parent) = (0u32, 0u32);
+    let mut buf = [0u16; MAX_DEVICE_ID_LEN as usize + 1];
+    // SAFETY: output parameters point to local variables; the ID is
+    // null-terminated.
+    unsafe {
+        if CM_Locate_DevNodeW(&mut node, &id, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS
+            || CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS
+            || CM_Get_Device_IDW(parent, &mut buf, 0) != CR_SUCCESS
+        {
+            return None;
+        }
+    }
+    Some(wide_to_string(&buf))
+}
+
+/// The software device Windows shows a Miracast receiver through, e.g.
+/// `SWD\WiFiDirect\DE:98:40:F8:D2:71#Miracast`.
+fn is_miracast_parent(parent: &str) -> bool {
+    let upper = parent.to_ascii_uppercase();
+    upper.starts_with(r"SWD\WIFIDIRECT\") || upper.ends_with("#MIRACAST")
 }
 
 /// `edidIdsValid` in `DISPLAYCONFIG_TARGET_DEVICE_NAME_FLAGS`.
@@ -475,6 +529,45 @@ mod tests {
         // Two ordinary monitors duplicated: nothing is cast.
         let merged = screen.clone().merge(target("projector", false));
         assert_eq!((merged.path.as_str(), merged.cast), ("laptop", false));
+    }
+
+    #[test]
+    fn instance_id_from_device_path() {
+        assert_eq!(
+            instance_id(
+                r"\\?\DISPLAY#SNY8004#3&32797323&1&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some(r"DISPLAY\SNY8004\3&32797323&1&UID256")
+        );
+        assert_eq!(instance_id(r"\\.\DISPLAY1"), None);
+        assert_eq!(instance_id(""), None);
+    }
+
+    #[test]
+    fn miracast_parent_devices() {
+        assert!(is_miracast_parent(
+            r"SWD\WiFiDirect\DE:98:40:F8:D2:71#Miracast"
+        ));
+        assert!(is_miracast_parent(r"SWD\WIFIDIRECT\DE:98:40:F8:D2:71"));
+        assert!(!is_miracast_parent(
+            r"PCI\VEN_8086&DEV_A7A0&SUBSYS_0B141028&REV_04\3&11583659&0&10"
+        ));
+        assert!(!is_miracast_parent(r"USB\VID_17E9&PID_6006\1234"));
+    }
+
+    /// A Miracast receiver this machine was connected to; it stays known
+    /// to Windows as a device that is not connected.
+    #[test]
+    #[ignore = "needs a machine that was connected to this receiver"]
+    fn parent_of_a_known_receiver() {
+        let parent = parent_of(
+            r"\\?\DISPLAY#SNY8004#3&32797323&1&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+        );
+        assert!(
+            parent.as_deref().is_some_and(is_miracast_parent),
+            "{parent:?}"
+        );
     }
 
     #[test]
